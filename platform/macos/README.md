@@ -119,6 +119,8 @@ The target verified archive SHA-256 `7f95a611d7d465ac074eafb91ea179275e597139690
 
 After collecting the logs, the test removed the temporary installation, archive, fixtures and work directory on Weige. The VZ process snapshot matched the pre-install baseline and no process held files in the deployment directory.
 
+The installed Release path also has a concurrency benchmark and a model-driven workflow pilot. [M4 performance results and reproduction](../../docs/MACOS_VM_PERFORMANCE.md)
+
 ## References
 
 - Lima documents native Linux guest boot under Apple virtualization. Colima shows how to select and configure VZ through Lima. [Lima VZ backend](https://lima-vm.io/docs/config/vmtype/vz/) · [Colima's Lima configuration](https://github.com/abiosoft/colima/blob/main/environment/vm/lima/yaml.go)

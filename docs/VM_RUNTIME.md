@@ -144,6 +144,8 @@ M3 用同一份 Redis 与 BusyBox 清单对照 macOS VZ 和 Linux CRI。两端�
 
 M4 将本机打包的 ARM64 Release 产物安装到 Weige Mac 的独立临时目录。目标机为 Apple M4 Pro、macOS 26.3.1 (a)、Darwin 25.3.0 和 Virtualization.framework build 259.4.2。核对归档摘要、ad hoc 签名和虚拟化权限后，使用安装后的二进制复跑 M1 生命周期、M2 安全与宿主异常退出、M3 共用负载。20 轮清理通过，远端部署和会话目录已回收。[M4 安装与结果](../platform/macos/README.md#m4-installed-bundle-validation)
 
+在同一 Weige Mac 上分别测量 1、4、8 个 PodSandbox，记录首次与热 `exec` 延迟、VZ 进程 RSS、磁盘增长和回收。真实模型试点从宿主收到 guest 测试输出后选择修复，在同一 VM 内复测，Redis sidecar 保存配置。[M4 并发与 Agent 试点](MACOS_VM_PERFORMANCE.md)
+
 ## Guest 工作负载统计
 
 Kata Containers 4.4.0 的 agent 在 guest 中按容器 ID 查找 cgroup manager 并读取统计。Firecracker v1.18.0 的 metrics 接口由 VMM 输出设备与控制面计数。Nautilus 选用 guest cgroup v2 作为 CRI 工作负载用量来源。宿主 systemd cgroup 继续用于 VMM 的限制和节点运维。[Kata agent StatsContainer](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/agent/src/rpc.rs#L1035-L1073) · [Firecracker metrics](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/metrics.md) · [CRI CPU 和内存字段](https://github.com/kubernetes/cri-api/blob/v0.37.2/pkg/apis/runtime/v1/api.proto)
