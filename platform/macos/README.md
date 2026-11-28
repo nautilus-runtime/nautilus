@@ -46,6 +46,8 @@ rtk proxy codesign --display --xml --entitlements - "$probe"
 
 The bundle uses ad hoc signing for controlled testing. Developer ID distribution and notarization are separate release steps. [Apple distribution requirements](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
+The [Darwin preview release guide](RELEASE.md) covers the Developer ID disk image, installation checks and draft release notes.
+
 Run the installed-bundle tests from the repository root on the target, with the installed `probe` and `assets` paths from above. The tests need the checked-in acceptance scripts and fixtures and pull the pinned workload images from their registry.
 
 ```sh

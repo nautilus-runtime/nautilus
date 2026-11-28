@@ -146,6 +146,8 @@ M4 将本机打包的 ARM64 Release 产物安装到 Weige Mac 的独立临时目
 
 在同一 Weige Mac 上分别测量 1、4、8 个 PodSandbox，记录首次与热 `exec` 延迟、VZ 进程 RSS、磁盘增长和回收。真实模型试点从宿主收到 guest 测试输出后选择修复，在同一 VM 内复测，Redis sidecar 保存配置。[M4 并发与 Agent 试点](MACOS_VM_PERFORMANCE.md)
 
+Darwin 实验版沿用 M0–M4 的工作负载，并增加 Developer ID 签名、Apple 公证、DMG 安装和浏览器下载验收。公开候选包的签名、公证和安装结果单独记录。[Darwin 发布说明与验收](../platform/macos/RELEASE.md)
+
 ## Guest 工作负载统计
 
 Kata Containers 4.4.0 的 agent 在 guest 中按容器 ID 查找 cgroup manager 并读取统计。Firecracker v1.18.0 的 metrics 接口由 VMM 输出设备与控制面计数。Nautilus 选用 guest cgroup v2 作为 CRI 工作负载用量来源。宿主 systemd cgroup 继续用于 VMM 的限制和节点运维。[Kata agent StatsContainer](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/agent/src/rpc.rs#L1035-L1073) · [Firecracker metrics](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/metrics.md) · [CRI CPU 和内存字段](https://github.com/kubernetes/cri-api/blob/v0.37.2/pkg/apis/runtime/v1/api.proto)
