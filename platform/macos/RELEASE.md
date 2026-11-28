@@ -6,16 +6,16 @@
 
 The Darwin preview runs Linux OCI workloads in local PodSandbox VMs with Apple Virtualization.framework. A standalone workload gets its own VM. An explicit PodSandbox can run multiple images with shared loopback and a private guest workspace. The workload policy includes seccomp, resource limits, explicit read-only inputs and bounded stdout export.
 
-- **Platform** Apple Silicon, macOS 26.0 or later. Installed workloads have been exercised on macOS 26.3.1 and development builds on macOS 27.2.1.
-- **Distribution** An ARM64 disk image and its SHA-256 sidecar. Install into a new directory owned by your account. Workload image pulls use host networking. Guest networking is loopback only.
+- **Platform** Apple Silicon, macOS 26.0 or later, and Python 3.9 or later for installation. Installed workloads have been exercised on macOS 26.3.1 and 27.2.1.
+- **Distribution** `nautilus-darwin-arm64.tar.gz` and `nautilus-darwin-arm64.tar.gz.sha256`. The executable uses ad hoc signing with the Apple virtualization entitlement. Developer ID signing and Apple notarization are deferred. Gatekeeper may block a browser-downloaded copy. [Apple Gatekeeper guidance](https://support.apple.com/en-us/102445)
+- **Networking** Workload image pulls use host networking. Guest networking is loopback only.
 - **Validation** BusyBox and Redis passed the shared macOS/Linux workload. A second Mac passed the installed lifecycle, policy and owner-exit suites. A light workload completed 30 waves across 1, 4 and 8 simultaneous sandboxes, and a real Pi model completed three controlled repair sessions. [Installation evidence](README.md#m4-installed-bundle-validation) · [Cross-platform results](../../docs/PODSANDBOX_PARITY.md) · [Performance and Agent pilot](../../docs/MACOS_VM_PERFORMANCE.md)
 - **Interface** The Darwin preview exposes the `nautilus-pod-probe` local workload CLI. Kubernetes workloads use the Linux `nautilusd` CRI socket. The [M3 report](../../docs/PODSANDBOX_PARITY.md#2026-11-28-验收结果) records differences in timeout, networking and the Linux VM seccomp profile.
 
-The proposed first preview tag is `darwin-v0.1.0-exp.1`. Use the installer from the matching source tag and the exact Team ID from the published release notes. Set `DMG` to the downloaded disk image path and keep its `.sha256` sidecar in the same directory.
+The proposed first preview tag is `darwin-v0.1.0-exp.1`. From the matching source checkout, set `ARCHIVE` to the archive path and keep its `.sha256` sidecar next to it. Choose a new install directory under an existing parent you own that only you can write to.
 
 ```sh
-bash platform/macos/install-darwin-release.sh \
-  "$DMG" "$EXPECTED_TEAM_ID" "$HOME/nautilus-darwin-preview"
+bash platform/macos/install-darwin-release.sh "$ARCHIVE" "$HOME/nautilus-darwin-preview"
 probe="$HOME/nautilus-darwin-preview/bin/nautilus-pod-probe"
 assets="$HOME/nautilus-darwin-preview/share/nautilus"
 work="$(mktemp -d "${TMPDIR:-/tmp}/nautilus-darwin.XXXXXXXX")"
@@ -24,35 +24,29 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/nautilus-darwin.XXXXXXXX")"
   -- /bin/cat /proc/sys/kernel/random/boot_id
 ```
 
-The installer uses the macOS Command Line Tools and Python 3 to validate and copy the files. The installed CLI runs from Terminal and includes the pinned kernel and guest boot filesystem. The sample workload pulls BusyBox from Docker Hub.
+The installer checks the exact archive checksum, the expected payload files, the CLI's ARM64 format and ad hoc signature, and the virtualization entitlement. It preserves any quarantine attribute from the archive. The CLI runs from Terminal using the included kernel and guest boot filesystem. The sample workload pulls BusyBox from Docker Hub. If macOS blocks a downloaded executable, use the local build below on the target Mac. [Apple Gatekeeper guidance](https://support.apple.com/en-us/102445)
 
-## Build and obtain an Apple ticket
+## Build the ad hoc archive
 
-On an authorized Apple Silicon signing host, use a valid Developer ID Application identity with its private key and an authenticated `notarytool` Keychain profile. The identity name or SHA-1 fingerprint and profile name identify locally provisioned credentials. The commands use Apple’s Developer ID and notarization workflow. [Apple DMG packaging guide](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution) · [Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
-
-From `platform/macos`, use the [locked Release build and guest preparation](README.md#build-and-install-an-experimental-darwin-bundle) to obtain `RELEASE_BINARY` and `GUEST_ASSETS`. Choose an output directory on a local volume that supports hard links, such as APFS.
+From `platform/macos`, use the [locked Release build and guest preparation](README.md#build-and-install-an-experimental-darwin-bundle) to obtain `RELEASE_BINARY` and `GUEST_ASSETS`. Set `ARCHIVE` to a new `nautilus-darwin-arm64.tar.gz` path in an existing output directory on a local volume that supports hard links, such as APFS.
 
 ```sh
-bash ./package-darwin-release.sh \
-  "$RELEASE_BINARY" "$GUEST_ASSETS" "$DMG" "$DEVELOPER_ID_APPLICATION" "$NOTARY_PROFILE"
+bash ./package-darwin.sh "$RELEASE_BINARY" "$GUEST_ASSETS" "$ARCHIVE"
 ```
 
-The script signs the executable with Hardened Runtime, a secure timestamp and `com.apple.security.virtualization`, then signs the read-only DMG with the same team. It requires Apple’s `Accepted` response, validates the stapled ticket and hashes the final DMG. Retain the submission ID, signing Team ID and checksum with the candidate. Use `xcrun notarytool log "$SUBMISSION_ID" --keychain-profile "$NOTARY_PROFILE"` for the submission log.
-
-The release installer checks the final checksum, the expected Developer ID Team ID and product IDs, the stapled ticket, and Gatekeeper’s disk image assessment. It mounts read-only and checks the copied CLI signature, ARM64 target, Hardened Runtime and virtualization entitlement before publishing the new install prefix.
+The packager checks the macOS 26.0 ARM64 build, ad hoc signs the executable with `com.apple.security.virtualization`, and writes the archive and its SHA-256 sidecar. The checksum detects changed bytes. Obtain the checksum and archive from a trusted source. The ad hoc signature has no Developer ID publisher identity.
 
 ## Candidate acceptance and publication
 
-From the repository root, run the following on a supported Apple Silicon Mac. Set `WORK_PARENT` to an existing private working directory. Use a fresh `NEW_REPORT_DIR` and the stapled distribution artifact.
+From the repository root, run the following on a supported Apple Silicon Mac. Set `WORK_PARENT` to an existing private working directory, `NEW_REPORT_DIR` to a path that does not exist yet, and `ARCHIVE` to the candidate being tested.
 
 ```sh
-bash platform/macos/verify-darwin-release.sh \
-  "$DMG" "$EXPECTED_TEAM_ID" "$WORK_PARENT" "$NEW_REPORT_DIR"
+bash platform/macos/verify-darwin-release.sh "$ARCHIVE" "$WORK_PARENT" "$NEW_REPORT_DIR"
 ```
 
-Save the installation and workload reports. On a fresh macOS installation, download the candidate through a browser, check that `com.apple.quarantine` is present and open the DMG from Finder. Run the installed CLI from Terminal, including the guest smoke above. The separate Finder check exercises the download and Gatekeeper path that a command-line `hdiutil attach` does not exercise. [Apple DTS testing procedure](https://developer.apple.com/forums/thread/130560) · [Apple DTS on disk image mounting](https://developer.apple.com/forums/thread/741219)
+The script installs into a fresh temporary prefix and exercises PodSandbox lifecycle, workload policy, recovery after owner exit, and the common BusyBox and Redis workloads. It saves a report for each suite and checks for stale session files. The acceptance path uses a locally built or trusted transferred copy. Browser-download launch depends on the target's Gatekeeper policy.
 
-Use the repository’s GitHub prerelease entry to distribute the DMG, its final checksum, the matching source and notices for included components, and the release notes after acceptance. Include the Team ID checked by the installer and the target OS versions tested. [GitHub prerelease documentation](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+For the GitHub prerelease, use the archive and checksum from the tested build, the matching source and notices for included components, and the release notes. Record the target OS versions tested and retain the local-build instructions for users whose Macs block the download. [GitHub prerelease documentation](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
 
 ### Included guest source references
 
@@ -64,6 +58,6 @@ Use the repository’s GitHub prerelease entry to distribute the DMG, its final 
 
 ## Preparation evidence
 
-The M0–M4 results above are from ad hoc builds. On 2026-11-28, an Apple M4 on macOS 27.2.1 (build `26B131`, Virtualization.framework `308.2.7`) mounted a read-only ad hoc test DMG. The copied executable and guest files passed the lifecycle, workload policy with 20 cleanup cycles, owner-exit recovery, and shared BusyBox/Redis suites. The public installer rejected the ad hoc signature and removed its temporary files.
+M4 installed an ad hoc ARM64 archive on a second Apple Silicon Mac running macOS 26.3.1 and completed the same workload and recovery suites. [M4 installation results](README.md#m4-installed-bundle-validation)
 
-Public distribution is pending a Developer ID Application signing identity, Apple notarization and stapling, installed-candidate and browser download checks, and the corresponding source and notices bundle. The local and secondary test Mac keychains had no valid Developer ID Application identity during preparation.
+On 2026-11-28, an Apple M4 on macOS 27.2.1 (build `26B131`, Virtualization.framework `308.2.7`) installed the preview archive with SHA-256 `04d8c08dae7524de1cebe543873faa05800cc79460ca7742eea3c7b20a16cb45`. The installed CLI passed lifecycle, policy with 20 cleanup cycles, and owner-exit recovery. The shared BusyBox and Redis suite passed both exit cases (`23` and `124`) on the same installation after a scoped rerun prompted by the first run's five-minute overall test limit. The temporary install and work directories were removed.

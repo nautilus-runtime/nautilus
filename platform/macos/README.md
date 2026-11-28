@@ -32,21 +32,17 @@ rtk proxy bash ./package-darwin.sh "$bin_dir/nautilus-pod-probe" "$probe_dir/ass
   "$probe_dir/nautilus-darwin-arm64.tar.gz"
 ```
 
-Copy the archive and sidecar to the target Apple Silicon Mac. Run these commands from the directory containing both files. The bundle targets macOS 26.0 and includes the signed executable and guest boot files.
+Copy the archive and sidecar to the target Apple Silicon Mac. Run these commands from the repository root with `archive` set to the path of the transferred archive. The bundle targets macOS 26.0 and includes the signed executable and guest boot files.
 
 ```sh
-install_dir="$(mktemp -d "${TMPDIR:-/tmp}/nautilus-install.XXXXXXXX")"
-rtk proxy shasum -a 256 -c nautilus-darwin-arm64.tar.gz.sha256
-rtk proxy tar -xzf nautilus-darwin-arm64.tar.gz -C "$install_dir"
+install_parent="$(mktemp -d "${TMPDIR:-/tmp}/nautilus-install.XXXXXXXX")"
+install_dir="$install_parent/nautilus"
+rtk proxy bash platform/macos/install-darwin-release.sh "$archive" "$install_dir"
 probe="$install_dir/bin/nautilus-pod-probe"
 assets="$install_dir/share/nautilus"
-rtk proxy codesign --verify --strict "$probe"
-rtk proxy codesign --display --xml --entitlements - "$probe"
 ```
 
-The bundle uses ad hoc signing for controlled testing. Developer ID distribution and notarization are separate release steps. [Apple distribution requirements](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
-
-The [Darwin preview release guide](RELEASE.md) covers the Developer ID disk image, installation checks and draft release notes.
+The [Darwin preview release guide](RELEASE.md) covers the ad hoc archive, Gatekeeper behavior, installation checks and draft release notes.
 
 Run the installed-bundle tests from the repository root on the target, with the installed `probe` and `assets` paths from above. The tests need the checked-in acceptance scripts and fixtures and pull the pinned workload images from their registry.
 

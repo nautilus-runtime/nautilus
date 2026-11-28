@@ -146,7 +146,7 @@ M4 将本机打包的 ARM64 Release 产物安装到 Weige Mac 的独立临时目
 
 在同一 Weige Mac 上分别测量 1、4、8 个 PodSandbox，记录首次与热 `exec` 延迟、VZ 进程 RSS、磁盘增长和回收。真实模型试点从宿主收到 guest 测试输出后选择修复，在同一 VM 内复测，Redis sidecar 保存配置。[M4 并发与 Agent 试点](MACOS_VM_PERFORMANCE.md)
 
-Darwin 实验版沿用 M0–M4 的工作负载，并增加 Developer ID 签名、Apple 公证、DMG 安装和浏览器下载验收。公开候选包的签名、公证和安装结果单独记录。[Darwin 发布说明与验收](../platform/macos/RELEASE.md)
+首个 Darwin 实验版沿用 M4 的 ARM64 ad hoc 签名归档。安装时核对 SHA-256、可执行文件签名和虚拟化权限，再用安装后的 CLI 复跑生命周期、安全策略、宿主异常退出和共用工作负载。Developer ID 签名与 Apple 公证暂缓。[Darwin 发布说明与验收](../platform/macos/RELEASE.md)
 
 ## Guest 工作负载统计
 

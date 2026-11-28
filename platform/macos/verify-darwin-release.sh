@@ -2,16 +2,16 @@
 set -euo pipefail
 umask 077
 
-if [[ $# != 4 ]]; then
-    printf 'Usage: %s DMG EXPECTED_TEAM_ID WORK_PARENT NEW_REPORT_DIRECTORY\n' "$0" >&2
+if [[ $# != 3 ]]; then
+    printf 'Usage: %s ARCHIVE.tar.gz WORK_PARENT NEW_REPORT_DIRECTORY\n' "$0" >&2
     exit 2
 fi
 
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 repo=$(cd -- "$here/../.." && pwd -P)
-parent=$(cd -- "$3" && pwd -P)
-mkdir -- "$4"
-report=$(cd -- "$4" && pwd -P)
+parent=$(cd -- "$2" && pwd -P)
+mkdir -- "$3"
+report=$(cd -- "$3" && pwd -P)
 work=$(mktemp -d "$parent/nautilus-release-check.XXXXXXXX")
 passed=false
 finish() {
@@ -29,7 +29,7 @@ trap finish EXIT
     sysctl -n machdep.cpu.brand_string
     plutil -extract CFBundleVersion raw /System/Library/Frameworks/Virtualization.framework/Resources/Info.plist
 } | tee "$report/host.log"
-bash "$here/install-darwin-release.sh" "$1" "$2" "$work/install" 2>&1 | tee "$report/install.log"
+bash "$here/install-darwin-release.sh" "$1" "$work/install" 2>&1 | tee "$report/install.log"
 
 probe="$work/install/bin/nautilus-pod-probe"
 assets="$work/install/share/nautilus"
