@@ -195,6 +195,10 @@ do {
         try await verifyLifecycle(arguments)
     case "verify-policy":
         try await verifyPolicy(arguments)
+    case "benchmark":
+        try await benchmark(arguments)
+    case "agent-pilot":
+        try await runAgentPilot(arguments)
     default:
         try await runProbe()
     }
