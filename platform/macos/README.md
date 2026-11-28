@@ -19,6 +19,44 @@ rtk proxy "$bin_dir/nautilus-pod-probe" "$probe_dir/assets" "$probe_dir"
 
 A successful run prints a `PASS` line. The `Probe data` line identifies the run directory and its guest serial log. Asset preparation verifies the pinned Kata kernel archive, Apple `vminit` layer, and arm64 runc before creating the boot files.
 
+## Build and install an experimental Darwin bundle
+
+Build on Apple Silicon with the toolchain and guest assets described above. From `platform/macos`, create an ad hoc signed bundle and a SHA-256 sidecar on an output volume that supports hard links, such as APFS.
+
+```sh
+rtk proxy swift build -c release --scratch-path "$probe_dir/build" \
+  --cache-path "$probe_dir/cache" --disable-automatic-resolution
+bin_dir="$(rtk proxy swift build -c release --scratch-path "$probe_dir/build" \
+  --show-bin-path --disable-automatic-resolution)"
+rtk proxy bash ./package-darwin.sh "$bin_dir/nautilus-pod-probe" "$probe_dir/assets" \
+  "$probe_dir/nautilus-darwin-arm64.tar.gz"
+```
+
+Copy the archive and sidecar to the target Apple Silicon Mac. Run these commands from the directory containing both files. The bundle targets macOS 26.0 and includes the signed executable and guest boot files.
+
+```sh
+install_dir="$(mktemp -d "${TMPDIR:-/tmp}/nautilus-install.XXXXXXXX")"
+rtk proxy shasum -a 256 -c nautilus-darwin-arm64.tar.gz.sha256
+rtk proxy tar -xzf nautilus-darwin-arm64.tar.gz -C "$install_dir"
+probe="$install_dir/bin/nautilus-pod-probe"
+assets="$install_dir/share/nautilus"
+rtk proxy codesign --verify --strict "$probe"
+rtk proxy codesign --display --xml --entitlements - "$probe"
+```
+
+The bundle uses ad hoc signing for controlled testing. Developer ID distribution and notarization are separate release steps. [Apple distribution requirements](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
+Run the installed-bundle tests from the repository root on the target, with the installed `probe` and `assets` paths from above. The tests need the checked-in acceptance scripts and fixtures and pull the pinned workload images from their registry.
+
+```sh
+test_dir="$(mktemp -d "${TMPDIR:-/tmp}/nautilus-acceptance.XXXXXXXX")"
+rtk proxy mkdir "$test_dir/lifecycle" "$test_dir/policy" "$test_dir/owner-exit" "$test_dir/parity"
+rtk proxy "$probe" verify-lifecycle "$assets" "$test_dir/lifecycle"
+rtk proxy "$probe" verify-policy "$assets" "$test_dir/policy"
+rtk proxy python3 platform/macos/verify-owner-exit.py "$probe" "$assets" "$test_dir/owner-exit"
+rtk proxy sh tests/podsandbox-parity/run-macos.sh "$probe" "$assets" "$test_dir/parity"
+```
+
 ## Run workloads
 
 `run` creates an implicit sandbox and VM for one container. An optional command after `--` replaces the image entrypoint and command.
@@ -65,6 +103,21 @@ On 2026-11-28, an Apple M4 running macOS 27.2.1 (Darwin 27.2.0) passed two signe
 The same Apple M4 host passed `verify-lifecycle`, `verify-policy` and `verify-owner-exit.py` with Virtualization.framework build `308.2.7`. The policy test completed all 20 cleanup cycles and verified both a failed container start and a rejected guest boot. The owner-exit test associated the owner’s guest disks with the VZ provider process, observed that process exit after `SIGKILL` of the owner, and confirmed stale storage was reclaimed while the peer workload finished normally. The signed CLI also returned exit code `23` for `run`, accepted a two-member `pod` manifest with an explicit environment and working directory, round-tripped the approved file to a mode-0600 export, and returned `124` after timeout and cleanup.
 
 M3 runs shared Redis and BusyBox fixtures on this CLI and the Linux CRI VM handler. [Fixtures, reproduction, and observed differences](../../docs/PODSANDBOX_PARITY.md)
+
+## M4 installed-bundle validation
+
+On 2026-11-28, an ARM64 Release executable from `9eee1d5` was compiled with Swift 6.4.2 on an Apple M4 and installed into a fresh temporary prefix on the Weige Mac (Apple M4 Pro). The target ran macOS 26.3.1 (a), build `25D771280a`, Darwin 25.3.0, and Virtualization.framework build `259.4.2`. The guest used Linux 6.18.56, Apple Containerization 0.57.0 and runc 1.5.3.
+
+The target verified archive SHA-256 `7f95a611d7d465ac074eafb91ea179275e597139690ec5148aded4b08f79df8c`, the installed executable's matching SHA-256, the embedded ad hoc signature, and `com.apple.security.virtualization=true`. The binary's Mach-O deployment target is macOS 26.0. Acceptance invoked the unpacked executable and guest assets directly.
+
+| Installed-bundle suite | Observed result | Elapsed including image pulls |
+| --- | --- | ---: |
+| `verify-lifecycle` | Concurrent sandboxes used different guests. Stopping one preserved its peer. The application shared loopback with Redis, returned `23`, and left Redis available. A rebuilt sandbox received a new ID and boot ID. | 28.52 s |
+| `verify-policy` | Loopback only, read-only input, isolated workspaces, bounded export, CPU/memory/task limits, active seccomp and `no_new_privs`. Timeout stopped a detached child while its sibling continued. Failed guest and container startups cleaned up. All 20 repeated cycles passed. | 23.66 s |
+| `verify-owner-exit.py` | The VZ provider exited after its owner received `SIGKILL`. The next invocation reaped stale storage and left the live peer running. | 41.39 s |
+| M3 shared workload | Fixture and input hashes matched M3. The success and timeout cases returned `23` and `124`, exported the expected bytes with mode `0600`, and reclaimed both sessions. The guest had no default route. | 51.49 s |
+
+After collecting the logs, the test removed the temporary installation, archive, fixtures and work directory on Weige. The VZ process snapshot matched the pre-install baseline and no process held files in the deployment directory.
 
 ## References
 
