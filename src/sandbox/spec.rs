@@ -84,7 +84,10 @@ pub fn apply_security(
                     .iter()
                     .map(|g| json!(g))
                     .collect();
-                user.insert("supplementaryGroups".to_string(), json!(sg));
+                // OCI runtime-spec names this field `additionalGids`
+                // (process.user); `supplementaryGroups` is not part of the
+                // spec and was silently ignored by libcontainer.
+                user.insert("additionalGids".to_string(), json!(sg));
             }
         }
     }
