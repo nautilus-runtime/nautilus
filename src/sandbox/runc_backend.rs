@@ -888,6 +888,19 @@ impl RuncBackend {
                 "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]
             }));
         }
+        if self.config.runtime.runc.systemd_cgroup {
+            // Docker-parity (cgroupns=private): expose the container's own
+            // scope as /sys/fs/cgroup so cgroup-aware workloads (systemd in a
+            // box, delegated resource groups) see exactly their subtree and
+            // can mkdir/write there. The scope dir already exists — cgroups
+            // are applied before rootfs mounts in libcontainer's create flow.
+            spec["mounts"].as_array_mut().unwrap().push(serde_json::json!({
+                "destination": "/sys/fs/cgroup",
+                "type": "bind",
+                "source": format!("/sys/fs/cgroup/system.slice/youki-{bundle_id}.scope"),
+                "options": ["nosuid", "noexec", "nodev", "rw"]
+            }));
+        }
         // Bidirectional (rshared) volumes only propagate container-made mounts
         // back to the host when the container's mount root is SHARED as well;
         // youki defaults the root to slave, which is one-way.
