@@ -153,27 +153,31 @@ pub fn apply_security(
                     effective.retain(|c| {
                         !drops.iter().any(|d| c.as_str() == Some(d.as_str()))
                     });
-                    for a in &adds {
-                        effective.push(json!(a));
-                    }
+                }
+                // Adds are honored even when dropping ALL: drop-then-add is the
+                // CRI contract ("drop all capabilities except these"), and
+                // strict consumers (setuid supervisors) require an exact
+                // effective set, so silently losing the adds breaks them.
+                for a in &adds {
+                    effective.push(json!(a));
                 }
                 caps.insert("effective".to_string(), json!(effective.clone()));
-                if !drop_all {
-                    // Adds must appear in every capability set libcontainer
-                    // re-derives from (bounding/permitted/inheritable/ambient),
-                    // otherwise its drop_privileges step fails with
-                    // "failed to drop capabilities" (permitted must contain
-                    // the effective set).
-                    for set_name in ["bounding", "permitted", "inheritable", "ambient"] {
-                        let set = caps
-                            .entry(set_name.to_string())
-                            .or_insert_with(|| json!([]));
-                        if let Some(arr) = set.as_array_mut() {
+                // Adds must appear in every capability set libcontainer
+                // re-derives from (bounding/permitted/inheritable/ambient),
+                // otherwise its drop_privileges step fails with
+                // "failed to drop capabilities" (permitted must contain
+                // the effective set).
+                for set_name in ["bounding", "permitted", "inheritable", "ambient"] {
+                    let set = caps
+                        .entry(set_name.to_string())
+                        .or_insert_with(|| json!([]));
+                    if let Some(arr) = set.as_array_mut() {
+                        if !drop_all {
                             arr.retain(|c| !drops.iter().any(|d| c.as_str() == Some(d.as_str())));
-                            for a in &adds {
-                                if !arr.iter().any(|c| c.as_str() == Some(a.as_str())) {
-                                    arr.push(json!(a));
-                                }
+                        }
+                        for a in &adds {
+                            if !arr.iter().any(|c| c.as_str() == Some(a.as_str())) {
+                                arr.push(json!(a));
                             }
                         }
                     }
