@@ -1268,7 +1268,13 @@ impl RuncBackend {
                 v.get("process").map(|p| {
                     let gs: Vec<u32> = p
                         .get("user")
-                        .and_then(|u| u.get("supplementaryGroups"))
+                        .and_then(|u| {
+                            // OCI runtime-spec: additionalGids (the old
+                            // supplementaryGroups name is read for bundles
+                            // produced by older builds).
+                            u.get("additionalGids")
+                                .or_else(|| u.get("supplementaryGroups"))
+                        })
                         .and_then(|x| x.as_array())
                         .map(|a| {
                             a.iter()
