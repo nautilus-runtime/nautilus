@@ -167,7 +167,10 @@ pub fn apply_security(
                 // otherwise its drop_privileges step fails with
                 // "failed to drop capabilities" (permitted must contain
                 // the effective set).
-                for set_name in ["bounding", "permitted", "inheritable", "ambient"] {
+                // bounding/permitted mirror the effective set; inheritable and
+                // ambient stay empty — docker/runc do not populate them for
+                // --cap-add, and strict consumers verify inheritable == 0.
+                for set_name in ["bounding", "permitted"] {
                     let set = caps
                         .entry(set_name.to_string())
                         .or_insert_with(|| json!([]));
