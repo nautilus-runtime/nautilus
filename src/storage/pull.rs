@@ -42,9 +42,17 @@ struct CachedImage {
     blobs: Vec<(PathBuf, String)>, // (path, media_type) in layer order
 }
 
-fn client() -> Client {
+fn client(reference: &Reference) -> Client {
+    // Docker-style default: loopback registries may serve plain HTTP
+    // (insecure-registries 127.0.0.0/8). Everything else stays HTTPS-only.
+    let registry = reference.registry();
+    let loopback = matches!(registry, "localhost" | "::1") || registry.starts_with("127.");
     Client::new(ClientConfig {
-        protocol: ClientProtocol::Https,
+        protocol: if loopback {
+            ClientProtocol::HttpsExcept(vec![registry.to_owned()])
+        } else {
+            ClientProtocol::Https
+        },
         ..Default::default()
     })
 }
@@ -382,7 +390,7 @@ async fn fetch_for_pull(config: &Config, image_ref: &str, auth: RegistryAuth) ->
     if let Some(cached) = cached_for_pull(config, &reference).await? {
         return Ok((reference.whole(), cached));
     }
-    let cached = CachedImage::fetch(config, &client(), &reference, &auth, false).await?;
+    let cached = CachedImage::fetch(config, &client(&reference), &reference, &auth, false).await?;
     let pinned = Reference::with_digest(
         reference.registry().to_owned(), reference.repository().to_owned(), cached.manifest_digest.clone(),
     );
@@ -512,7 +520,7 @@ pub async fn image_facts(config: &Config, image_ref: &str, auth: RegistryAuth) -
     let cached = match load_cached(config, &reference).await {
         Some(c) => c,
         None => {
-            let c = client();
+            let c = client(&reference);
             CachedImage::fetch(config, &c, &reference, &auth, true).await?
         }
     };
@@ -629,7 +637,7 @@ pub(crate) async fn prepare_root(
             // Container creation has no CRI AuthConfig; the image is expected
             // to be pulled (with credentials) beforehand — anonymous covers
             // public registries.
-            let c = client();
+            let c = client(&reference);
             CachedImage::fetch(
                 config,
                 &c,
