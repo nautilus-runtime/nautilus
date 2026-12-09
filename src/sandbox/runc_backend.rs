@@ -958,6 +958,13 @@ impl RuncBackend {
                     "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]
                 },
                 {
+                    // Workloads can allocate PTYs even when init uses pipes.
+                    "destination": "/dev/pts",
+                    "type": "devpts",
+                    "source": "devpts",
+                    "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]
+                },
+                {
                     // Docker-parity: databases (postgres) allocate POSIX shm here.
                     "destination": "/dev/shm",
                     "type": "tmpfs",
@@ -976,15 +983,6 @@ impl RuncBackend {
             },
             "hostname": hostname.unwrap_or("nautilus")
         });
-        if tty {
-            // libcontainer resolves /dev/ptmx through this container's devpts.
-            spec["mounts"].as_array_mut().unwrap().push(serde_json::json!({
-                "destination": "/dev/pts",
-                "type": "devpts",
-                "source": "devpts",
-                "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"]
-            }));
-        }
         if self.config.runtime.runc.systemd_cgroup {
             // Docker-parity (cgroupns=private): expose the container's own
             // scope as /sys/fs/cgroup so cgroup-aware workloads (systemd in a
