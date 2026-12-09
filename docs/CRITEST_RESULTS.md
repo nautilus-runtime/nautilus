@@ -18,6 +18,12 @@
 
 完整未过滤的 `critest v1.37.0` 对同一隔离 Runtime 和 Image socket 运行，**107 通过、0 失败、35 跳过**（281.391 秒），结束时无残留 Pod 或容器。Linux Rust 测试 138 通过、0 失败、8 项默认忽略，Linux guest Go 测试 10 项通过。Clippy 的 29 项诊断和格式检查涉及的 31 个文件均与基线一致。
 
+## 2026-12-09 原生 OCI 默认 DNS（#97）
+
+在隔离 ARM64 Linux `6.8.0-117-generic` 节点用 `crictl v1.37.0` 对照 `f624216`。无显式 CRI DNS 时，基线的 host-network 容器缺少 `/etc/resolv.conf`。候选版的 host-network 和独立网络容器都采用节点 DNS 配置并成功发起 DNS 查询。未配置节点 DNS 时，验证了复制节点 resolver 文件，以及在独立网络中从 systemd-resolved 的 loopback stub 切换到上游 resolver 文件。另验证显式 CRI DNS 和直接挂载的 resolver 各自优先，以及 `/etc/hosts` 仍可用。
+
+未过滤的 `critest v1.37.0` 对同一隔离 Unix socket 的 Runtime 和 Image 端点运行，**105 通过、2 失败、35 跳过**，耗时 280.618 秒。两项失败为同节点基线已复现的 `rshared` 挂载传播和 capability 用例的 `NET_RAW` 错误。Linux 串行 Rust 测试 139 通过、0 失败、8 项默认忽略。严格 Clippy 保留基线的 89 项诊断，格式检查仍涉及基线的 31 个文件。
+
 ## 2026-11-26 原生 OCI 沙箱网络命名空间
 
 在 pro6000 的隔离 Debian 13 节点（Linux `6.12.118+deb13-cloud-amd64`、systemd 257）使用上游 kubelet `v1.37.2` 并排运行 `hostNetwork: true` 和普通 CNI 静态 Pod。旧版原生沙箱缺少 `linux.namespaces.options`，kubelet 判定网络模式不匹配并停止 hostNetwork 容器。修复版 `9795fce` 从已持久化的 Pod 状态报告 `NODE` 和 `POD`，同时核对两种容器的实际网络命名空间分别与宿主相同和独立。

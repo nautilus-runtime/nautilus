@@ -20,6 +20,28 @@ use super::ResourceLimits;
 
 mod resize;
 
+fn host_resolv_conf(host_network: bool) -> std::io::Result<Option<Vec<u8>>> {
+    let config = match std::fs::read("/etc/resolv.conf") {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // The systemd-resolved stub listens on the host's loopback interface.
+    let uses_host_stub = String::from_utf8_lossy(&config).lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some("nameserver")
+            && matches!(fields.next(), Some("127.0.0.53" | "127.0.0.54"))
+    });
+    if !host_network && uses_host_stub {
+        match std::fs::read("/run/systemd/resolve/resolv.conf") {
+            Ok(upstream) => return Ok(Some(upstream)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(config))
+}
+
 fn set_oci_resources(spec: &mut serde_json::Value, r: &ResourceLimits) {
     let mut cpu = serde_json::Map::new();
     if r.cpu_shares > 0 {
@@ -812,18 +834,41 @@ impl RuncBackend {
                 ));
             }
             crate::storage::unpack::write_etc_file(&image_root, "etc/hosts", hosts.as_bytes())?;
-            if !dns_servers.is_empty() {
-                let mut rc = String::new();
-                if !dns_searches.is_empty() {
-                    rc.push_str(&format!("search {}\n", dns_searches.join(" ")));
+        }
+        if !volumes
+            .iter()
+            .any(|mount| Path::new(&mount.container_path) == Path::new("/etc/resolv.conf"))
+        {
+            let defaults = &self.config.network.dns;
+            let resolver =
+                if !dns_servers.is_empty() || !dns_searches.is_empty() || !dns_options.is_empty() {
+                    Some((dns_servers, dns_searches, dns_options))
+                } else if !defaults.nameservers.is_empty() {
+                    Some((
+                        defaults.nameservers.as_slice(),
+                        defaults.search_domains.as_slice(),
+                        defaults.options.as_slice(),
+                    ))
+                } else {
+                    None
+                };
+            let config = if let Some((servers, searches, options)) = resolver {
+                let mut text = String::new();
+                if !searches.is_empty() {
+                    text.push_str(&format!("search {}\n", searches.join(" ")));
                 }
-                for ns in dns_servers {
-                    rc.push_str(&format!("nameserver {ns}\n"));
+                for server in servers {
+                    text.push_str(&format!("nameserver {server}\n"));
                 }
-                if !dns_options.is_empty() {
-                    rc.push_str(&format!("options {}\n", dns_options.join(" ")));
+                if !options.is_empty() {
+                    text.push_str(&format!("options {}\n", options.join(" ")));
                 }
-                crate::storage::unpack::write_etc_file(&image_root, "etc/resolv.conf", rc.as_bytes())?;
+                Some(text.into_bytes())
+            } else {
+                host_resolv_conf(host_net)?
+            };
+            if let Some(config) = config {
+                crate::storage::unpack::write_etc_file(&image_root, "etc/resolv.conf", &config)?;
             }
         }
 
