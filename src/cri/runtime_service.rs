@@ -799,162 +799,22 @@ impl NautilusRuntimeService {
             pod_sandbox_id: pod_id,
         }))
     }
-}
 
-#[tonic::async_trait]
-impl RuntimeService for NautilusRuntimeService {
-    async fn version(
-        &self,
-        _request: Request<VersionRequest>,
-    ) -> Result<Response<VersionResponse>, Status> {
-        version::version(_request).await
-    }
-
-    async fn run_pod_sandbox(
-        &self,
-        request: Request<RunPodSandboxRequest>,
-    ) -> Result<Response<RunPodSandboxResponse>, Status> {
-        let standalone = includes_standalone(&request);
-        let req = request.into_inner();
-        if !standalone {
-            return self.run_sandbox(req, false).await;
-        }
-
-        // A standalone request has no kubelet to reclaim its unclaimed sandbox.
-        let runtime = self.clone();
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let result = runtime.run_sandbox(req, true).await;
-            if let Err(Ok(response)) = reply.send(result) {
-                let id = response.into_inner().pod_sandbox_id;
-                if let Err(error) = runtime
-                    .remove_pod_sandbox(Request::new(RemovePodSandboxRequest {
-                        pod_sandbox_id: id.clone(),
-                    }))
-                    .await
-                {
-                    tracing::warn!(pod_id = %id, %error, "unclaimed standalone sandbox retained for cleanup");
-                }
-            }
-        });
-        receive.await.map_err(|_| Status::internal("sandbox setup task stopped"))?
-    }
-
-    async fn stop_pod_sandbox(
-        &self,
-        request: Request<StopPodSandboxRequest>,
-    ) -> Result<Response<StopPodSandboxResponse>, Status> {
-        let req = request.into_inner();
+    #[allow(clippy::result_large_err)] // Keep the CRI status type across the deadline.
+    async fn create_workload(&self, req: CreateContainerRequest) -> Result<String, Status> {
         let _guard = self.pod_manager.operation_guard(&req.pod_sandbox_id).await;
+        let config = req
+            .config
+            .ok_or_else(|| Status::invalid_argument("Container config is required"))?;
 
-        self.stop_sandbox(&req.pod_sandbox_id).await?;
-
-        Ok(Response::new(StopPodSandboxResponse {}))
-    }
-
-    async fn remove_pod_sandbox(
-        &self,
-        request: Request<RemovePodSandboxRequest>,
-    ) -> Result<Response<RemovePodSandboxResponse>, Status> {
-        let only_implicit_empty = request.metadata().contains_key("nautilus-if-implicit-empty");
-        let id = request.into_inner().pod_sandbox_id;
-        let _guard = self.pod_manager.operation_guard(&id).await;
-        if let Some(pod) = self.pod_manager.get_pod_state(&id).await.map_err(Status::from)? {
-            if only_implicit_empty && (
-                pod.namespace != "ctl"
-                || pod.labels.get("nautilus.ctl").map(String::as_str) != Some("true")
-                || !self.container_manager.list_containers_in_pod(&id).await.map_err(Status::from)?.is_empty()
-            ) {
-                return Ok(Response::new(RemovePodSandboxResponse {}));
-            }
-            self.stop_sandbox(&id).await?;
-            self.pod_manager.remove_pod_locked(&id).await.map_err(Status::from)?;
-        }
-        Ok(Response::new(RemovePodSandboxResponse {}))
-    }
-
-    async fn pod_sandbox_status(
-        &self,
-        request: Request<PodSandboxStatusRequest>,
-    ) -> Result<Response<PodSandboxStatusResponse>, Status> {
-        let req = request.into_inner();
-        let pod = self.pod_manager.get_pod_state(&req.pod_sandbox_id).await
-            .map_err(Status::from)?
-            .ok_or_else(|| Status::not_found(format!("pod sandbox {} not found", req.pod_sandbox_id)))?;
-
-        let mut state = sandbox_state(&pod.status);
-        let mut info = HashMap::new();
-        if pod.runtime_handler == "vm" && (req.verbose || (pod.vm_attempt.is_some() && pod.status == PodStatus::Running)) {
-            let health = self.pod_manager.observe_vm(&pod).await;
-            if !matches!(health, Ok(Some(_))) { state = PodSandboxState::SandboxNotready; }
-            let details = match health {
-                Ok(Some(id)) => serde_json::json!({ "guestReachable": true, "bootId": id }),
-                Ok(None) => serde_json::json!({ "guestReachable": false }),
-                Err(error) => serde_json::json!({ "guestReachable": null, "error": error.to_string() }),
-            };
-            if req.verbose { info.insert("nautilus.vm".into(), details.to_string()); }
-        }
-
-        Ok(Response::new(PodSandboxStatusResponse {
-            status: Some(pod_status(pod, state)),
-            info,
-            containers_statuses: Vec::new(),
-            timestamp: 0,
-        }))
-    }
-
-    async fn list_pod_sandbox(
-        &self,
-        request: Request<ListPodSandboxRequest>,
-    ) -> Result<Response<ListPodSandboxResponse>, Status> {
-        let include = includes_standalone(&request);
-        let req = request.into_inner();
-        let pods = self.pod_manager.list_pods().await
-            .map_err(|e| Status::internal(format!("Failed to list pods: {}", e)))?;
-
-        let filter = req.filter.as_ref();
-        let candidates = pods.into_iter().filter(|p| (include || !p.standalone) && filter.is_none_or(|f| {
-            (f.id.is_empty() || f.id == p.id) &&
-                f.label_selector.iter().all(|(k, v)| p.labels.get(k) == Some(v))
-        }));
-        let items = futures::stream::iter(candidates).map(|mut p| async move {
-            if p.vm_attempt.is_some() && p.status == PodStatus::Running &&
-                !matches!(self.pod_manager.observe_vm(&p).await, Ok(Some(_))) {
-                p.status = PodStatus::Unknown;
-            }
-            if !matches_sandbox_state(filter.and_then(|f| f.state.as_ref()), &p.status) {
-                return None;
-            }
-            Some(runtime::v1::PodSandbox {
-                id: p.id,
-                metadata: Some(PodSandboxMetadata { name: p.name, uid: p.uid, namespace: p.namespace,
-                    attempt: p.vm_attempt.as_ref().map_or(p.attempt, |a| a.attempt) }),
-                state: sandbox_state(&p.status) as i32,
-                created_at: p.created_at.timestamp_nanos_opt().unwrap_or(0),
-                labels: p.labels, annotations: p.annotations, runtime_handler: p.runtime_handler,
-            })
-        }).buffered(8).filter_map(futures::future::ready).collect().await;
-
-        Ok(Response::new(ListPodSandboxResponse { items }))
-    }
-
-    async fn create_container(
-        &self,
-        request: Request<CreateContainerRequest>,
-    ) -> Result<Response<CreateContainerResponse>, Status> {
-        let req = request.into_inner();
-        let _guard = self.pod_manager.operation_guard(&req.pod_sandbox_id).await;
-        let config = req.config.ok_or_else(|| {
-            Status::invalid_argument("Container config is required")
-        })?;
-        
-        let metadata = config.metadata.as_ref().ok_or_else(|| {
-            Status::invalid_argument("Container metadata is required")
-        })?;
-        
-        let image = config.image.as_ref().ok_or_else(|| {
-            Status::invalid_argument("Container image is required")
-        })?;
+        let metadata = config
+            .metadata
+            .clone()
+            .ok_or_else(|| Status::invalid_argument("Container metadata is required"))?;
+        let image = config
+            .image
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("Container image is required"))?;
 
         // P1b: in-process policy gate before any resource work.
         self.policy
@@ -1220,32 +1080,232 @@ impl RuntimeService for NautilusRuntimeService {
             }
         }
 
-        let image_ref = self.images.workload_reference(&image.image).await.map_err(Status::from)?;
-        let container_id = self.container_manager.create_with_process_options(crate::runtime::container::CreateWorkload {
-            pod_id:&req.pod_sandbox_id, name:&metadata.name, image:&image_ref, sandbox_kind:&pod.runtime_handler,
-            command: config.command, args: config.args, log_path: &config.log_path,
-            volumes: config
-                .mounts
-                .iter()
-                .map(|m| crate::sandbox::VolumeMount {
-                    host_path: std::path::PathBuf::from(m.host_path.as_str()),
-                    container_path: m.container_path.clone(),
-                    readonly: m.readonly,
-                    propagation: cri_propagation_to_oci(m.propagation),
-                })
-                .collect(),
-            env, resources, security, labels:config.labels, annotations:config.annotations, stdin:config.stdin,
-            working_dir:&config.working_dir, strict_groups, tty:config.tty, stdin_once:config.stdin_once, attempt:metadata.attempt,
-        }).await.map_err(Status::from)?;
-        
-        if let Err(error) = self.pod_manager.add_container_to_pod(&req.pod_sandbox_id, &container_id).await {
-            self.container_manager.remove_container(&container_id).await.map_err(Status::from)?;
-            return Err(Status::from(error));
+        let image_ref = self
+            .images
+            .workload_reference(&image.image)
+            .await
+            .map_err(Status::from)?;
+        let container_manager = self.container_manager.clone();
+        let pod_manager = self.pod_manager.clone();
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        // Blocking rootfs preparation can outlive the RPC. Keep the Pod locked
+        // until the container is linked or an unclaimed result is removed.
+        tokio::spawn(async move {
+            let _guard = _guard;
+            let result = async {
+                let container_id = container_manager
+                    .create_with_process_options(crate::runtime::container::CreateWorkload {
+                        pod_id: &req.pod_sandbox_id,
+                        name: &metadata.name,
+                        image: &image_ref,
+                        sandbox_kind: &pod.runtime_handler,
+                        command: config.command,
+                        args: config.args,
+                        log_path: &config.log_path,
+                        volumes: config
+                            .mounts
+                            .iter()
+                            .map(|m| crate::sandbox::VolumeMount {
+                                host_path: std::path::PathBuf::from(&m.host_path),
+                                container_path: m.container_path.clone(),
+                                readonly: m.readonly,
+                                propagation: cri_propagation_to_oci(m.propagation),
+                            })
+                            .collect(),
+                        env,
+                        resources,
+                        security,
+                        labels: config.labels,
+                        annotations: config.annotations,
+                        stdin: config.stdin,
+                        working_dir: &config.working_dir,
+                        strict_groups,
+                        tty: config.tty,
+                        stdin_once: config.stdin_once,
+                        attempt: metadata.attempt,
+                    })
+                    .await
+                    .map_err(Status::from)?;
+                if let Err(error) = pod_manager
+                    .add_container_to_pod(&req.pod_sandbox_id, &container_id)
+                    .await
+                {
+                    container_manager.remove_container(&container_id).await?;
+                    return Err(Status::from(error));
+                }
+                Ok(container_id)
+            }
+            .await;
+            if let Err(Ok(container_id)) = reply.send(result) {
+                let cleanup = async {
+                    container_manager.remove_container(&container_id).await?;
+                    pod_manager
+                        .remove_container_from_pod(&req.pod_sandbox_id, &container_id)
+                        .await
+                }
+                .await;
+                if let Err(error) = cleanup {
+                    tracing::warn!(%container_id, %error, "unclaimed container cleanup failed");
+                }
+            }
+        });
+        receive
+            .await
+            .map_err(|_| Status::internal("container creation task stopped"))?
+    }
+}
+
+#[tonic::async_trait]
+impl RuntimeService for NautilusRuntimeService {
+    async fn version(
+        &self,
+        _request: Request<VersionRequest>,
+    ) -> Result<Response<VersionResponse>, Status> {
+        version::version(_request).await
+    }
+
+    async fn run_pod_sandbox(
+        &self,
+        request: Request<RunPodSandboxRequest>,
+    ) -> Result<Response<RunPodSandboxResponse>, Status> {
+        let standalone = includes_standalone(&request);
+        let req = request.into_inner();
+        if !standalone {
+            return self.run_sandbox(req, false).await;
         }
 
-        Ok(Response::new(CreateContainerResponse {
-            container_id,
+        // A standalone request has no kubelet to reclaim its unclaimed sandbox.
+        let runtime = self.clone();
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = runtime.run_sandbox(req, true).await;
+            if let Err(Ok(response)) = reply.send(result) {
+                let id = response.into_inner().pod_sandbox_id;
+                if let Err(error) = runtime
+                    .remove_pod_sandbox(Request::new(RemovePodSandboxRequest {
+                        pod_sandbox_id: id.clone(),
+                    }))
+                    .await
+                {
+                    tracing::warn!(pod_id = %id, %error, "unclaimed standalone sandbox retained for cleanup");
+                }
+            }
+        });
+        receive.await.map_err(|_| Status::internal("sandbox setup task stopped"))?
+    }
+
+    async fn stop_pod_sandbox(
+        &self,
+        request: Request<StopPodSandboxRequest>,
+    ) -> Result<Response<StopPodSandboxResponse>, Status> {
+        let req = request.into_inner();
+        let _guard = self.pod_manager.operation_guard(&req.pod_sandbox_id).await;
+
+        self.stop_sandbox(&req.pod_sandbox_id).await?;
+
+        Ok(Response::new(StopPodSandboxResponse {}))
+    }
+
+    async fn remove_pod_sandbox(
+        &self,
+        request: Request<RemovePodSandboxRequest>,
+    ) -> Result<Response<RemovePodSandboxResponse>, Status> {
+        let only_implicit_empty = request.metadata().contains_key("nautilus-if-implicit-empty");
+        let id = request.into_inner().pod_sandbox_id;
+        let _guard = self.pod_manager.operation_guard(&id).await;
+        if let Some(pod) = self.pod_manager.get_pod_state(&id).await.map_err(Status::from)? {
+            if only_implicit_empty && (
+                pod.namespace != "ctl"
+                || pod.labels.get("nautilus.ctl").map(String::as_str) != Some("true")
+                || !self.container_manager.list_containers_in_pod(&id).await.map_err(Status::from)?.is_empty()
+            ) {
+                return Ok(Response::new(RemovePodSandboxResponse {}));
+            }
+            self.stop_sandbox(&id).await?;
+            self.pod_manager.remove_pod_locked(&id).await.map_err(Status::from)?;
+        }
+        Ok(Response::new(RemovePodSandboxResponse {}))
+    }
+
+    async fn pod_sandbox_status(
+        &self,
+        request: Request<PodSandboxStatusRequest>,
+    ) -> Result<Response<PodSandboxStatusResponse>, Status> {
+        let req = request.into_inner();
+        let pod = self.pod_manager.get_pod_state(&req.pod_sandbox_id).await
+            .map_err(Status::from)?
+            .ok_or_else(|| Status::not_found(format!("pod sandbox {} not found", req.pod_sandbox_id)))?;
+
+        let mut state = sandbox_state(&pod.status);
+        let mut info = HashMap::new();
+        if pod.runtime_handler == "vm" && (req.verbose || (pod.vm_attempt.is_some() && pod.status == PodStatus::Running)) {
+            let health = self.pod_manager.observe_vm(&pod).await;
+            if !matches!(health, Ok(Some(_))) { state = PodSandboxState::SandboxNotready; }
+            let details = match health {
+                Ok(Some(id)) => serde_json::json!({ "guestReachable": true, "bootId": id }),
+                Ok(None) => serde_json::json!({ "guestReachable": false }),
+                Err(error) => serde_json::json!({ "guestReachable": null, "error": error.to_string() }),
+            };
+            if req.verbose { info.insert("nautilus.vm".into(), details.to_string()); }
+        }
+
+        Ok(Response::new(PodSandboxStatusResponse {
+            status: Some(pod_status(pod, state)),
+            info,
+            containers_statuses: Vec::new(),
+            timestamp: 0,
         }))
+    }
+
+    async fn list_pod_sandbox(
+        &self,
+        request: Request<ListPodSandboxRequest>,
+    ) -> Result<Response<ListPodSandboxResponse>, Status> {
+        let include = includes_standalone(&request);
+        let req = request.into_inner();
+        let pods = self.pod_manager.list_pods().await
+            .map_err(|e| Status::internal(format!("Failed to list pods: {}", e)))?;
+
+        let filter = req.filter.as_ref();
+        let candidates = pods.into_iter().filter(|p| (include || !p.standalone) && filter.is_none_or(|f| {
+            (f.id.is_empty() || f.id == p.id) &&
+                f.label_selector.iter().all(|(k, v)| p.labels.get(k) == Some(v))
+        }));
+        let items = futures::stream::iter(candidates).map(|mut p| async move {
+            if p.vm_attempt.is_some() && p.status == PodStatus::Running &&
+                !matches!(self.pod_manager.observe_vm(&p).await, Ok(Some(_))) {
+                p.status = PodStatus::Unknown;
+            }
+            if !matches_sandbox_state(filter.and_then(|f| f.state.as_ref()), &p.status) {
+                return None;
+            }
+            Some(runtime::v1::PodSandbox {
+                id: p.id,
+                metadata: Some(PodSandboxMetadata { name: p.name, uid: p.uid, namespace: p.namespace,
+                    attempt: p.vm_attempt.as_ref().map_or(p.attempt, |a| a.attempt) }),
+                state: sandbox_state(&p.status) as i32,
+                created_at: p.created_at.timestamp_nanos_opt().unwrap_or(0),
+                labels: p.labels, annotations: p.annotations, runtime_handler: p.runtime_handler,
+            })
+        }).buffered(8).filter_map(futures::future::ready).collect().await;
+
+        Ok(Response::new(ListPodSandboxResponse { items }))
+    }
+
+    async fn create_container(
+        &self,
+        request: Request<CreateContainerRequest>,
+    ) -> Result<Response<CreateContainerResponse>, Status> {
+        let timeout = self._config.cri.request_timeout()?;
+        let container_id =
+            tokio::time::timeout(timeout, self.create_workload(request.into_inner()))
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded(format!(
+                        "CreateContainer exceeded cri.request_timeout ({timeout:?})"
+                    ))
+                })??;
+        Ok(Response::new(CreateContainerResponse { container_id }))
     }
 
     async fn start_container(

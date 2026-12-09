@@ -236,6 +236,34 @@ pub struct CriConfig {
     pub max_send_message_size: String,
 }
 
+impl CriConfig {
+    pub(crate) fn request_timeout(&self) -> Result<std::time::Duration> {
+        use crate::core::Error;
+
+        let timeout = humantime::parse_duration(&self.request_timeout)
+            .map_err(|err| Error::Config(format!("invalid cri.request_timeout: {err}")))?;
+        if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
+            return Err(Error::Config(
+                "cri.request_timeout must be a positive, representable duration".into(),
+            ));
+        }
+        Ok(timeout)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cri_request_timeout_requires_a_positive_duration() {
+    let mut cri = Config::default().cri;
+    assert_eq!(cri.request_timeout().unwrap().as_secs(), 30);
+    cri.request_timeout = "250ms".into();
+    assert_eq!(cri.request_timeout().unwrap().as_millis(), 250);
+    for invalid in ["", "30", "0s"] {
+        cri.request_timeout = invalid.into();
+        assert!(cri.request_timeout().is_err());
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
@@ -563,8 +591,11 @@ impl Config {
         }
 
         // Validate CRI configuration
+        self.cri.request_timeout()?;
         if self.cri.max_concurrent_streams == 0 {
-            return Err(crate::core::Error::Config("max_concurrent_streams must be greater than 0".to_string()));
+            return Err(crate::core::Error::Config(
+                "max_concurrent_streams must be greater than 0".to_string(),
+            ));
         }
 
         // Validate limits configuration

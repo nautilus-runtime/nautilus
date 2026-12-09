@@ -4,6 +4,23 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-09 CRI CreateContainer 服务端超时（#99）
+
+在隔离 ARM64 Linux `6.8.0-117-generic` 节点，通过 `crictl v1.37.0` 请求真实 Unix socket。离线 daemon 使用已缓存的 OCI HTTPD manifest 和全部镜像层，rootfs 快照从空目录创建。验收脚本暂持快照分片锁以控制准备时间。[CRI 验收脚本](../tests/native_create_timeout_acceptance.py)
+
+| 场景 | 客户端时限 | 实测 CreateContainer 结果 |
+|---|---:|---|
+| 服务端配置 `30s`，准备持续阻塞 | 45 秒 | 30.050 秒返回服务端 `DeadlineExceeded` |
+| 服务端配置 `1s`，准备持续阻塞 | 16 秒 | 1.025 秒返回服务端 `DeadlineExceeded` |
+| 服务端配置 `30s`，调用方先到期 | 2 秒 | 2.043 秒返回客户端 `DeadlineExceeded` |
+| 服务端配置 `30s`，允许 rootfs 准备完毕 | 45 秒 | 18.336 秒成功，随后启动并通过 ExecSync 验证 |
+
+超时后释放快照锁，确认容器记录和 bundle 均清理，再在同一 Pod 重试。三种超时场景的重试均只留下一个容器和 bundle，并完成 Start 与 ExecSync。基线 `f624216` 的同一阻塞请求在 30 秒时仍未返回，由 45 秒客户端时限结束等待。
+
+未过滤的 `critest v1.37.0` 对同一隔离 Unix socket 的 Runtime 和 Image 端点运行，**102 通过、5 失败、35 跳过**，耗时 581.671 秒。两个失败为节点基线已复现的 `rshared` 挂载传播和 capability 用例的 `NET_RAW` 错误。两个镜像用例拉取 `registry.k8s.io/pause:3.9` 时在上游重定向连接超时。另一个失败发生在 host-network 端口转发用例的 `AfterEach`，Pod 的 PID namespace holder 未退出。候选版与基线单独复跑该用例均通过。
+
+Linux 串行 Rust 测试 140 通过、0 失败、8 项默认忽略。严格 Clippy 与基线同为 89 项诊断，格式检查仍涉及基线的 31 个文件。
+
 ## 2026-11-26 Pod VM OCI 镜像快照复用
 
 在 pro6000 的隔离 Debian 13 KVM 节点验证 Nautilus Release 构建 `8526792`，宿主 Linux `6.12.118+deb13-cloud-amd64`、Cloud Hypervisor `v55.0`、virtiofsd `1.13.2`、guest Linux `5.15.0-191-generic`。真实 CRI 验证同一镜像快照可供同 Pod 的两个容器使用，各有独立的 upper，镜像文件的写入和删除互相隔离。验证了只读根、daemon 重启后写入保留、发布中断后的重复回滚、容器删除后即时卸载、virtiofsd 异常退出和最终零残留。关闭 OverlayFS 后重复运行同一 VM 场景，逐容器解包路径也通过。[Issue #76](https://github.com/nautilus-runtime/nautilus/issues/76)
