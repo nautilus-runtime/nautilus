@@ -103,6 +103,14 @@ WASI Preview 1 的两个 handler 别名共做了 9 次空输入和二进制输�
 
 完整未过滤的 `critest` v1.37.0 对同一隔离 socket 运行 Runtime 和 Image 验收，**105 通过、0 失败、37 跳过**，耗时 301.533 秒。结束时 CRI Pod 与容器均为零。
 
+## 2026-12-09 原生 OCI Exec 的 systemd 子 cgroup（#100）
+
+在隔离 ARM64 Linux `6.8.0-117-generic` 节点用 `crictl v1.37.0` 对照 `f624216`。init 位于已委派控制器的 `work/controller` 子 cgroup 时，基线的流式 Exec 和 ExecSync 均返回 `EBUSY`。候选版两者均退出 0，且报告的 cgroup 与 init 完全相同。
+
+同一隔离 cgroupfs daemon 的 Unix socket 用作 Runtime 和 Image 端点，未过滤的 `critest v1.37.0` 为 **103 通过、4 失败、35 跳过**，耗时 380.296 秒。基线已复现 `rshared` 挂载传播和 capability 用例的 `NET_RAW` 失败。另两项发生在日志重开和 seccomp unconfined 用例的 `AfterEach` 清理阶段，候选版和基线定向重复各三次均通过。
+
+Linux 串行 Rust 测试 140 通过、0 失败、8 项默认忽略。严格 Clippy 保留基线的 89 项诊断，格式检查报告与基线相同的 31 个文件。
+
 ## 2026-11-25 原生 OCI init Attach
 
 在 pro6000 的隔离 Debian 13 节点（Linux 6.12.118）使用 Kubernetes v1.37.2 验证 `f046243`。管道模式连接 PID 1，返回首条 stdout、独立 stderr 和 stdin 输入。客户端关闭 stdin 后，init 观察到 EOF，输出仍进入 CRI 日志，`kubectl attach` 返回退出码 37。TTY 模式首次接入时读取启动输出，窗口从 24×80 调到 33×101。断开后重连同一个 init，Ctrl-C 触发 init 的信号处理并返回退出码 42。删除测试命名空间后 CRI 中没有该命名空间的 Pod sandbox 或容器。[真实 kubelet 验收脚本](../tests/kubelet_oci_attach_acceptance.py)

@@ -157,6 +157,19 @@ fn cgroup_v2_relative(path: &Path) -> Option<&Path> {
     .then_some(relative)
 }
 
+fn cgroup_v2_member(membership: &str) -> Option<PathBuf> {
+    let member = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    Some(Path::new("/sys/fs/cgroup").join(cgroup_v2_relative(Path::new(member))?))
+}
+
+fn systemd_scope_for_member<'a>(id: &str, configured: &Path, member: &'a Path) -> Option<&'a Path> {
+    member
+        .ancestors()
+        .find(|scope| matches_systemd_scope(id, configured, scope))
+}
+
 fn owned_cgroup_v2(
     id: &str,
     configured: &Path,
@@ -164,21 +177,60 @@ fn owned_cgroup_v2(
     systemd: bool,
 ) -> Option<PathBuf> {
     let root = Path::new("/sys/fs/cgroup");
-    let member = membership
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))?;
-    let member = root.join(cgroup_v2_relative(Path::new(member))?);
+    let member = cgroup_v2_member(membership)?;
     if systemd {
-        return member
-            .ancestors()
-            .find(|scope| matches_systemd_scope(id, configured, scope))
-            .map(Path::to_owned);
+        return systemd_scope_for_member(id, configured, &member).map(Path::to_owned);
     }
 
     let relative = cgroup_v2_relative(configured)?;
     let scope = root.join(relative);
     (relative.file_name() == Some(std::ffi::OsStr::new(id)) && member.starts_with(&scope))
         .then_some(scope)
+}
+
+fn systemd_exec_sub_cgroup(
+    id: &str,
+    configured: &Path,
+    membership: &str,
+) -> Result<Option<String>> {
+    let outside_scope =
+        || Error::Runtime(format!("container {id} init is outside its systemd cgroup"));
+    let member = cgroup_v2_member(membership).ok_or_else(&outside_scope)?;
+    let scope = systemd_scope_for_member(id, configured, &member).ok_or_else(outside_scope)?;
+    let sub_cgroup = member.strip_prefix(scope).expect("scope is an ancestor");
+    if sub_cgroup.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    // libcgroups encodes the sub-cgroup in systemd's colon-delimited path.
+    let sub_cgroup = sub_cgroup
+        .to_str()
+        .filter(|path| !path.contains(':'))
+        .ok_or_else(|| {
+            Error::Runtime(format!(
+                "container {id} init has an unsupported systemd sub-cgroup path"
+            ))
+        })?;
+    Ok(Some(sub_cgroup.to_owned()))
+}
+
+fn exec_sub_cgroup(root: &Path, id: &str) -> Result<Option<String>> {
+    use libcgroups::common::{get_cgroup_setup, CgroupSetup};
+
+    let root = root.join(id);
+    let state = OciState::load(&root)
+        .map_err(|e| Error::Runtime(format!("load container {id} for exec: {e}")))?;
+    if !state.use_systemd || !matches!(get_cgroup_setup(), Ok(CgroupSetup::Unified)) {
+        return Ok(None);
+    }
+    let pid = state
+        .pid
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| Error::Runtime(format!("container {id} has no init PID")))?;
+    let config = Container { state, root }
+        .spec()
+        .map_err(|e| Error::Runtime(format!("load container {id} cgroup for exec: {e}")))?;
+    let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    systemd_exec_sub_cgroup(id, &config.cgroup_path, &membership)
 }
 
 // The init can exit between libcontainer's liveness check and its next
@@ -1412,6 +1464,7 @@ impl RuncBackend {
                 .with_stdout(out_owned)
                 .with_stderr(err_owned)
                 .as_tenant()
+                .with_sub_cgroup(exec_sub_cgroup(&root, &id)?)
                 .with_container_args(cmd_args)
                 .with_env(env_map);
             if let Some(u) = init_uid {
@@ -1661,6 +1714,7 @@ impl RuncBackend {
                     .with_stdout(c_out_fd)
                     .with_stderr(c_err_fd)
                     .as_tenant()
+                    .with_sub_cgroup(exec_sub_cgroup(&root, &id)?)
                     .with_container_args(cmd_args)
                     .with_env(env_map);
                 if let Some(u) = init_uid {
@@ -1962,6 +2016,31 @@ mod stop_tests {
                 "/sys/fs/cgroup/system.slice/youki-init.scope"
             ))
         );
+    }
+
+    #[test]
+    fn systemd_exec_uses_only_sub_cgroups_of_the_saved_scope() {
+        let config = Path::new(":youki:init");
+        let scope = "0::/system.slice/youki-init.scope";
+        assert_eq!(
+            systemd_exec_sub_cgroup("init", config, scope).unwrap(),
+            None
+        );
+        assert_eq!(
+            systemd_exec_sub_cgroup("init", config, &format!("{scope}/work/controller")).unwrap(),
+            Some("work/controller".to_owned())
+        );
+        for member in [
+            "0::/system.slice/youki-peer.scope/work",
+            "0::/other.slice/youki-init.scope/work",
+            "0::/system.slice/youki-init.scope/../peer",
+            "0::/system.slice/youki-init.scope/work:peer",
+        ] {
+            assert!(
+                systemd_exec_sub_cgroup("init", config, member).is_err(),
+                "{member}"
+            );
+        }
     }
 
     #[test]
