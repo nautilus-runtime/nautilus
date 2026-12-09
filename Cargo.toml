@@ -86,6 +86,7 @@ uuid = { version = "1.0", features = ["v4"] }
 
 # Time handling
 chrono = { version = "0.4", features = ["serde"] }
+humantime = "2"
 
 # Random number generation
 rand = "0.8"

@@ -80,7 +80,7 @@ masquerade = true                           # 启用 NAT 伪装
 # CRI 服务配置
 listen_address = "unix:///var/run/nautilus/nautilus.sock" # 监听地址
 max_concurrent_streams = 1000               # 最大并发流数量
-request_timeout = "30s"                     # 请求超时时间
+request_timeout = "30s"                     # CreateContainer 服务端上限，客户端可设置更短时限
 stream_idle_timeout = "4h"                  # 流空闲超时时间
 max_recv_message_size = "16MB"              # 最大接收消息大小
 max_send_message_size = "16MB"              # 最大发送消息大小

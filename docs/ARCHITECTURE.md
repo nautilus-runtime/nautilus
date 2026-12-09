@@ -268,6 +268,8 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
 | `[policy]` | enabled、path、hooks、fail_closed、fuel_limit、timeout_ms |
 | `[registry]/[auth]/[limits]/[proxy]/[debug]` | registry 认证、资源限额、代理、调试 |
 
+`[cri].request_timeout` 为 `CreateContainer` 设置服务端时限，默认 `30s`，涵盖等待 Pod 锁、镜像准备和容器状态登记。到期返回 gRPC `DeadlineExceeded`；调用方也可以设置更短的时限。RPC 结束时仍在进行的 rootfs 准备会在 Pod 锁内完成并清理未交付的容器及 bundle，共享镜像快照可供后续请求复用。
+
 ## 5. 生产就绪项(已落地)
 
 - SIGINT + SIGTERM 共用优雅退出路径(systemd stop 走 SIGTERM);socket 文件清理
