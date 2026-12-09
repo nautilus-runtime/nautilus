@@ -619,8 +619,26 @@ pub async fn materialize_rootfs(
     prepare_root(config, image_ref, rootfs_dir, None).await
 }
 
-pub(crate) async fn prepare_bundle(config: &Config, image_ref: &str, bundle: &Path, overlay: bool) -> Result<ImageWorkload> {
-    prepare_root(config, image_ref, &bundle.join("rootfs"), overlay.then_some(bundle)).await
+pub(crate) async fn prepare_bundle(
+    config: &Config,
+    image_ref: &str,
+    bundle: &Path,
+    overlay: bool,
+) -> Result<ImageWorkload> {
+    let limit = config.storage.overlay.writable_layer_limit_bytes;
+    if limit != 0 && !(overlay && config.storage.overlay.enabled) {
+        return Err(Error::Precondition(
+            "writable layer quota requires OverlayFS without bidirectional mounts".into(),
+        ));
+    }
+    prepare_root_inner(
+        config,
+        image_ref,
+        &bundle.join("rootfs"),
+        overlay.then_some(bundle),
+        limit,
+    )
+    .await
 }
 
 pub(crate) async fn prepare_root(
@@ -628,6 +646,16 @@ pub(crate) async fn prepare_root(
     image_ref: &str,
     rootfs_dir: &Path,
     snapshot_bundle: Option<&Path>,
+) -> Result<ImageWorkload> {
+    prepare_root_inner(config, image_ref, rootfs_dir, snapshot_bundle, 0).await
+}
+
+async fn prepare_root_inner(
+    config: &Config,
+    image_ref: &str,
+    rootfs_dir: &Path,
+    snapshot_bundle: Option<&Path>,
+    writable_limit: u64,
 ) -> Result<ImageWorkload> {
     let reference = resolve_ref(config, image_ref)?;
     // Offline fast path: cached manifest+config and every layer blob present.
@@ -660,7 +688,7 @@ pub(crate) async fn prepare_root(
         let key = cached.snapshot_key()?;
         let unpack = |dst: &Path| cached.unpack(dst, &image_dir);
         if let Some(bundle) = snapshot_bundle {
-            super::snapshot::prepare(&bundle, &root, &key, &options, unpack)?;
+            super::snapshot::prepare(&bundle, &root, &key, &options, writable_limit, unpack)?;
         } else {
             unpack(&root)?;
         }
