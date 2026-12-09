@@ -10,6 +10,14 @@
 
 未过滤的 `critest v1.37.0` 对同一隔离 Unix socket 验证 Runtime 和 Image，**107 通过、0 失败、35 跳过**（289.950 秒），剩余 Pod 和容器各为 0。Linux Rust 测试 139 通过、0 失败、8 项默认忽略。严格 Clippy 维持基线的 29 项诊断，格式检查仍涉及基线的 31 个文件。[同镜像与配额的 Kata A/B](VM_AGENT_LOOP.md#oci-rootfs-快照复用-ab)
 
+## 2026-12-09 原生 OCI 容器内 PTY
+
+在隔离的 Ubuntu 24.04 ARM64 节点（Linux `6.8.0-117-generic`）对比 `f624216` 和修复版。通过 `crictl v1.37.0` 启动 `tty=false`、UID 1001、capabilities 全部移除且启用 `no_new_privs` 的容器。旧版的 `forkpty()` 返回 `ENOENT`。修复版在 systemd 和 cgroupfs 驱动下均成功分配 PTY 并完成双向读写，`/dev/ptmx` 解析后的设备权限为 `0666`。真实 kubelet `v1.37.2` 通过管道 Attach、TTY 窗口调整、重连和 Ctrl-C 退出码验证。定向测试结束后没有残留 Pod 或容器。[问题 #98](https://github.com/nautilus-runtime/nautilus/issues/98) · [容器内 PTY 回归探针](../tests/native_pty_acceptance.py) · [kubelet Attach 验收](../tests/kubelet_oci_attach_acceptance.py)
+
+完整未过滤的 `critest v1.37.0` 对同一个隔离 CRI socket 验证 Runtime 和 Image，**105 通过、2 失败、35 跳过**（231.147 秒）。失败项为 `rshared` 挂载传播和移除 `NET_RAW` 时的 `capset` 错误。两项都在同一节点对 `f624216` 定向复现。capability 用例在两版均留下一个 Pod 和容器记录，需额外清理。
+
+Linux Rust 测试 139 通过、0 失败、8 项默认忽略。Rust 1.98.0 下，严格 Clippy 的 89 项诊断与同工具链基线一致。全库格式检查仍涉及基线中的 31 个文件。
+
 ## 2026-11-26 Pod VM guest 文件系统、进程与网络扩展指标
 
 在 pro6000 的隔离 Debian 13 KVM 节点验证 `780b258`。宿主 Linux `6.12.118+deb13-cloud-amd64`，Cloud Hypervisor `v55.0`，virtiofsd `1.13.2`，guest Linux `5.15.0-191-generic`。真实 kubelet `v1.37.2` 的 `/metrics/cadvisor` 与 CRI 列表和读至 EOF 的流式列表核对了两台 VM Pod、三个容器的 **118 条序列、29 个指标族**。同一 daemon 对运行中的旧 agent 回退到 `podStats`，保留全部 65 条原有 CPU 和内存序列。
