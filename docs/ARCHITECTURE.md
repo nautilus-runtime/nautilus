@@ -194,6 +194,17 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
 空闲快照立即回收，仍有容器引用的快照延迟到最后一个 bundle 卸载删除后回收。
 显式重新拉取同一镜像可撤销待回收标记。压缩层仍使用原有镜像缓存。
 
+`[storage.overlay].writable_layer_limit_bytes` 为每个新原生 OCI 容器的 upper 和 work
+设置同一个文件系统项目硬配额，默认 `0`，表示关闭。启用时填写 1024 的整数倍，并为
+`storage.container_dir` 所在的 XFS 或 ext4 启用项目配额强制执行（`prjquota`），ext4 格式还需包含
+`project` 和 `quota` 特性及项目配额 inode。宿主内核须支持 `quotactl_fd`。同一文件系统上将
+`0x4e410000` 到 `0x4e41ffff` 的项目 ID 留给一个 Nautilus daemon，且容器目录父级须使用默认项目 ID。
+配额由内核随可写层保留，修改配置只影响随后创建的容器。空间分配触顶后返回 `EDQUOT`，XFS 也可能返回 `ENOSPC`。
+启用配额时，如果挂载或后端条件无法创建受限的 OverlayFS 可写层，原生容器创建会返回错误。
+绑定挂载、CRI 日志、共享镜像和构建缓存分别由各自的存储控制管理，VM 和 WASI 也有独立的存储路径。
+此选项限制常规文件写入。对可改动文件系统项目属性的工作负载，仍应使用专用文件系统或外部存储隔离。
+[Docker overlay2 配额](https://docs.docker.com/reference/cli/dockerd/) · [Linux 配额接口](https://man7.org/linux/man-pages/man2/quotactl.2.html)
+
 启动时清理未完成发布的临时树和未写入容器状态的受管 bundle。已创建或已停止的容器
 在 Start 时用原 upper 重新挂载；Pod 辅助进程不会将其他容器的挂载保留在守护进程的命名空间中。删除时先结束运行时实例，再释放 bundle 和引用。
 升级前创建的普通 rootfs 继续使用原目录。宿主不支持 OverlayFS 时可自动回退到逐容器解包，

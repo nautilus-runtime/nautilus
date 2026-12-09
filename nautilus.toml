@@ -44,6 +44,7 @@ cache_size = "512MB"                        # 存储缓存大小
 
 [storage.overlay]
 enabled = true  # Reuse unpacked OCI image snapshots when OverlayFS is supported
+writable_layer_limit_bytes = 0  # Per new native OCI container. Use a multiple of 1024 and enable project quotas.
 # OverlayFS 存储驱动配置
 mount_options = ["nodev"]                   # nodev is always set; optional nosuid, noexec, noatime, relatime
 ignore_chown_errors = false                 # 忽略 chown 错误

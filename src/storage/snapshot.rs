@@ -248,12 +248,21 @@ pub(super) fn prepare(
     plain_rootfs: &Path,
     key: &str,
     options: &[String],
+    writable_limit: u64,
     unpack: impl Fn(&Path) -> Result<()>,
 ) -> Result<()> {
+    let prepare_plain = || {
+        if writable_limit != 0 {
+            return Err(Error::Precondition(
+                "writable layer quota requires an OverlayFS snapshot".into(),
+            ));
+        }
+        unpack(plain_rootfs)
+    };
     let flags = mount_flags(options)?;
     let bundle = fs::canonicalize(bundle)?;
     if !overlay_path(&bundle, flags)? {
-        return unpack(plain_rootfs);
+        return prepare_plain();
     }
     let store = bundle
         .parent()
@@ -262,11 +271,14 @@ pub(super) fn prepare(
     let _lock = lock(&store, key)?;
     let tree = store.join(key);
     if !install(&tree, stage_tree(&store, key, flags, &unpack)?)? {
-        return unpack(plain_rootfs);
+        return prepare_plain();
     }
     fs::hard_link(tree.join("pin"), bundle.join(PIN))?;
     for name in ["upper", "work"] {
         fs::create_dir(bundle.join(name))?;
+    }
+    if writable_limit != 0 {
+        super::quota::apply(&bundle, writable_limit)?;
     }
     fs::write(
         bundle.join("overlay-options.json"),
@@ -535,7 +547,7 @@ mod tests {
         let bundle = temp.path().join("container");
         fs::create_dir_all(bundle.join("rootfs")).unwrap();
         let key = key("config", b"manifest");
-        let err = prepare(&bundle, &bundle.join("rootfs"), &key, &[], |root| {
+        let err = prepare(&bundle, &bundle.join("rootfs"), &key, &[], 0, |root| {
             fs::write(root.join("partial"), b"uncommitted")?;
             Err(invalid("interrupted extraction"))
         });
@@ -587,6 +599,7 @@ mod tests {
                         &bundle.join("rootfs"),
                         &key,
                         &["nosuid".into()],
+                        0,
                         |root| {
                             count.fetch_add(1, Ordering::SeqCst);
                             fs::write(root.join("file"), b"base")?;

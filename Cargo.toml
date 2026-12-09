@@ -55,7 +55,7 @@ sled = "0.34"
 
 # Container runtime
 oci-spec = "0.10"
-nix = { version = "0.27", features = ["signal", "process", "sched", "mount", "fs"] }
+nix = { version = "0.27", features = ["signal", "process", "sched", "mount", "fs", "ioctl"] }
 libc = "0.2"
 
 # Native image distribution (no docker CLI dependency)

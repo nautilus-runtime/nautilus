@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-09 原生 OCI 可写层配额（#105）
+
+在隔离 ARM64 Linux `6.8.0-117-generic` 节点，通过 `crictl v1.37.0` 向测试 daemon 发起 CRI 请求。基线 `1b471bc` 的容器在同一验收中成功写入 10 MiB，超过配置文件里的 8 MiB。候选版在启用项目配额的 ext4 和 XFS 上验证了相同写入。
+
+| 容器目录所在文件系统 | 实际写入字节数 | 达到 8 MiB 配额时的错误 |
+| --- | ---: | --- |
+| ext4 | 8,343,552 | `EDQUOT` |
+| XFS | 8,323,072 | `ENOSPC` |
+
+两个文件系统上同 Pod 的另一个容器和宿主仍可写入，删除占用文件后原容器可继续写入。在无项目配额的 ext4 和仅启用配额记账的 XFS 上，`CreateContainer` 返回 `FailedPrecondition`，并清理未交付的容器记录和 bundle。[CRI 验收脚本](../tests/native_writable_layer_quota_acceptance.py)
+
 ## 2026-12-09 CRI CreateContainer 服务端超时（#99）
 
 在隔离 ARM64 Linux `6.8.0-117-generic` 节点，通过 `crictl v1.37.0` 请求真实 Unix socket。离线 daemon 使用已缓存的 OCI HTTPD manifest 和全部镜像层，rootfs 快照从空目录创建。验收脚本暂持快照分片锁以控制准备时间。[CRI 验收脚本](../tests/native_create_timeout_acceptance.py)

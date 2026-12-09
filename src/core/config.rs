@@ -214,6 +214,9 @@ fn default_true() -> bool {
 pub struct OverlayConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Per-container limit for new native OCI writable layers. Zero disables it.
+    #[serde(default)]
+    pub writable_layer_limit_bytes: u64,
     pub mount_options: Vec<String>,
     pub ignore_chown_errors: bool,
 }
@@ -469,6 +472,7 @@ impl Default for Config {
                 cache_size: "512MB".to_string(),
                 overlay: OverlayConfig {
                     enabled: true,
+                    writable_layer_limit_bytes: 0,
                     mount_options: vec!["nodev".to_string()],
                     ignore_chown_errors: false,
                 },
@@ -586,6 +590,16 @@ impl Config {
         }
 
         // Validate storage configuration
+        let overlay = &self.storage.overlay;
+        let limit = overlay.writable_layer_limit_bytes;
+        if limit != 0
+            && (!overlay.enabled || !limit.is_multiple_of(1024) || limit > i64::MAX as u64)
+        {
+            return Err(crate::core::Error::Config(
+                "writable_layer_limit_bytes requires OverlayFS and a positive multiple of 1024 within the kernel quota range"
+                    .into(),
+            ));
+        }
         if self.storage.gc_threshold < 0.0 || self.storage.gc_threshold > 1.0 {
             return Err(crate::core::Error::Config("gc_threshold must be between 0.0 and 1.0".to_string()));
         }
