@@ -39,6 +39,7 @@ type identity struct {
 	Boot    string `json:"bootId"`
 }
 type request struct {
+	Limits *resizeLimits  `json:"limits,omitempty"`
 	Stream *streamOptions `json:"stream,omitempty"`
 	identity
 	ID        string   `json:"requestId"`
@@ -50,11 +51,12 @@ type request struct {
 	Limit     *int     `json:"limit,omitempty"`
 }
 type status struct {
-	State    string `json:"state,omitempty"`
-	Created  int64  `json:"createdAt,omitempty"`
-	Started  int64  `json:"startedAt,omitempty"`
-	Finished int64  `json:"finishedAt,omitempty"`
-	ExitCode int    `json:"exitCode"`
+	Limits   *resizeLimits `json:"limits,omitempty"`
+	State    string        `json:"state,omitempty"`
+	Created  int64         `json:"createdAt,omitempty"`
+	Started  int64         `json:"startedAt,omitempty"`
+	Finished int64         `json:"finishedAt,omitempty"`
+	ExitCode int           `json:"exitCode"`
 }
 type response struct {
 	Version int    `json:"version"`
@@ -146,6 +148,8 @@ func (s *server) serve(f *os.File) {
 	podOp := req.Op == "podStats" || req.Op == "podMetrics"
 	if err != nil {
 		res = fail("invalid", err)
+	} else if (req.Op == "resize") != (req.Limits != nil) {
+		res = fail("invalid", "limits are required only for resize")
 	} else if req.Version != 1 || !validID(req.ID) || (podOp && req.Container != "") || (!podOp && !validID(req.Container)) {
 		res = fail("invalid", "invalid version or ID")
 	} else if req.identity != s.identity {

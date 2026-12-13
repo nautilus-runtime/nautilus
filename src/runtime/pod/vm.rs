@@ -6,6 +6,41 @@ use crate::network::PodNet;
 use crate::proto::runtime::v1::DnsConfig;
 use crate::vm::{owner::PodVmStore, resources::VmResources};
 
+impl PodResources {
+    /// Check one workload or a kubelet notification against the original
+    /// allocation. Overhead belongs to the VMM, not the guest workload.
+    pub(crate) fn check_vm_capacity(&self, quota: i64, period: i64, memory: i64) -> Result<()> {
+        if quota < -1
+            || (1..1_000).contains(&quota)
+            || (period != 0 && !(1_000..=1_000_000).contains(&period))
+            || memory < -1
+        {
+            return Err(Error::Config(
+                "invalid VM quota, period or memory limit".into(),
+            ));
+        }
+        let plan =
+            VmResources::from_cri(Some(&crate::proto::runtime::v1::LinuxPodSandboxConfig {
+                resources: self.resources.clone(),
+                ..Default::default()
+            }))?;
+        if memory > 0 && memory as u64 > plan.guest_memory_bytes {
+            return Err(Error::Precondition("memory limit exceeds guest RAM".into()));
+        }
+        let effective_period = |p: i64| i128::from(if p == 0 { 100_000 } else { p });
+        let (max_quota, base) = match &self.resources {
+            Some(r) if r.cpu_quota > 0 => (i128::from(r.cpu_quota), effective_period(r.cpu_period)),
+            _ => (i128::from(plan.vcpus), 1),
+        };
+        if quota > 0 && i128::from(quota) * base > max_quota * effective_period(period) {
+            return Err(Error::Precondition(
+                "CPU quota exceeds VM Pod capacity".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl PodManager {
     pub(crate) async fn probe_workloads(&self) -> Result<()> {
         // A delayed DEL or conflicting owner can outlive a failed probe. Its
@@ -67,6 +102,7 @@ impl PodManager {
         }
         pod.vm_attempt = Some(VmPodAttempt {
             attempt,
+            boot_resources: pod.sandbox_resources.clone(),
             ready_network: None,
         });
         self.save_vm_pod(&pod).await?;

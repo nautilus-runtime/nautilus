@@ -37,6 +37,8 @@ type container struct {
 	cpu              cpuHistory
 	p                process
 	pidfd            int
+	initPID          int
+	rollback         []controlChange
 	initExited       chan struct{} // Wait4 observed exit; output can still be draining
 	done             chan struct{}
 	exited           status // published by closing done
@@ -140,9 +142,10 @@ func (c *container) create() error {
 	if err != nil {
 		return err
 	}
+	c.initPID = pid
 	c.done = make(chan struct{})
 	c.initExited = make(chan struct{})
-	c.s = status{State: "created", Created: time.Now().UnixNano()}
+	c.s = status{Limits: &resizeLimits{}, State: "created", Created: time.Now().UnixNano()}
 	go func() {
 		var ws unix.WaitStatus
 		for {
@@ -244,7 +247,7 @@ func (c *container) stop(grace time.Duration) error {
 func (s *server) dispatch(ctx context.Context, q request) response {
 	useExec, useStop, readLog := q.Op == "exec", q.Op == "stop", q.Op == "readLog"
 	switch q.Op {
-	case "create", "start", "status", "exec", "stop", "remove", "readLog", "stats", "podStats", "podMetrics":
+	case "create", "start", "status", "resize", "exec", "stop", "remove", "readLog", "stats", "podStats", "podMetrics":
 	default:
 		return fail("invalid", "unknown operation")
 	}
@@ -313,7 +316,22 @@ func (s *server) dispatch(ctx context.Context, q request) response {
 	if current.State == "exited" && c.waitErr != nil && q.Op != "remove" {
 		return fail("runtime", c.waitErr)
 	}
+	if len(c.rollback) > 0 && current.State == "running" {
+		if err := c.restoreControls(); err != nil && !useStop && q.Op != "remove" {
+			return fail("runtime", err)
+		}
+	}
 	switch q.Op {
+	case "resize":
+		if current.State != "running" || !c.ownsCgroup() {
+			return fail("conflict", "container init is not running in its cgroup")
+		}
+		if err := c.resize(q.Limits); err != nil {
+			if errors.Is(err, errMemoryBusy) {
+				return fail("conflict", err)
+			}
+			return fail("runtime", err)
+		}
 	case "stats":
 		if current.State != "running" {
 			return fail("conflict", "container is not running")

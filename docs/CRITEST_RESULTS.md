@@ -4,6 +4,63 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-13 固定容量 VM 中的原地调整（#41）
+
+使用 pro6000 的隔离 x86_64 节点，Linux `5.15.0-208-generic`，Cloud Hypervisor v54.1，virtiofsd 1.11.1，guest runc 1.5.3。真实 kubelet v1.37.2 使用 `vm` RuntimeClass（128 MiB 内存开销），通过 Kubernetes `pods/resize` 调整 Guaranteed Pod。每次从独立的 guest 内存统计核对 `workingSetBytes + availableBytes`，并比对 CRI 容器与 Pod 数据、systemd cgroup 和 VMM API。
+
+| 观测位置 | 初始 | 缩容 | 仅重启 daemon | 恢复 |
+| --- | --- | --- | --- | --- |
+| 容器 CPU 配额、内存上限 | 800m、512 MiB | 400m、384 MiB | 400m、384 MiB | 800m、512 MiB |
+| kubelet 管理的 Pod 父 cgroup | 800m、640 MiB | 400m、512 MiB | 400m、512 MiB | 800m、640 MiB |
+| VMM 服务自身的 cgroup | 800m、640 MiB | 800m、640 MiB | 800m、640 MiB | 800m、640 MiB |
+| guest 启动容量 | 1 vCPU、512 MiB | 不变 | 不变 | 不变 |
+
+容器 ID、启动时间、guest boot ID 和 VMM PID 均未变化。随后请求 900m，kubelet 收到 `UpdatePodSandboxResources` 的 `FailedPrecondition`，宿主与 guest 配额保留在 800m。恢复原请求后 kubelet 清除了调整中的状态。复测脚本使用已缓存的 BusyBox 和仅配置 128 MiB 内存开销的 VM RuntimeClass。
+
+```sh
+python3 tests/kubelet_pod_resize_acceptance.py --node "$NODE" --socket "$SOCKET" --image "$IMAGE" --vm-runtime-class "$RUNTIME_CLASS"
+```
+
+在 pro6000 物理宿主上额外运行默认忽略的 `vm_resources_test` 和 `vm_cri_workloads_test`，两项均通过。后者通过真实 CRI 创建两台 VM，覆盖重复更新、CPU 和内存超限、混合更新中内存低于实际用量、同 Pod 的其他容器、断连及 daemon 重启。另用旧版 agent 验证容器更新返回 `Unimplemented`。Linux Rust 串行测试 147 通过、0 失败、8 忽略。guest agent 的 Linux 测试 12 项通过，包括模拟 cgroup 写入失败后重试回滚。严格 Clippy 和格式检查仍有基线的 29 项诊断和 31 个文件。
+
+最终构建使用未过滤的 `critest v1.37.0`，Runtime 与 Image 均连接 `unix:///var/lib/nt-vm43/cri.sock`，沿用下方离线镜像和 `--ginkgo.seed=41`。耗时 83.176 秒，**81 通过、31 失败、30 跳过**。逐项比较，142 项结果与原生 Pod 修复后的离线轮次一致。28 项失败发生在拉取公共镜像时，其余 3 项涉及 capability、MaskedPaths 和 Pod 内存指标。VM 专项验收通过独立的 CRI 与 kubelet 场景完成。
+
+## 2026-12-13 原生 OCI Pod 资源同步与 systemd 挂载（#41）
+
+在 pro6000 的隔离 x86_64 节点（Ubuntu 22.04，Linux `5.15.0-1112-kvm`，systemd，cgroup v2），使用 kubelet v1.37.2 和 K3s v1.37.2+k3s1 控制面。原先指定 Pod 父 slice 后，容器已分配到 `nautilus-<id>.scope`，挂载却仍查找 `system.slice/youki-<id>.scope`，导致启动报 `ENOENT`。修复后挂载和 OCI `cgroupsPath` 使用同一层级。
+
+通过 [kubelet 验收脚本](../tests/kubelet_pod_resize_acceptance.py) 创建单容器 Pod，调用 Kubernetes `pods/resize` 子资源升配，再恢复初值。两组的 Pod UID、sandbox ID、容器 ID、PID 和启动时间不变，重启次数为零。逐步核对 Kubernetes 状态、CRI 容器状态、`crictl inspectp` 中的 `nautilus.podResources`、Pod 与容器的 `cpu.max` 和 `memory.max`，并通过 ExecSync 从容器内核对挂载可见值。
+
+在已预载 BusyBox 的隔离 systemd 节点上复跑，`NODE` 指定当前 Kubernetes 节点，`SOCKET` 为本机 CRI 端点，`IMAGE` 使用本机缓存的镜像引用。测试使用默认的 100 ms CPU 周期。
+
+```sh
+python3 tests/kubelet_pod_resize_acceptance.py --node "$NODE" --socket "$SOCKET" --image "$IMAGE"
+```
+
+| QoS | 初始 requests / limits | 升配 requests / limits |
+| --- | --- | --- |
+| Guaranteed | 均为 250m、128 MiB | 均为 500m、192 MiB |
+| Burstable | 100m、64 MiB / 250m、128 MiB | 200m、96 MiB / 600m、224 MiB |
+
+另一次仅调整内存时，向隔离 kubelet 写入 systemd `MemoryMax` 的 D-Bus 请求注入 `EIO`。在 daemon 的 CRI 连接上观察到两轮 320 MiB 通知和 288 MiB 回滚。失败后快照和两级 cgroup 均保持 288 MiB，解除故障后重试到 320 MiB。仅重启 daemon（保留 namespace holder）后快照与重启前一致，随后再次调整至 500m、256 MiB 成功，全程容器 PID 为 4281。
+
+在 pro6000 宿主（Linux `5.15.0-208-generic`，Cloud Hypervisor v54.1）用 `crictl v1.37.0` 和直接 CRI 请求复验原生与 VM 双容器 Pod。原生 Pod 接收通知并可查询新配置。VM 的 Pod 和容器更新均返回 `Unimplemented`，同一 VM 内的两个容器共享 guest boot ID。两种后端停止一个容器后另一个仍可执行命令，删除后未留下 Pod、容器、网络命名空间或 IP 租约。
+
+`critest v1.37.0` 未使用 focus 或 skip 过滤器。每轮 Runtime 和 Image 端点使用同一测试 daemon 的 Unix socket。固定 `--ginkgo.seed=41` 的两轮在同一隔离节点顺序执行，分别使用全新的状态目录，BusyBox 与 Nginx 由同一本地 OCI 仓库提供。
+
+| 构建 | 通过 | 失败 | 跳过 | 耗时 |
+| --- | ---: | ---: | ---: | ---: |
+| `067322b` 基线 | 21 | 91 | 30 | 74.559 s |
+| #41 原生 Pod 同步与挂载修复 | 81 | 31 | 30 | 84.344 s |
+
+按用例匹配 Ginkgo 报告，基线通过的 21 项全部保留，跳过的 30 项不变。基线 63 项 rootfs `ENOENT` 中有 60 项转为通过，另 3 项进入后续检查，分别在 capability 设置、MaskedPaths 和 Pod 内存指标处失败。该内核没有 `memory.peak` 和 `memory.stat` 的 `kernel` 项。其余 28 项在两轮中均无法拉取写死的公共镜像。
+
+前期用精简本地镜像运行时，挂载修复前为 21 通过、91 失败、30 跳过，修复后为 78 通过、34 失败、30 跳过。补齐镜像内 `pgrep` 和 `ipcs` 后，相关的 3 项通过。另一次使用默认镜像的重试在 `registry.k8s.io` 重定向超时后手动中断，0 通过、2 失败、1 中断、139 跳过。
+
+另在独立节点上保留本地 BusyBox 和 Nginx，同时开放测试所需的公共镜像拉取。挂载修复后的构建运行未过滤的 `critest v1.37.0`，耗时 650.111 秒，**93 通过、14 失败、35 跳过**。11 项失败发生在镜像拉取阶段，其中 10 项为 `registry.k8s.io` 重定向后的请求失败，1 项为 GCR 镜像层下载失败。其余 3 项与离线对照相同。新增的 5 项跳过来自 Image Volume 用例，镜像可用后套件检测到运行时缺少相应支持。
+
+Linux x86_64，Rust 1.90.0，串行 `cargo test --locked` 共 146 通过、0 失败、8 忽略。另行启用默认忽略的 `vm_resources_test`，确认 guest 启动时有 2 个在线 vCPU、VMM 配置 448 MiB RAM，计入开销的宿主 `cpu.max` 为 `160000 100000`、`memory.max` 为 512 MiB。本次未实现运行中的 VM 扩缩容。严格 Clippy 的 29 项诊断和 `cargo fmt --check` 涉及的 31 个文件与同工具链基线一致。
+
 ## 2026-12-09 原生 OCI 可写层配额（#105）
 
 在隔离 ARM64 Linux `6.8.0-117-generic` 节点，通过 `crictl v1.37.0` 向测试 daemon 发起 CRI 请求。基线 `1b471bc` 的容器在同一验收中成功写入 10 MiB，超过配置文件里的 8 MiB。候选版在启用项目配额的 ext4 和 XFS 上验证了相同写入。

@@ -14,6 +14,7 @@
 | `create` | 无 | 从本 Pod 导出的固定位置读取 bundle，执行 runc create，返回状态。 |
 | `start` | 无 | 启动已经创建的 init 进程，返回状态。对于已经启动过的容器，重试返回当前状态。 |
 | `status` | 无 | 返回 `state`，取值 `created`、`running` 或 `exited`。 |
+| `resize` | `limits`，包含 `cpuPeriod`、`cpuQuota`、`cpuShares`、`memoryLimitInBytes` 四个有符号整数 | 在容器自己的 cgroup v2 上完成更新和回读，返回状态与累计生效的 `limits`。 |
 | `stats` | 无 | 返回该运行中容器 cgroup 的 `stats`。 |
 | `podStats` | 无 | 返回工作负载父 cgroup 的 `stats` 和以运行中容器 ID 为键的 `containers` 采样表。无运行中容器时可省略表。 |
 | `podMetrics` | 无 | 与 `podStats` 相同，可附加当前 guest 可归属的文件系统、块 I/O、进程和网络样本。 |
@@ -21,6 +22,10 @@
 | `stop` | `timeoutMs` 可省略，取值 0–300000。 | 返回退出状态。0 或省略表示立即 SIGKILL，正值表示先 SIGTERM 并允许指定毫秒数的退出时间，超时后 SIGKILL。目标已删除时成功。 |
 | `readLog` | `offset` 非负有符号 64 位整数，`limit` 为 1–262144。 | `stdout` 为从 offset 开始的 CRI 日志字节的 Base64（空时可省略），`nextOffset` 为 offset 加实际读取字节数。可在进程运行时轮询和重试。 |
 | `remove` | 无 | 结束进程、删除 guest 中的 runc 实例、释放私有运行目录。目标不存在时成功。宿主在同步日志且 remove 成功后负责清理导出的 bundle。 |
+
+新 agent 从创建起在状态应答中携带 `limits`。初始四项为零，表示保留创建规格。更新时只合并非零项，配额和内存可用 `-1` 解除容器自身的上限。只有 `resize` 请求可包含这个对象。缺少 `limits` 的旧版状态仍可读取，宿主对该 agent 的容器热更新返回 `Unimplemented`。
+
+agent 在容器锁内核对 init 的 pidfd 和 cgroup 归属，保存旧控制值，逐项写入并回读。内存上限低于已用量时返回 `conflict`，宿主映射为 `FailedPrecondition`。失败时逆序恢复，未完全恢复的记录在后续状态请求中重试。事务在 guest 回读并恢复解冻状态后提交。若响应丢失，宿主可用 `status` 重新合并该 init 的累计更新，也可重复发送相同请求。此状态随 guest 存活，daemon 重启后通过原有身份握手同步到 sled。
 
 统计样本的 `timestamp` 为 Unix epoch 纳秒。必填的无符号计数为 `cpuUsageNanos`、`memoryUsageBytes`、`workingSetBytes`、`rssBytes`、`pageFaults` 和 `majorPageFaults`。两次独立采样间隔达到一秒后可提供 `usageNanoCores`，cgroup 有有限的内存上限时提供 `availableBytes`。采样失败返回错误。宿主按样本自身的时间戳填充 CRI 字段。[统计语义](VM_RUNTIME.md#guest-工作负载统计)
 

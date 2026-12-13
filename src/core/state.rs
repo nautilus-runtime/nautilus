@@ -1,4 +1,5 @@
 use crate::core::Result;
+use crate::proto::runtime::v1::LinuxContainerResources;
 use serde::{Deserialize, Serialize};
 use sled::Db;
 use std::collections::{BTreeSet, HashMap};
@@ -93,8 +94,18 @@ pub struct VmContainer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmPodAttempt {
     pub attempt: u32,
+    /// Immutable launch limits. Kubelet's current notification can be smaller.
+    #[serde(default)]
+    pub boot_resources: Option<PodResources>,
     #[serde(default)]
     pub ready_network: Option<crate::network::vm::VmNetwork>,
+}
+
+/// Kubelet's latest requested configuration, separate from measured cgroup limits.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PodResources {
+    pub resources: Option<LinuxContainerResources>,
+    pub overhead: Option<LinuxContainerResources>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -123,6 +134,8 @@ pub struct PodState {
     /// Exact CRI cgroup parent assigned by kubelet.
     #[serde(default)]
     pub cgroup_parent: String,
+    #[serde(default)]
+    pub sandbox_resources: Option<PodResources>,
     /// Published Pod netns bind-mount path.
     #[serde(default)]
     pub network_namespace: Option<String>,
@@ -447,6 +460,31 @@ impl StateManager {
         }).await.map_err(|e| crate::core::Error::Runtime(format!("container state commit task: {e}")))?
     }
 
+    /// Commit one resize under the caller's Pod operation guard. Readers must
+    /// not see a new configuration if the durable write fails.
+    pub(crate) async fn commit_pod_resize(&self, pod: &PodState) -> Result<()> {
+        let key = format!("pod:{}", pod.id);
+        let value = serde_json::to_vec(pod)?;
+        let db = self.db.clone().write_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let prior = db.get(&key)?.ok_or_else(|| {
+                crate::core::Error::Pod("sandbox removed during resource update".into())
+            })?;
+            db.insert(&key, value)?;
+            if let Err(error) = db.flush() {
+                if let Err(rollback) = db.insert(&key, prior).and_then(|_| db.flush()) {
+                    return Err(crate::core::Error::Runtime(format!(
+                        "Pod resource commit: {error}; database rollback failed: {rollback}"
+                    )));
+                }
+                return Err(error.into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| crate::core::Error::Runtime(format!("Pod resource task: {e}")))?
+    }
+
     /// Save pod state to database
     pub async fn save_pod_state(&self, state: &PodState) -> Result<()> {
         let db = self.db.read().await;
@@ -699,6 +737,7 @@ mod event_tests {
             pidns_holder_pid: None,
             ipc_holder_pid: None,
             cgroup_parent: String::new(),
+            sandbox_resources: None,
             hostname: String::new(),
             dns_servers: Vec::new(),
             dns_searches: Vec::new(),

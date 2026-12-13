@@ -79,10 +79,22 @@ cargo test --locked --test vm_pod_lifecycle_test -- --ignored --nocapture
 
 ### Pod 的初始资源
 
-`linux.resources` 中的 CPU quota 和 period 决定 guest 的 vCPU 数量，向上取整。VMM 服务的 `cpu.max` 同时计入 `linux.overhead` 的带宽。CPU shares 映射为 cgroup v2 的 `cpu.weight`。内存限制向下对齐到 2 MiB 作为 guest RAM，VMM 服务的 `memory.max` 为请求字节数加上 Pod 开销。未指定 CPU 和内存限制时，guest 默认使用 1 个 vCPU、384 MiB RAM，服务继承所在 slice 的限制。目前接受 systemd slice 名或对应层级路径，cgroupfs 布局的父路径会在分配前返回错误。`RuntimeConfig` 返回与原生 OCI 后端一致的 cgroup 驱动。VM handler 使用 systemd 驱动运行。资源热更新返回 CRI `Unimplemented`。
+`linux.resources` 中的 CPU quota 和 period 决定 guest 的 vCPU 数量，向上取整。VMM 服务的 `cpu.max` 同时计入 `linux.overhead` 的带宽。CPU shares 映射为 cgroup v2 的 `cpu.weight`。内存限制向下对齐到 2 MiB 作为 guest RAM，VMM 服务的 `memory.max` 为请求字节数加上 Pod 开销。未指定 CPU 和内存限制时，guest 默认使用 1 个 vCPU、384 MiB RAM，服务继承所在 slice 的限制。目前接受 systemd slice 名或对应层级路径，cgroupfs 布局的父路径会在分配前返回错误。`RuntimeConfig` 返回与原生 OCI 后端一致的 cgroup 驱动。VM handler 使用 systemd 驱动运行。运行中容器可在已有容量内调整限制。
 
 使用 `bash guest/pack-initramfs.sh tests/fixtures/vm_resources_init.c /tmp/resources.cpio.gz` 构建资源测试 guest。将 `NAUTILUS_VM_RESOURCE_TEST_INITRAMFS` 指向该镜像后执行 `cargo test --locked --test vm_resources_test -- --ignored`，同时设置 VMM 和内核路径。guest 会核对在线 CPU 和可用物理内存，宿主测试会检查 VMM 配置及所在 cgroup。Linux 5.15.0-191、systemd 249、Cloud Hypervisor v54.1 上，1.5 CPU、448 MiB 内存加 0.1 CPU、64 MiB 开销，实测得到 2 个 vCPU、448 MiB guest RAM、`cpu.max=160000 100000` 和 `memory.max=536870912`。
 
+
+### VM 内的原地资源调整（#41）
+
+`RunPodSandbox` 将初始资源和开销保存在 `VmPodAttempt.boot_resources`。这是该次启动的容量依据，kubelet 后续的 Pod 通知只替换 `PodState.sandbox_resources`。原始记录缺少启动容量时，热更新返回 `Unimplemented`，旧 Pod 仍可查询、停止和删除。
+
+- `UpdatePodSandboxResources` 检查新预算及开销，接受 kubelet 的重试和旧配置回滚。宿主 Pod 父 cgroup 由 kubelet 写入。超出初始 CPU 带宽或 guest RAM、改变 VM 开销的请求返回 `FailedPrecondition`。CPU 比较使用配额与周期的比例，避免把向上取整的 vCPU 数当成实际带宽。
+- `UpdateContainerResources` 在 Pod 操作锁和容器观察锁内，向该次启动的 agent 发送 [resize 请求](GUEST_OCI_PROTOCOL.md)。仅调整目标容器的 CPU 权重、周期、配额与内存上限。CPUSet、非零 hugepage 限制、swap 和 OOM 设置的变更尚不支持。agent 拥有运行中容器的提交结果。宿主读取状态时合并该结果，丢失应答或 daemon 重启后可恢复。资源上限按容器检查，多个容器共享实际容量。
+- VM 的启动参数和 systemd 服务配额保持不变。父 cgroup 降配可能收紧整个 VMM 的有效限制，需为 VMM 与 guest 内核留足开销。超出 VM 容量的扩容需要独立的设备配置、guest 上线与失败恢复方案。
+
+[Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/libs/protocols/protos/agent.proto) 的 `UpdateContainer` 以容器 ID 和 LinuxResources 定位 guest 中的工作负载。[Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/swagger/firecracker.yaml) 分别提供 balloon 和 virtio-mem 热插拔设备接口。Nautilus 采用 guest 容器更新粒度，沿用已有的 Cloud Hypervisor 与认证通道。本阶段不调整虚拟设备容量。
+
+CRI 验收使用 `vm_cri_workloads_test` 的双 Pod 场景。先在目标容器创建 16 MiB tmpfs 文件，重复设置 750m、192 MiB，再同时提交 CPU 变更和 8 MiB 内存上限，验证拒绝、回滚及同 Pod 邻居状态。随后调整为 250m、96 MiB，重启 daemon 后核对 guest 的内存统计与 CRI 状态。真实 kubelet 另以 128 MiB 内存开销的 VM RuntimeClass 验证往返调整，详见[测试记录](CRITEST_RESULTS.md)。
 
 ### Pod VM 网络
 
@@ -170,7 +182,7 @@ Kata Containers 4.4.0 经 containerd 向 Kubernetes 提供 VM RuntimeClass。其
 
 ## 交付顺序
 
-尚未交付的交互式启动、扩展指标、资源热更新与检查点按[后续优先级与设计](CRI_FOLLOW_UP.md)推进。该方案记录了与 Kata、Firecracker 的对照及每个后端的验收条件。
+后续交互式启动、扩展指标、VM 容量调整与检查点按[后续优先级与设计](CRI_FOLLOW_UP.md)推进。该方案记录了与 Kata、Firecracker 的对照及每个后端的验收条件。
 
 | 事项 | 依赖 | 合并前验收 |
 | --- | --- | --- |

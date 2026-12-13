@@ -30,6 +30,16 @@ pub(crate) struct PortOptions {
     pub port: u16,
 }
 
+/// Cumulative patch reported by the agent for this init's lifetime.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResizeLimits {
+    pub cpu_period: i64,
+    pub cpu_quota: i64,
+    pub cpu_shares: i64,
+    pub memory_limit_in_bytes: i64,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub(crate) enum Operation<'a> {
@@ -46,6 +56,9 @@ pub(crate) enum Operation<'a> {
     Create,
     Start,
     Status,
+    Resize {
+        limits: ResizeLimits,
+    },
     Stats,
     PodStats,
     PodMetrics,
@@ -143,6 +156,7 @@ pub(crate) struct Reply {
     #[serde(default)]
     message: String,
     pub state: Option<String>,
+    pub limits: Option<ResizeLimits>,
     pub created_at: Option<i64>,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,

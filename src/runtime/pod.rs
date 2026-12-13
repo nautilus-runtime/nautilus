@@ -1,5 +1,5 @@
+use crate::core::state::{PodResources, PodState, PodStatus};
 use crate::core::{Config, Error, Result, StateManager};
-use crate::core::state::{PodState, PodStatus};
 use crate::runtime::ContainerManager;
 use futures::{stream, StreamExt};
 use std::collections::HashMap;
@@ -34,6 +34,50 @@ impl PodManager {
     /// Serialize resource and membership changes for this sandbox across RPCs.
     pub async fn operation_guard(&self, pod_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.operations.lock(pod_id).await
+    }
+
+    /// Kubelet owns the host Pod cgroup. It sends a complete configuration
+    /// before applying a change and sends the previous one again on failure.
+    pub(crate) async fn update_resources_locked(&self, id: &str, next: PodResources) -> Result<()> {
+        let mut pod = self
+            .get_pod_state(id)
+            .await?
+            .ok_or_else(|| Error::Pod(format!("pod sandbox {id} not found")))?;
+        match pod.runtime_handler.as_str() {
+            "vm" => {
+                let boot = pod.vm_attempt.as_ref()
+                    .and_then(|attempt| attempt.boot_resources.as_ref())
+                    .ok_or_else(|| Error::Experimental("VM Pod has no recorded boot capacity".into()))?;
+                if next.overhead != boot.overhead {
+                    return Err(Error::Precondition("cannot change running VM overhead".into()));
+                }
+                if let Some(r) = &next.resources {
+                    // A rollback may repeat the original unaligned Pod limit.
+                    // Guest RAM itself was rounded down at boot.
+                    let memory = if boot.resources.as_ref().is_some_and(|old| {
+                        old.memory_limit_in_bytes == r.memory_limit_in_bytes
+                    }) {
+                        0
+                    } else {
+                        r.memory_limit_in_bytes
+                    };
+                    boot.check_vm_capacity(r.cpu_quota, r.cpu_period, memory)?;
+                }
+            }
+            "" | "runc" => {}
+            _ => return Err(Error::Experimental("unsupported sandbox resource update".into())),
+        }
+        if pod.status != PodStatus::Running {
+            return Err(Error::Precondition(format!(
+                "pod sandbox {id} is not running"
+            )));
+        }
+        if pod.sandbox_resources.as_ref() != Some(&next) {
+            pod.sandbox_resources = Some(next);
+            self.state_manager.commit_pod_resize(&pod).await?;
+            self.pods.write().await.insert(id.to_owned(), pod);
+        }
+        Ok(())
     }
 
     /// Create a new pod
@@ -315,12 +359,9 @@ impl PodManager {
 
         // If not in cache, load from state manager
         if let Some(state) = self.state_manager.get_pod_state(pod_id).await? {
-            // Cache it for future use
-            {
-                let mut pods = self.pods.write().await;
-                pods.insert(pod_id.to_string(), state.clone());
-            }
-            Ok(Some(state))
+            // A concurrent update may already have published a newer snapshot.
+            let mut pods = self.pods.write().await;
+            Ok(Some(pods.entry(pod_id.to_owned()).or_insert(state).clone()))
         } else {
             Ok(None)
         }
