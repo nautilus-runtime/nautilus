@@ -195,6 +195,11 @@ pub fn container_intermediate_process(
                     tracing::error!("failed to initialize container process: {error_report}");
                     if let Err(err) = init_main_sender.exec_failed(error_report.clone()) {
                         tracing::error!(?err, "failed sending error to main sender");
+                    } else {
+                        // Before InitReady the parent received the error here and
+                        // will reap us. It never reads the tenant notify pipe in
+                        // this case, so writing a second copy could block exit.
+                        return -1;
                     }
                     if let ContainerType::TenantContainer { exec_notify_fd } = args.container_type {
                         let exec_notify_fd =

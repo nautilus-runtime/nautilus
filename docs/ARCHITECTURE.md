@@ -238,8 +238,9 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
   aarch64 flat architectures——libcontainer 不认 OCI archMap);
   localhost/<name> kubelet 布局解析(防穿越);绝对路径直读。
 - AppArmor:宿主 loader 集成,per-container profile 应用全合规。
-- caps:CAP_ 前缀规范化,adds 进全部五个 capability set;privileged
-  沙箱透传给无 security_context 的容器(全 caps)。
+- 原生 OCI capability 名统一使用 `CAP_` 前缀。按请求从所有已有集合移除指定权限，
+  再将普通新增权限写入 effective、permitted 和 bounding。普通新增不扩大 inheritable
+  或 ambient。privileged 沙箱透传给无 security_context 的容器（全 caps）。
 - noNewPrivileges/readonly rootfs:配置默认 + CRI 请求级覆盖
   (LinuxContainerSecurityContext → ContainerState → WorkloadSpec → OCI spec)。
 - 基线伪文件系统:/proc procfs、/dev tmpfs、/sys sysfs ro。

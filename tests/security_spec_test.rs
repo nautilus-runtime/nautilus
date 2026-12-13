@@ -236,3 +236,60 @@ fn privileged_removes_apparmor_profile() {
         "privileged must not carry an apparmor profile"
     );
 }
+
+#[test]
+fn named_drop_removes_capability_from_every_oci_set() {
+    for privileged in [false, true] {
+        let mut spec = base_spec();
+        let initial = ["CAP_NET_RAW", "CAP_CHOWN"];
+        spec["process"]["capabilities"] = json!({
+            "effective": initial, "permitted": initial, "bounding": initial,
+            "inheritable": initial, "ambient": initial,
+        });
+        let sec = ContainerSecurity {
+            privileged,
+            drop_capabilities: vec!["NET_RAW".into()],
+            ..Default::default()
+        };
+        apply_security(&mut spec, Some(&sec), &defaults());
+        for name in [
+            "effective",
+            "permitted",
+            "bounding",
+            "inheritable",
+            "ambient",
+        ] {
+            let set = spec["process"]["capabilities"][name].as_array().unwrap();
+            assert!(!set.contains(&json!("CAP_NET_RAW")), "{name}: {set:?}");
+            assert!(set.contains(&json!("CAP_CHOWN")), "{name}: {set:?}");
+        }
+    }
+}
+
+#[test]
+fn drop_then_add_restores_only_requested_process_capabilities() {
+    for drop in ["ALL", "CAP_NET_RAW"] {
+        let mut spec = base_spec();
+        for name in [
+            "effective",
+            "permitted",
+            "bounding",
+            "inheritable",
+            "ambient",
+        ] {
+            spec["process"]["capabilities"][name] = json!(["CAP_NET_RAW"]);
+        }
+        let sec = ContainerSecurity {
+            drop_capabilities: vec![drop.into()],
+            add_capabilities: vec!["NET_RAW".into()],
+            ..Default::default()
+        };
+        apply_security(&mut spec, Some(&sec), &defaults());
+        let caps = &spec["process"]["capabilities"];
+        for name in ["effective", "permitted", "bounding"] {
+            assert_eq!(caps[name], json!(["CAP_NET_RAW"]));
+        }
+        assert_eq!(caps["inheritable"], json!([]));
+        assert_eq!(caps["ambient"], json!([]));
+    }
+}

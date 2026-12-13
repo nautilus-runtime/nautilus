@@ -173,7 +173,40 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
     let mut sequence =
         InitRequestSequence::new(container_args.container_type, &container_args.spec);
     let foreground_pty_fd = loop {
-        let (msg, fd) = init_main_receiver.recv_init_message()?;
+        let (msg, fd) = match init_main_receiver.recv_init_message() {
+            Err(err @ channel::ChannelError::ExecError(_))
+                if matches!(
+                    container_args.container_type,
+                    ContainerType::TenantContainer { .. }
+                ) =>
+            {
+                // No PID reaches the tenant builder on pre-ready failure.
+                // Close the raw channel ends and preserve the original error.
+                let _ = init_sender.close();
+                let _ = inter_receiver.close();
+                let _ = init_receiver.close();
+                let _ = intermediate_main_receiver.close();
+                let _ = init_main_receiver.close();
+                if !container_args.as_sibling {
+                    // Init was cloned as a sibling of the intermediate process.
+                    // Only reap these two children, never another exec's PID.
+                    for pid in [intermediate_pid, init_pid] {
+                        loop {
+                            match waitpid(pid, None) {
+                                Err(nix::errno::Errno::EINTR) => continue,
+                                Ok(_) | Err(nix::errno::Errno::ECHILD) => break,
+                                Err(e) => {
+                                    tracing::warn!(%pid, %e, "failed to reap exec child");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                return Err(err.into());
+            }
+            other => other?,
+        };
         match sequence.accept(&msg)? {
             InitRequest::Ready => break fd,
             InitRequest::Hooks => {

@@ -4,6 +4,44 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-13 原生 OCI Capability 与 MaskedPaths
+
+在 pro6000 的两台隔离 x86_64 虚机上运行 Linux `5.15.0-208-generic`、systemd、cgroup v2 和 cri-tools v1.37.0。默认驱动使用基于 `b14b1a4` 的候选版。外部 runc v1.5.3 的对照和候选版均包含 #42 工作树的启动修复，候选版仅替换本轮的 `src/sandbox/spec.rs`。两个驱动分开执行完整套件，runtime 和 image 指向各自 daemon 的同一 Unix socket，固定 `--ginkgo.seed=41`。完整运行不设置 focus 或 skip。
+
+### 定向复验
+
+通过节点内的镜像仓库原样提供 `registry.k8s.io/e2e-test-images/busybox:1.29-2` 的 linux/amd64 manifest，摘要 `sha256:f1fa97a4e1dab565da2790e6c76f8aecf87c44c9ac7ba53a9c65af96ec472c4a`，校验配置与层摘要。该镜像的 sh 和 ls 为独立目录项的硬链接。离线时在 `$IMAGES_YAML` 中将 `defaultTestContainerImage` 指向本地镜像引用，`webServerTestImage` 沿用离线 Nginx。两个驱动上，修复前移除 NET_RAW 均导致启动失败，MaskedPaths 均通过。修复后新增、移除单项权限、新增和移除 ALL、MaskedPaths 五项均通过。
+
+```sh
+critest --runtime-endpoint="unix://$SOCKET" --image-endpoint="unix://$SOCKET" \
+  --test-images-file="$IMAGES_YAML" --ginkgo.focus='MaskedPaths|capabilit' --ginkgo.seed=41
+# 在同一节点使用已缓存的上述镜像，离线时 IMAGE 取本地镜像引用。
+python3 tests/native_security_acceptance.py --socket "$SOCKET" --image "$IMAGE"
+```
+
+- **Capability**。旧版从 effective、permitted、bounding 删除了 NET_RAW，但 inheritable 仍有该权限。只从该集合删除它，原来报 capset EPERM 的容器即可启动。新版本在两个驱动上分别读取 init 和 ExecSync 进程的 `/proc` 状态。四组掩码均从 `a80425fb` 变为 `a80405fb`，仅移除了第 13 位，ambient 始终为零。
+- **MaskedPaths**。两种驱动下，未屏蔽的 `/bin/ls` 返回 0，屏蔽后路径为字符设备，执行返回 126。原离线 BusyBox 的 shell 在显式路径被拒绝时仍能运行内置的 `ls`。仅拆分文件仍可复现。改用独立的 Dash 和 GNU ls 后执行被拒绝，但 Dash 的错误信息多了行号，无法满足 [critest 的精确文本断言](https://github.com/kubernetes-sigs/cri-tools/blob/v1.37.0/pkg/validate/security_context_linux.go#L594-L622)。本轮保留原始测试和运行时路径屏蔽逻辑。
+- **失败后的清理**。默认驱动直接 ExecSync 执行被屏蔽或不存在的文件时，libcontainer 在 InitReady 前报告错误。原流程遗漏两个子进程的回收，容器 PID 1 卡在 `zap_pid_ns_processes`，StopPodSandbox 超时。修复后原始错误仍返回，两个屏蔽路径用例、一个文件缺失用例和两个对照 Pod 均正常停止、删除。两种驱动均通过重复停止，默认驱动对已删除的 Pod 重发 RemovePodSandbox 返回 `grpc-status: 0`。同一容器连续拒绝 32 次直接执行，每 8 次检查一次，daemon 的文件描述符保持 15 个，无僵尸子进程，随后正常命令和清理均成功。
+
+### 全量 critest v1.37.0
+
+| 驱动 | 版本 | BusyBox | 通过 | 失败 | 跳过 |
+| --- | --- | --- | ---: | ---: | ---: |
+| libcontainer | `b14b1a4` | 原离线镜像 | 81 | 31 | 30 |
+| libcontainer | 仅修 Capability | 原离线镜像 | 82 | 30 | 30 |
+| libcontainer | `b14b1a4` | 上游镜像 | 82 | 30 | 30 |
+| libcontainer | 仅修 Capability | 上游镜像 | 83 | 29 | 30 |
+| libcontainer | 含 ExecSync 清理修复 | 上游镜像 | 83 | 29 | 30 |
+| 外部 runc | #42 对照 | 原离线镜像 | 66 | 46 | 30 |
+| 外部 runc | #42 加 Capability 修复 | 原离线镜像 | 68 | 44 | 30 |
+| 外部 runc | #42 加 Capability 修复 | 上游镜像 | 67 | 45 | 30 |
+
+默认驱动在相同镜像下对照 142 项，只有 dropping capability 从失败变为通过。仅替换 BusyBox 后，只有 MaskedPaths 从失败变为通过。加入 ExecSync 清理修复后，142 项状态不变。最终 29 项失败中，18 项未能拉取 gcr.io 镜像，10 项未能拉取 registry.k8s.io 镜像，另 1 项 Pod 指标缺少 `container_memory_kernel_usage` 和 `container_memory_max_usage_bytes`。
+
+外部 runc 使用原离线镜像时，MaskedPaths 在启动阶段找不到 sh。对比 #42，移除单项权限和一项 AppArmor 写入限制测试转为通过，后者无法归因于本次修改。换用上游镜像后，本轮 5 项目标用例在全量套件中也全部通过。相较同一版本的原离线镜像，MaskedPaths 恢复通过，两项 AppArmor 写入限制测试转为超时。45 项失败中有 28 项拉取镜像失败，另 17 项涉及 AppArmor、日志、流式连接、指标等，仍需单独排查。
+
+在 pro6000 上串行执行 `cargo test --locked -- --test-threads=1`，149 通过、0 失败、8 忽略。新增的两个回归测试修复前均失败，修复后 `security_spec_test` 的 15 项全部通过。`cargo fmt --check` 仍报告基线的 31 个文件，`cargo clippy --locked -- -D warnings` 仍报告基线的 29 项错误。
+
 ## 2026-12-13 固定容量 VM 中的原地调整（#41）
 
 使用 pro6000 的隔离 x86_64 节点，Linux `5.15.0-208-generic`，Cloud Hypervisor v54.1，virtiofsd 1.11.1，guest runc 1.5.3。真实 kubelet v1.37.2 使用 `vm` RuntimeClass（128 MiB 内存开销），通过 Kubernetes `pods/resize` 调整 Guaranteed Pod。每次从独立的 guest 内存统计核对 `workingSetBytes + availableBytes`，并比对 CRI 容器与 Pod 数据、systemd cgroup 和 VMM API。
