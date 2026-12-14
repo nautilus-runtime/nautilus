@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-15 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，测试 `281c47a`。Linux 格式与严格 Clippy 通过，串行测试 202 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与探针停机修复后逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[指标与调用链专项](../tests/native_metrics.py) 分别以 `--trace 1.0` 和 `--trace 0.0` 运行。旧版未导出。新版两种驱动均通过[本地 OTLP/HTTP 接收器](../tests/trace_collector.py) 核对请求格式、ID、时间、13 次拉取中 12 次失败、拉取与解析的父子关系，以及真实 OCI 和 Pod VM 沙箱请求与网络、VM 启动的关联。导出内容未出现私有标签、镜像名、Pod ID 或工作路径。零采样没有消息。关闭接收器后 20 次 CRI Version 在 5 秒内完成，清场通过。此处使用测试接收器，未验证第三方平台的索引与展示。
+
 ## NT-08 追加验证 VM 探针停机
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，测试 `ac193da`。Linux 格式与严格 Clippy 通过，串行测试 200 通过、0 失败、8 忽略。
