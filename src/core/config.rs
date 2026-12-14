@@ -411,6 +411,15 @@ pub struct RegistryConfig {
     pub registry_mirrors: Vec<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub hosts: HashMap<String, Vec<RegistryEndpoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<ImageVerification>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageVerification {
+    pub signature_dir: PathBuf,
+    pub keys: HashMap<String, Vec<PathBuf>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -613,6 +622,7 @@ impl Default for Config {
                 insecure_registries: vec![],
                 registry_mirrors: vec![],
                 hosts: HashMap::new(),
+                verification: None,
             },
             auth: AuthConfig {
                 config_file: "/root/.docker/config.json".into(),
@@ -714,6 +724,7 @@ impl Config {
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
         crate::storage::pull::hosts::validate(self)?;
+        crate::storage::pull::signature::validate(self)?;
         // Validate runtime configuration
         if self.runtime.max_containers == 0 {
             return Err(crate::core::Error::Config(

@@ -25,7 +25,7 @@
 | security | OCI 使用 `no_new_privileges` 和 `read_only_root_filesystem` 默认值、`seccomp_profile_path` 和 `seccomp_profile_root`。VM 检查只读根，拒绝不支持的 `seccomp`、`enable_apparmor`、`enable_selinux` 等要求 | `enabled`、`selinux`、`apparmor`、`allow_privileged`、`default_capabilities`、`disabled_syscalls`、`policies_dir`、`audit` 均未提供全局强制策略。特权申请受沙箱和容器两级 CRI 声明约束 |
 | policy | `enabled` 且 `path` 非空时，按 `hooks` 调用。使用 `fail_closed`、`fuel_limit`、`timeout_ms` | — |
 | limits | — | `max_open_files`、`max_processes` 仅校验非零。`max_memory_usage`、`max_cpu_usage` 未接入 |
-| registry、auth、proxy | 按源域配置 `registry.hosts` 端点。凭据由 CRI PullImage 提供 | `default_registry`、`insecure_registries`、`registry_mirrors`、`config_file`、`credential_helpers`、`http_proxy`、`https_proxy`、`no_proxy` |
+| registry、auth、proxy | 按源域配置 `registry.hosts` 端点。`registry.verification` 按仓库和平台清单验签。凭据由 CRI PullImage 提供 | `default_registry`、`insecure_registries`、`registry_mirrors`、`config_file`、`credential_helpers`、`http_proxy`、`https_proxy`、`no_proxy` |
 | environment、debug | — | `default_env`、`enable_pprof`、`pprof_address`、`enable_debug_api`、`debug_api_address` |
 
 可复核入口包括 [daemon 启动](../src/main.rs)、[后端注册](../src/sandbox/mod.rs)、[原生 OCI](../src/sandbox/runc_backend.rs)、[安全上下文](../src/sandbox/spec.rs)、[VM](../src/sandbox/vm_backend.rs)、[CNI](../src/network/podnet.rs)、[CRI](../src/cri/runtime_service.rs) 和 [Wasm 策略](../src/policy/mod.rs)。本表区分实际调用与仅解析的字段。资源限制的实机验收见 [CRI 记录](CRITEST_RESULTS.md)。
@@ -50,3 +50,21 @@ token_server = "https://auth.example"
 端点 URL 只填协议、域名及可选端口。默认为匿名。仅原始 HTTPS 源站可设置 `auth = "cri"`，使用 CRI 用户名和密码或编码的 auth，提供 server_address 时检查其与源域匹配。支持 Basic 和 [Bearer 认证](https://docs.docker.com/reference/api/registry/auth/)，令牌请求仅申请当前仓库的拉取权限。令牌服务默认与端点同源，跨域时须显式指定可信 HTTPS `token_server`，该服务也能收到登录凭据。可用绝对路径的 PEM 文件为单个端点及其令牌服务补充 CA。无需私有 CA 或独立认证服务时省略对应字段。
 
 未配置的域继续使用原拉取路径。`registry.hosts` 与 `storage.registry_mirror` 互斥。旧的全局镜像前缀跨域重写时不传递源站凭据。
+
+## 按仓库验证镜像签名
+
+默认关闭。启用后采用允许清单，未列出的仓库一律拒绝。节点管理员负责提供公钥和分离签名，镜像、缓存端点和归档均不能提供信任根。配置示例使用镜像的完整源仓库名，保留端口，省略标签和摘要。
+
+```toml
+[registry.verification]
+signature_dir = "/etc/nautilus/signatures"
+
+[registry.verification.keys]
+"registry.example/team/app" = ["/etc/nautilus/keys/release.pub"]
+```
+
+按平台清单的摘要命名签名文件，例为 `sha256-<64 位十六进制>.jsonl`。文件放在 `signature_dir`，上限 1 MiB，最多读取前 64 行。每行采用 [Cosign 分离签名](https://docs.sigstore.dev/cosign/verifying/verify/) 的 JSON 对象，`Payload` 和 `Base64Signature` 均为标准 Base64。签名覆盖原始载荷字节。公钥为 PEM SubjectPublicKeyInfo 格式的 P-256 密钥，使用 [ECDSA SHA-256 和 DER 签名](https://docs.rs/ring/latest/ring/signature/static.ECDSA_P256_SHA256_ASN1.html)。`critical.type` 必须为 `cosign container image signature`，`critical.identity.docker-reference` 与源仓库名完全一致，`critical.image.docker-manifest-digest` 与平台清单摘要一致。仅签多架构索引无法通过。离线改名到另一个仓库需要为目标仓库另备签名。
+
+每个仓库配置 1 到 16 把公钥。配置的公钥文件均需可读且格式有效，任意一把验证通过即可。轮换时先准备新旧两份签名，再原子替换公钥文件，验证成功后移除旧签名。文件内容在每次准入时读取，变更配置路径需重启 daemon。管理员应保证密钥目录和签名目录只允许可信人员写入。
+
+拉取、归档导入、缓存启动和镜像卷均按源仓库验证。按镜像 ID 启动时使用本地索引选出的固定引用。读取缓存时额外校验原始清单、配置和层，会增加磁盘读取。首次启用前应重新拉取缺少原始清单的旧镜像。撤销密钥不终止已运行容器。重放时验签失败的拉取记录保留在镜像目录的 `pull.rejected-*`，需按现行策略重新拉取。当前范围不含自动下载签名、无密钥身份、透明日志、已解包快照的独立完整性证明及本地文件形式的 WASI 模块。

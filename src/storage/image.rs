@@ -236,16 +236,7 @@ impl ImageManager {
 
     pub(crate) async fn export(&self, image: &str) -> Result<std::fs::File> {
         let lease = self.content_lease().await;
-        let (id, fallback) = self.volume_reference(image).await?;
-        // Tags with the same config may point at different compressed layers.
-        let pinned = if image == id || Some(image) == id.strip_prefix("sha256:") {
-            fallback
-        } else {
-            let digest = super::pull::cached_manifest_for_id(&self.config, image, &id)
-                .await?
-                .ok_or_else(|| Error::Image("missing or changed cached image".into()))?;
-            format!("{}@{digest}", repo_part(image))
-        };
+        let (id, pinned) = self.volume_reference(image).await?;
         let config = self.config.clone();
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
@@ -270,7 +261,7 @@ impl ImageManager {
                 super::pull::stage_pull(lease.clone(), &self.config, image_ref, auth).await?
             }
             Source::Archive(file) => {
-                super::pull::archive::stage(lease.clone(), self.config.clone(), &requested, file)
+                super::pull::archive::stage(lease.clone(), self.config.clone(), image_ref, file)
                     .await?
             }
         };
@@ -293,9 +284,21 @@ impl ImageManager {
     async fn recover_pull(&self, update: &IndexGuard) -> Result<()> {
         match fs::read(self.image_store_path.join("pull.pending")).await {
             Ok(data) => {
-                self.finish_pull(&serde_json::from_slice(&data)?, None, update)
-                    .await?;
-                Ok(())
+                let pending: PendingPull = serde_json::from_slice(&data)?;
+                match self.finish_pull(&pending, None, update).await {
+                    Ok(_) => Ok(()),
+                    Err(Error::Security(reason)) if self.config.registry.verification.is_some() => {
+                        // Rotation can revoke a staged pull before replay. Keep its
+                        // intent for inspection without blocking unrelated pulls.
+                        let path = self
+                            .image_store_path
+                            .join(format!("pull.rejected-{}", uuid::Uuid::new_v4()));
+                        fs::rename(self.image_store_path.join("pull.pending"), &path).await?;
+                        tracing::warn!(%reason, path=%path.display(), "quarantined untrusted image journal");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -495,7 +498,16 @@ impl ImageManager {
                 .map(|r| r.image_id.clone())
                 .ok_or_else(|| Error::Config(format!("image volume {name} has not been pulled")))?
         };
-        let manifest = self.workload_reference(&id).await?;
+        // Resolve named images in their own repository, even if a config
+        // digest also exists in another repository with a different policy.
+        let manifest = if name == id || Some(name) == id.strip_prefix("sha256:") {
+            self.workload_reference(&id).await?
+        } else {
+            let digest = super::pull::cached_manifest_for_id(&self.config, name, &id)
+                .await?
+                .ok_or_else(|| Error::Image("missing or changed cached image".into()))?;
+            format!("{}@{digest}", repo_part(name))
+        };
         Ok((id, manifest))
     }
 
