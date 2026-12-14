@@ -72,7 +72,7 @@ export NAUTILUS_VM_KERNEL="/boot/vmlinuz-$(uname -r)"
 export NAUTILUS_VM_VIRTIOFSD=/usr/libexec/virtiofsd
 export NAUTILUS_VM_INITRAMFS=/tmp/nautilus-share-test.cpio.gz
 tests/fixtures/vm_share/build.sh "$NAUTILUS_VM_INITRAMFS"
-cargo test --locked --test vm_pod_lifecycle_test -- --ignored --nocapture
+cargo test --locked --test vm_pod_lifecycle_test two_pods_survive_owner_restart -- --ignored --exact --nocapture
 ```
 
 2026-11-24 在 x86_64 Linux 5.15.0-191、Cloud Hypervisor v54.1、virtiofsd 1.13.2 上运行了该测试。两个 guest 同时使用 `podfs`，各自读到本 Pod 的随机标记并回写自己的 boot ID，另一个 Pod 的目录返回 ENOENT。通过 CRI 验证了 nautilusd 被 SIGKILL 后的接管、单个 virtiofsd 意外退出、另一个 VMM 退出和重复 Stop/Remove。缺失 virtiofsd、virtiofsd 启动即退出、VMM 启动即退出均完成回滚。另起未配置 virtiofsd 的两个 Pod 也完成了原身份测试。
@@ -114,6 +114,8 @@ sudo --preserve-env=NAUTILUS_CNI_BIN_DIR,NAUTILUS_VM_VMM,NAUTILUS_VM_KERNEL,NAUT
 配置 `[runtime.sandboxes] vm_workloads_enabled = true` 以及 `[runtime.sandboxes.vm]` 的 VMM、kernel、工作负载 initramfs、virtiofsd 四个路径。默认关闭。显式发送 `RunPodSandbox(runtime_handler="vm")` 时，使用 bridge + host-local CNI、Pod 网络/IPC 和每容器私有 PID（`namespace_options.pid=CONTAINER`）。自定义 sysctl、hostPort、节点 namespace 和特定宿主安全配置会在分配资源前被拒绝。Pod 可指定 Linux hostname 和 DNS。
 
 守护进程确认本次启动的身份、完整网络配置和工作负载 agent 的 4083 握手后才发布 READY，并返回该次 attempt 的 Pod IP。运行中 guest 失联会反映在状态及列表；独立的身份探针仍用于旧的开发用 VM。停止时先回收 guest 容器和 VMM，再以已记录的 CNI 配置删除网络。中断的启动或停止可在 daemon 重启时继续清理。
+
+网络恢复测试使用带工作负载 agent 的 initramfs 和 `NAUTILUS_CNI_BIN_DIR`。请在独立网络命名空间中启动测试，启用 loopback 并保持网络命名空间的绑定挂载对节点 systemd 可见。测试在中断 daemon 或移除 CNI 插件之前等待 CRI Status 公布 vm handler，确保后台就绪探针已经回收。
 
 `tests/vm_pod_lifecycle_test.rs` 的 `cri_pod_network_survives_daemon_restart_and_releases_on_stop` 通过真实 CRI socket 验证两台 Pod VM、地址可达、daemon SIGKILL 后 IP 与 boot ID 保持、DEL 失败重试、VMM 意外退出、重复停止与删除。配置 `NAUTILUS_VM_IDENTITY_INITRAMFS` 可额外检查仅具有身份握手的 guest 启动失败后完整回收。通过同一测试的节点使用 Debian Linux 6.12.118，Cloud Hypervisor v54.1 和 v55.0 分别运行通过，guest 内核为 Ubuntu 5.15.0-191。
 
