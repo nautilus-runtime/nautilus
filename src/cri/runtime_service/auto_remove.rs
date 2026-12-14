@@ -114,6 +114,7 @@ impl NautilusRuntimeService {
                 .remove_pod_locked(id)
                 .await
                 .map_err(Status::from)?;
+            self.forget_agent(id);
         }
         Ok(())
     }

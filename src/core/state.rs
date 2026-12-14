@@ -125,6 +125,8 @@ pub enum NativeIpc {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PodState {
     #[serde(default)]
+    pub agent_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
     pub ipc: NativeIpc,
     #[serde(default)]
     pub userns: Option<crate::core::config::IdRange>,
@@ -864,6 +866,7 @@ mod event_tests {
             userns: None,
             id: "probe-pod".into(),
             standalone: false,
+            agent_expires_at: None,
             name: "probe".into(),
             namespace: "system".into(),
             uid: "probe-uid".into(),

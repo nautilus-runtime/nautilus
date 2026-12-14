@@ -97,6 +97,15 @@ impl PodNet {
         mapped: bool,
     ) -> Result<Option<PodNetInfo>> {
         self.check_ready().await?;
+        self.reserve_isolated(pod_id, sysctls, mapped).await
+    }
+
+    pub(crate) async fn reserve_isolated(
+        &self,
+        pod_id: &str,
+        sysctls: &[(String, String)],
+        mapped: bool,
+    ) -> Result<Option<PodNetInfo>> {
         let handle = self.create_netns(pod_id, sysctls, mapped).await?;
         Ok(Some(PodNetInfo {
             netns_path: handle.path.to_string_lossy().into_owned(),
@@ -122,7 +131,11 @@ impl PodNet {
         };
         let ip = (!info.ip.is_empty()).then_some(info.ip.as_str());
         self.cni_chain("DEL", pod_id, netns, ip).await?;
-        release_namespace(path, "net", Some(info.holder_pid)).await
+        Self::release_isolated(info).await
+    }
+
+    pub(crate) async fn release_isolated(info: &PodNetInfo) -> Result<()> {
+        release_namespace(Path::new(&info.netns_path), "net", Some(info.holder_pid)).await
     }
 
     // ---- netns lifecycle -------------------------------------------------

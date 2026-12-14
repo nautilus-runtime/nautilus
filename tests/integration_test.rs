@@ -300,6 +300,7 @@ async fn test_state_persistence() {
             vm_attempt: None,
             vm_probe: false,
             standalone: false,
+            agent_expires_at: None,
             cgroup_parent: String::new(),
             sandbox_resources: None,
             id: "persistent-pod".to_string(),

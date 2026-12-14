@@ -137,6 +137,7 @@ pub fn report(loaded: crate::Result<Config>, socket: Option<&str>, doctor: bool)
             "registry":{"mirror":!cfg.storage.registry_mirror.trim().is_empty(),"sources":cfg.registry.hosts.len(),
                         "verification":cfg.registry.verification.is_some()},
             "policy":{"enabled":cfg.policy.enabled && !cfg.policy.path.is_empty(),"fail_closed":cfg.policy.fail_closed},
+            "agent":{"enabled":cfg.agent.is_some()},
             "cdi":{"enabled":cfg.cdi.is_some()},
             "metrics":{"enabled":cfg.metrics.listen.is_some()},
             "tracing":{"sample_ratio":cfg.tracing.as_ref().map(|t|t.sample_ratio).unwrap_or_default()},

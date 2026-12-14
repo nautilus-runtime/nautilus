@@ -172,7 +172,7 @@ pub(super) fn verify(config: &Config, image: &str, digest: &str) -> Result<()> {
     ))
 }
 
-pub(super) async fn admit(config: &Config, image: &str, digest: &str) -> Result<()> {
+pub(crate) async fn admit(config: &Config, image: &str, digest: &str) -> Result<()> {
     if config.registry.verification.is_none() {
         return Ok(());
     }

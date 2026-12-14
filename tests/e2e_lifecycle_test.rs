@@ -266,6 +266,7 @@ async fn test_e2e_state_persistence() {
             vm_attempt: None,
             vm_probe: false,
             standalone: false,
+            agent_expires_at: None,
             cgroup_parent: String::new(),
             sandbox_resources: None,
             id: pod_id.clone(),
