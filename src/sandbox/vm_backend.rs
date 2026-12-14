@@ -1,5 +1,5 @@
 //! Container operations for one authenticated Pod VM.
-use super::{SandboxBackend, SandboxKind, StartOutcome, WorkloadSpec};
+use super::{PreparedImage, SandboxBackend, SandboxKind, StartOutcome, WorkloadSpec};
 use crate::core::{Config, Error, Result};
 use crate::storage::{pull, snapshot};
 use crate::vm::{
@@ -88,7 +88,7 @@ impl VmBackend {
         }
         Ok(())
     }
-    pub async fn prepare_workload(&self, spec: &WorkloadSpec) -> Result<String> {
+    pub async fn prepare_workload(&self, spec: &WorkloadSpec) -> Result<PreparedImage> {
         self.validate(spec)?;
         // Staging stays outside the guest export and on its filesystem. The owner
         // publishes the complete tree atomically without replacing another bundle.
@@ -246,7 +246,10 @@ impl VmBackend {
             .publish_bundle_with_root(&self.pod, &spec.id, &staged, view)
             .await?;
         self.call(&spec.id, Operation::Create).await?;
-        Ok(image.image_id)
+        Ok(PreparedImage {
+            image_id: image.image_id,
+            user: Some(super::ProcessUser { uid, gid, groups }),
+        })
     }
 }
 
@@ -260,7 +263,7 @@ impl SandboxBackend for VmBackend {
         self.prepare_workload(spec).await.map(drop)
     }
 
-    async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<String> {
+    async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<PreparedImage> {
         self.prepare_workload(spec).await
     }
 

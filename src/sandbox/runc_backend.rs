@@ -3,7 +3,7 @@
 //! containers run through the `runc` CLI. No docker/podman dependency.
 
 use crate::core::{Config, Error, Result};
-use crate::sandbox::{SandboxBackend, SandboxKind, StartOutcome, WorkloadSpec};
+use crate::sandbox::{PreparedImage, SandboxBackend, SandboxKind, StartOutcome, WorkloadSpec};
 use async_trait::async_trait;
 use libcontainer::container::builder::ContainerBuilder;
 use libcontainer::container::{Container, ContainerStatus as OciStatus, State as OciState};
@@ -18,6 +18,7 @@ use tokio::process::Command;
 use super::init_io::InitIo;
 use super::ResourceLimits;
 
+pub(crate) mod recursive;
 mod resize;
 
 fn host_resolv_conf(host_network: bool) -> std::io::Result<Option<Vec<u8>>> {
@@ -796,6 +797,7 @@ impl RuncBackend {
         env: Vec<String>,
         cwd: &str,
         image_user: &str,
+        strict_groups: bool,
         volumes: &[crate::sandbox::VolumeMount],
         hostname: Option<&str>,
         dns_servers: &[String],
@@ -807,7 +809,7 @@ impl RuncBackend {
         pid_ns: Option<&str>,
         security: Option<&crate::sandbox::ContainerSecurity>,
         tty: bool,
-    ) -> Result<()> {
+    ) -> Result<super::ProcessUser> {
         // The workload is exec'd DIRECTLY (no shell wrapper): it is pid 1 of
         // the container (CRI semantics — ContainerPID conformance requires
         // /proc/1 to be the workload) and its exit code propagates natively
@@ -1042,6 +1044,9 @@ impl RuncBackend {
                 // Host paths need rbind to include kubelet-created submounts.
                 vec!["rbind".into(), if v.readonly { "ro" } else { "rw" }.into()]
             };
+            if v.recursive_read_only && v.image.is_none() {
+                options.push("rro".into());
+            }
             // Propagation per the CRI request (rprivate/rslave/rshared);
             // anything else the OCI layer may not parse falls back to
             // rprivate, the CRI default.
@@ -1075,6 +1080,16 @@ impl RuncBackend {
         // (noNewPrivileges, readonly rootfs, seccomp profile resolution).
         crate::sandbox::spec::apply_security(&mut spec, security, &self.config.security);
 
+        // Apply the resolved groups after the raw CRI overrides. Exec reads this
+        // same process.user from the bundle, even after a daemon restart.
+        let groups = crate::storage::user::groups(
+            &image_root,
+            uid,
+            security.map_or(&[][..], |s| s.supplemental_groups.as_slice()),
+            strict_groups,
+        )?;
+        spec["process"]["user"]["additionalGids"] = serde_json::json!(groups);
+
         // CRI resource constraints → cgroups (cpu shares/quota/period, cpusets,
         // memory limit). Only set keys the caller actually constrained; runc
         // rejects nulls inside resource blocks.
@@ -1084,7 +1099,7 @@ impl RuncBackend {
 
         std::fs::write(bundle.join("config.json"), serde_json::to_vec_pretty(&spec)?)
             .map_err(|e| Error::Runtime(format!("write config.json: {e}")))?;
-        Ok(())
+        Ok(super::ProcessUser { uid, gid, groups })
     }
 
     /// Read a field from `runc state` JSON (exec driver only; libcontainer has
@@ -1203,7 +1218,7 @@ const DEFAULT_CAPS: [&str; 14] = [
 
 impl RuncBackend {
     /// Shared body of prepare(), split so failure cleanup can wrap it.
-    async fn prepare_inner(&self, bundle: &Path, spec: &WorkloadSpec) -> Result<String> {
+    async fn prepare_inner(&self, bundle: &Path, spec: &WorkloadSpec) -> Result<PreparedImage> {
         // A bidirectional host mount needs the daemon's original shared
         // propagation topology. Preserve it with the ordinary OCI bundle.
         let overlay = !spec.volumes.iter().any(|v| v.propagation == "rshared");
@@ -1249,7 +1264,7 @@ impl RuncBackend {
         let bundle = bundle.to_owned();
         let id = spec.id.clone();
         let image = spec.image_ref.clone();
-        tokio::task::spawn_blocking(move || crate::storage::snapshot::with_view(&bundle, || {
+        let user = tokio::task::spawn_blocking(move || crate::storage::snapshot::with_view(&bundle, || {
         backend.write_spec(
             &spec.id,
             &bundle,
@@ -1258,6 +1273,7 @@ impl RuncBackend {
             full_env,
             &workdir,
             &w.user,
+            spec.strict_groups,
             &spec.volumes,
             spec.hostname.as_deref(),
             &spec.dns_servers,
@@ -1272,7 +1288,7 @@ impl RuncBackend {
         )
         })).await.map_err(|e| Error::Runtime(format!("prepare rootfs view: {e}")))??;
         tracing::info!(container_id = %id, image = %image, "runc bundle prepared");
-        Ok(w.image_id)
+        Ok(PreparedImage { image_id: w.image_id, user: Some(user) })
     }
 }
 
@@ -1286,7 +1302,7 @@ impl SandboxBackend for RuncBackend {
         self.prepare_image(spec).await.map(drop)
     }
 
-    async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<String> {
+    async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<PreparedImage> {
         if spec.tty && self.driver() == Driver::Exec {
             return Err(Error::Runtime("native init TTY requires the libcontainer driver".into()));
         }

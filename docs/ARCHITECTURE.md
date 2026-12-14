@@ -254,6 +254,14 @@ VM 和 WASI 不接受镜像卷。
   aarch64 flat architectures——libcontainer 不认 OCI archMap);
   localhost/<name> kubelet 布局解析(防穿越);绝对路径直读。
 - AppArmor:宿主 loader 集成,per-container profile 应用全合规。
+- 原生 OCI 与 VM 在准备工作负载时解析用户身份。`Merge` 合并镜像中该 UID 对应账号的组和 CRI 指定的组，
+  `Strict` 只使用请求的附加组。初始身份随容器保存，`ContainerStatus.user.linux` 的组列表含主 GID，
+  旧记录不推测身份。WASI 没有 Linux 容器进程，拒绝 `Strict` 请求。
+- 默认 libcontainer 驱动在分离的挂载副本上探测递归只读能力。探测通过后，原生 handler 接受
+  `readonly=true` 且私有传播的递归只读主机卷，使用 OCI `rbind` 和 `rro` 覆盖已有子挂载。
+  普通只读卷仍允许原有的可写子挂载。外部 runc、VM 和 WASI 不声明递归只读能力。
+- 当前不声明用户命名空间支持。允许省略配置或使用无映射的 `NODE`。显式 `POD` 用户命名空间、
+  UID/GID 映射挂载以及非法模式在分配资源前返回错误，防止沿用节点身份。
 - 原生 OCI capability 名统一使用 `CAP_` 前缀。按请求从所有已有集合移除指定权限，
   再将普通新增权限写入 effective、permitted 和 bounding。普通新增不扩大 inheritable
   或 ambient。privileged 沙箱透传给无 security_context 的容器（全 caps）。

@@ -4,6 +4,35 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 原生 OCI 附加组与递归只读挂载
+
+沿用下节的 pro6000 隔离节点配置、Linux `6.8.0-149-generic`、libcontainer 和按摘要固定的镜像。
+critest v1.37.0 使用同一测试 socket 作为 Runtime 和 Image 端点，固定 seed 41，未过滤全量套件。
+最终二进制 SHA-256 为 `ff939b1b7606344dd5ac364f0097d4f7bf36a35abd0eb0a9d69bde589ca08f52`。
+
+| 全量轮次 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| [#108](https://github.com/nautilus-runtime/nautilus/pull/108) 基线 | 112 | 0 | 30 |
+| 附加组与递归只读挂载 | 118 | 0 | 24 |
+| 拒绝不支持的用户命名空间和映射挂载后 | 118 | 0 | 24 |
+
+按 Ginkgo 层级、用例名和行号比对，原有 112 项通过全部保留。新增通过项包含
+`SupplementalGroupsPolicy` 的 Merge、Strict，以及递归只读的嵌套 tmpfs 和三种非法参数组合。
+普通只读挂载的子挂载仍可写。剩余 24 项为未配置 NRI socket 的 13 项、用户命名空间 6 项、基准测试 5 项。
+最终全量运行耗时 121.303 秒。
+
+- 另用 crictl v1.37.0 创建两个使用 `test-image-predefined-group:latest` 的容器，指定 UID 1000、
+  重复的附加组 1234 和递归只读卷。使用发布单元的 `KillMode=process` 与 `Delegate=yes` 重启 daemon。
+  重启前后状态中的初始 UID、GID、组和递归只读标志相同。启动后 `ExecSync id -G` 分别返回
+  `1000 1234 50000` 和 `1000 1234`。非法 GID 被拒绝，Pod 和容器最终清空。
+- 在隔离节点显式请求 Pod 用户命名空间，将容器 UID/GID 0 起的 100000 个 ID 映射到节点 1000 起。
+  修复前 Pod 启动成功，但容器 `/proc/self/uid_map` 实测为 `0 0 4294967295`。
+  修复后 RunPodSandbox 和 CreateContainer 均拒绝显式 POD 请求，未分配任何新资源。
+  单独验证了无映射的 NODE 可用、非法 CONTAINER 模式与卷 ID 映射被拒绝。未宣告用户命名空间支持。
+- Linux `cargo test --locked -- --test-threads=1` 有 154 项通过、0 项失败、8 项忽略。
+  `cargo fmt --check` 涉及基线的 31 个文件，`cargo clippy --locked -- -D warnings` 仍有
+  29 项基线诊断，按文件和错误消息核对一致。本轮实际工作负载验收覆盖原生 OCI，未运行 Pod VM 或 WASI 工作负载。
+
 ## 2026-12-14 原生 OCI 只读 Image Volume
 
 在 pro6000 隔离 Ubuntu 22.04 x86_64 虚机上使用 Linux `6.8.0-149-generic`、systemd、cgroup v2、libcontainer 和 critest v1.37.0。

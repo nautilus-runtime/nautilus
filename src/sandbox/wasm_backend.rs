@@ -7,7 +7,7 @@
 
 use crate::core::{Config, Error, Result};
 use crate::sandbox::init_io::{InitIo, ATTACH_CHUNK_BYTES};
-use crate::sandbox::{SandboxBackend, SandboxKind, StartOutcome, WorkloadSpec};
+use crate::sandbox::{PreparedImage, SandboxBackend, SandboxKind, StartOutcome, WorkloadSpec};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -541,11 +541,14 @@ impl SandboxBackend for WasmBackend {
         self.prepare_image(spec).await.map(|_| ())
     }
 
-    async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<String> {
+    async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<PreparedImage> {
         let path = module_path(&spec.image_ref);
         if spec.image_ref.starts_with("file://") || path.is_absolute() || path.is_file() {
             self.compile(path.to_owned()).await?;
-            return Ok(String::new());
+            return Ok(PreparedImage {
+                image_id: String::new(),
+                user: None,
+            });
         }
         let storage = self.config.runtime.state_dir.join("wasi");
         tokio::fs::create_dir_all(&storage).await?;
@@ -605,7 +608,10 @@ impl SandboxBackend for WasmBackend {
         )
         .await?;
         tokio::fs::rename(stage.path(), self.prepared(&spec.id)).await?;
-        Ok(image.image_id)
+        Ok(PreparedImage {
+            image_id: image.image_id,
+            user: None,
+        })
     }
 
     async fn start(&self, spec: &WorkloadSpec) -> Result<StartOutcome> {

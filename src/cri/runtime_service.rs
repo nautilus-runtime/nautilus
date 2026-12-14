@@ -198,13 +198,40 @@ fn container_status(c: StoredContainer, image_id: String) -> runtime::v1::Contai
                 }
             }),
         image_id,
-        user: None,
+        user: c.initial_user.map(|mut user| {
+            // CRI reports the complete group list, including the primary GID.
+            user.groups.push(user.gid);
+            user.groups.sort_unstable();
+            user.groups.dedup();
+            ContainerUser {
+                linux: Some(LinuxContainerUser {
+                    uid: user.uid.into(),
+                    gid: user.gid.into(),
+                    supplemental_groups: user.groups.into_iter().map(i64::from).collect(),
+                }),
+            }
+        }),
         stop_signal: 0, // SIGTERM (proto enum 0); not configurable yet
     }
 }
 
 fn matches_sandbox_state(filter: Option<&PodSandboxStateValue>, status: &PodStatus) -> bool {
     filter.is_none_or(|value| value.state == sandbox_state(status) as i32)
+}
+
+// Never silently substitute host credentials for an explicit user namespace.
+fn validate_user_namespace(options: Option<&NamespaceOption>) -> Result<(), (tonic::Code, &'static str)> {
+    let Some(user) = options.and_then(|ns| ns.userns_options.as_ref()) else {
+        return Ok(());
+    };
+    match NamespaceMode::try_from(user.mode) {
+        Ok(NamespaceMode::Node) if user.uids.is_empty() && user.gids.is_empty() => Ok(()),
+        Ok(NamespaceMode::Pod) => Err((
+            tonic::Code::Unimplemented,
+            "Pod user namespaces require shared ID mappings and idmapped mounts",
+        )),
+        _ => Err((tonic::Code::InvalidArgument, "invalid user namespace mode or mappings")),
+    }
 }
 
 fn validate_vm_pod(config: &PodSandboxConfig, host: &Config) -> Result<(), (tonic::Code, &'static str)> {
@@ -327,6 +354,12 @@ fn validate_vm_container(config: &ContainerConfig) -> Result<(), (tonic::Code, &
 }
 
 impl NautilusRuntimeService {
+    fn supports_recursive_read_only(&self, handler: &str) -> bool {
+        self.sandbox_registry.canonical(handler) == "runc"
+            && self._config.runtime.runc.driver != "exec"
+            && crate::sandbox::runc_backend::recursive::supported()
+    }
+
     async fn hidden_standalone_pods(&self, include: bool) -> Result<HashSet<String>, Status> {
         if include {
             return Ok(HashSet::new());
@@ -565,6 +598,13 @@ impl NautilusRuntimeService {
         let config = req.config.ok_or_else(|| {
             Status::invalid_argument("Pod sandbox config is required")
         })?;
+
+        validate_user_namespace(
+            config.linux.as_ref()
+                .and_then(|linux| linux.security_context.as_ref())
+                .and_then(|sc| sc.namespace_options.as_ref()),
+        )
+        .map_err(|(code, msg)| Status::new(code, msg))?;
 
         let managed_vm = req.runtime_handler == "vm" && self._config.runtime.sandboxes.vm_workloads_enabled;
         if managed_vm {
@@ -845,8 +885,24 @@ impl NautilusRuntimeService {
         if pod.runtime_handler == "vm" {
             validate_vm_container(&config).map_err(|(code,msg)| Status::new(code,msg))?;
         }
-        let strict_groups = config.linux.as_ref().and_then(|l| l.security_context.as_ref())
-            .is_some_and(|s| s.supplemental_groups_policy == SupplementalGroupsPolicy::Strict as i32);
+        let strict_groups = if let Some(sc) = config.linux.as_ref().and_then(|l| l.security_context.as_ref()) {
+            validate_user_namespace(sc.namespace_options.as_ref())
+                .map_err(|(code, msg)| Status::new(code, msg))?;
+            if sc.supplemental_groups.iter().copied()
+                .chain(sc.run_as_user.iter().chain(&sc.run_as_group).map(|v| v.value))
+                .any(|id| !(0..i64::from(u32::MAX)).contains(&id))
+            {
+                return Err(Status::invalid_argument("invalid Linux user or group ID"));
+            }
+            SupplementalGroupsPolicy::try_from(sc.supplemental_groups_policy)
+                .map_err(|_| Status::invalid_argument("unknown supplemental groups policy"))?
+                == SupplementalGroupsPolicy::Strict
+        } else {
+            false
+        };
+        if strict_groups && matches!(pod.runtime_handler.as_str(), "wasi" | "wasm") {
+            return Err(Status::unimplemented("WASI does not have a Linux process identity"));
+        }
 
         // CRI resource constraints → backend-agnostic limits.
         let resources = config
@@ -1076,7 +1132,8 @@ impl NautilusRuntimeService {
 
         let mut volumes = Vec::with_capacity(config.mounts.len());
         for mount in config.mounts {
-            volumes.push(mounts::from_cri(mount, &pod.runtime_handler, &self.images).await?);
+            let recursive = mount.recursive_read_only && self.supports_recursive_read_only(&pod.runtime_handler);
+            volumes.push(mounts::from_cri(mount, &pod.runtime_handler, &self.images, recursive).await?);
         }
         let image_ref = self
             .images
@@ -1788,8 +1845,11 @@ impl RuntimeService for NautilusRuntimeService {
             names.push("vm".into());
         }
         let handlers = names.into_iter().map(|name| rt::RuntimeHandler {
+            features: Some(rt::RuntimeHandlerFeatures {
+                recursive_read_only_mounts: self.supports_recursive_read_only(&name),
+                ..Default::default()
+            }),
             name,
-            features: Some(rt::RuntimeHandlerFeatures::default()),
         }).collect();
         Ok(Response::new(StatusResponse {
             // kubelet/crictl require BOTH conditions to consider the runtime
@@ -1798,7 +1858,10 @@ impl RuntimeService for NautilusRuntimeService {
                 conditions: vec![cond("RuntimeReady"), cond("NetworkReady")],
             }),
             runtime_handlers: handlers,
-            features: None,
+            features: Some(rt::RuntimeFeatures {
+                supplemental_groups_policy: true,
+                ..Default::default()
+            }),
             info: if request.into_inner().verbose {
                 [(super::AUTO_REMOVE_ANNOTATION.to_owned(), "true".to_owned())].into_iter().collect()
             } else {
@@ -2099,6 +2162,28 @@ mod log_reopen_tests {
 #[cfg(test)]
 mod sandbox_status_tests {
     use super::*;
+
+    #[test]
+    fn explicit_user_namespace_requests_never_fall_back_to_node_credentials() {
+        let mut options = NamespaceOption::default();
+        assert!(validate_user_namespace(Some(&options)).is_ok());
+        for mode in [NamespaceMode::Pod, NamespaceMode::Container, NamespaceMode::Target] {
+            options.userns_options = Some(UserNamespace {
+                mode: mode as i32,
+                ..Default::default()
+            });
+            assert!(validate_user_namespace(Some(&options)).is_err());
+        }
+        let mut user = UserNamespace {
+            mode: NamespaceMode::Node as i32,
+            ..Default::default()
+        };
+        options.userns_options = Some(user.clone());
+        assert!(validate_user_namespace(Some(&options)).is_ok());
+        user.uids.push(Default::default());
+        options.userns_options = Some(user);
+        assert!(validate_user_namespace(Some(&options)).is_err());
+    }
 
     #[test]
     fn native_sandbox_reports_persisted_network_mode() {
