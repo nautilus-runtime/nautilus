@@ -231,6 +231,9 @@ pub struct GcConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CriConfig {
+    /// Optional absolute socket for trusted local NRI lifecycle plugins.
+    #[serde(default)]
+    pub nri_socket: Option<PathBuf>,
     pub listen_address: String,
     pub max_concurrent_streams: usize,
     pub request_timeout: String,
@@ -514,6 +517,7 @@ impl Default for Config {
                 },
             },
             cri: CriConfig {
+                nri_socket: None,
                 listen_address: "unix:///var/run/nautilus/nautilus.sock".to_string(),
                 max_concurrent_streams: 1000,
                 request_timeout: "30s".to_string(),

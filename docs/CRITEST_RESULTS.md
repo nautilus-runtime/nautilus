@@ -4,6 +4,25 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 原生 OCI 的 NRI 生命周期与准入
+
+运行时代码 `e2bc252`，daemon SHA-256 为 `4acd1d42a7cd58fa06c1c2a68b824ffc4b6061dbbbd9c63aa10419d8b099bbd3`。
+在 pro6000 的两台隔离 x86_64 VM 上使用 `6.8.0-149-generic`、systemd、cgroup v2、runc v1.5.3 和 #113 的摘要固定镜像。
+按[架构说明](ARCHITECTURE.md#可选-nri-生命周期插件)启用 `[cri].nri_socket`，将其路径传给 NRI 参数，两个 CRI 端点共用同一 daemon socket。
+使用 critest v1.37.0 自带的 NRI v0.12.2 插件，无用例过滤。
+
+```sh
+critest --runtime-endpoint="$EP" --image-endpoint="$EP" --nri-socket="$NRI" --ginkgo.seed=41
+```
+
+| 驱动 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| 默认 libcontainer | 131 | 0 | 11 |
+| 外部 runc | 131 | 0 | 11 |
+
+按组名、用例名与源码位置逐项对比 #113 的 JSON 报告，仅 13 项 NRI 跳过变为通过，其余 129 项状态不变。两套驱动的结果完全一致。覆盖拒绝后重试、阻塞期间的可见性、自然退出和并发注册同步。仍跳过用户命名空间 6 项和可选基准 5 项。测试结束时两个 daemon 均无残留子进程。
+Linux 上 fmt 和严格 Clippy 通过，`cargo test --locked -- --test-threads=1` 176 通过、0 失败、8 忽略。特权测试与可选基准结果见前轮。
+
 ## 2026-12-14 默认 libcontainer 终端与并发启动复验
 
 运行时代码 `8ec31b3`，daemon SHA-256 为 `9739e3a65374f8e412106dd4697cc8a5b048b79f2f5354ad6ee8c5ec00eaa64d`。

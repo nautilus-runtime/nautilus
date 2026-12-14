@@ -1066,6 +1066,17 @@ impl NautilusRuntimeService {
 
     #[allow(clippy::result_large_err)] // Keep the CRI status type across the deadline.
     async fn create_workload(&self, req: CreateContainerRequest) -> Result<String, Status> {
+        // A plugin may query or attempt to use the pending sandbox during
+        // admission. Do not block that RPC behind the hook's own Pod lock.
+        if self._state_manager.nri.get().is_some()
+            && self
+                .pod_manager
+                .get_pod_state(&req.pod_sandbox_id)
+                .await?
+                .is_some_and(|p| p.status == PodStatus::Pending)
+        {
+            return Err(Status::failed_precondition("pod sandbox is not ready"));
+        }
         let guard = self.pod_manager.operation_guard(&req.pod_sandbox_id).await;
         self.create_locked(req, Arc::new(guard)).await
     }
@@ -1515,15 +1526,17 @@ impl RuntimeService for NautilusRuntimeService {
     ) -> Result<Response<RunPodSandboxResponse>, Status> {
         let standalone = includes_standalone(&request);
         let req = request.into_inner();
-        if !standalone {
+        let admission = self._state_manager.nri.get().is_some()
+            && self.sandbox_registry.canonical(&req.runtime_handler) == "runc";
+        if !standalone && !admission {
             return self.run_sandbox(req, false).await;
         }
 
-        // A standalone request has no kubelet to reclaim its unclaimed sandbox.
+        // Keep cleanup alive if a client leaves during admission or a standalone run.
         let runtime = self.clone();
         let (reply, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let result = runtime.run_sandbox(req, true).await;
+            let result = runtime.run_sandbox(req, standalone).await;
             if let Err(Ok(response)) = reply.send(result) {
                 let id = response.into_inner().pod_sandbox_id;
                 if let Err(error) = runtime
@@ -1532,7 +1545,7 @@ impl RuntimeService for NautilusRuntimeService {
                     }))
                     .await
                 {
-                    tracing::warn!(pod_id = %id, %error, "unclaimed standalone sandbox retained for cleanup");
+                    tracing::warn!(pod_id = %id, %error, "unclaimed sandbox retained for cleanup");
                 }
             }
         });
@@ -1655,7 +1668,10 @@ impl RuntimeService for NautilusRuntimeService {
 
         let filter = req.filter.as_ref();
         let candidates = pods.into_iter().filter(|p| {
-            (include || !p.standalone)
+            !(self._state_manager.nri.get().is_some()
+                && p.runtime_handler == "runc"
+                && p.status == PodStatus::Pending)
+                && (include || !p.standalone)
                 && filter.is_none_or(|f| {
                     (f.id.is_empty() || f.id == p.id)
                         && f.label_selector

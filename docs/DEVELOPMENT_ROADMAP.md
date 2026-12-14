@@ -12,7 +12,7 @@
 | CRI 指标 | 原生 OCI 和 VM 通过 kubelet 暴露 cAdvisor 兼容指标。VM 包含可归属的 guest 文件系统、进程和 Pod 网卡，设备 I/O 取决于 guest 的块设备。 [CRI 验证记录](CRITEST_RESULTS.md) |
 | 网络与安全 | 原生 OCI 支持 CNI、hostPort、seccomp 和 AppArmor。Pod VM 当前使用 IPv4 bridge 和 host-local CNI。Wasm 策略可在创建 Pod、创建容器和启动容器时检查请求。[架构](ARCHITECTURE.md) · [VM 设计](VM_RUNTIME.md) |
 
-默认 libcontainer 和外部 runc 分别运行完整未过滤的 `critest` v1.37.0，各自在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，各 **118 通过、0 失败、24 跳过**。同轮 Linux 串行 Rust 测试 171 通过、0 失败。常规测试忽略的 8 项均在特权环境单独通过。5 项可选基准测试在两个驱动上分别通过。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
+默认 libcontainer 和外部 runc 分别运行完整未过滤的 `critest` v1.37.0，各自在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，启用 NRI 后各 **131 通过、0 失败、11 跳过**。同轮 Linux 串行 Rust 测试 176 通过、0 失败。前轮 #113 在特权环境单独跑通 8 项忽略测试，并在两个驱动上各自跑通 5 项可选基准测试。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
 
 ## 后续能力与验收边界
 
@@ -20,7 +20,7 @@
 
 | 工作 | 剩余范围 |
 |---|---|
-| NRI 插件 | 13 项测试需要 NRI 服务与插件套接字。当前没有实现插件注册和生命周期回调。 |
+| NRI 插件 | 原生 OCI 已通过 13 项插件注册、同步与生命周期测试。默认关闭。[可选配置](ARCHITECTURE.md#可选-nri-生命周期插件)仅支持观察和准入，暂不支持插件修改资源或驱逐容器。 |
 | Pod 用户命名空间 | 6 项测试需要用户命名空间、UID/GID 映射和挂载隔离。当前不声明支持，拒绝不支持的映射。 |
 | [资源原地调整 #41](https://github.com/nautilus-runtime/nautilus/issues/41) | 已验证原生 OCI 与固定容量 VM 中的容器限额调整、Pod 通知、回滚和 daemon 重启。VM 的 vCPU 与 RAM 热插拔、WASI 资源更新待评估。 |
 | [Checkpoint 与 Restore #42](https://github.com/nautilus-runtime/nautilus/issues/42) | 外部 runc 在同节点通过单容器取证、Pod 一致冻结、普通根目录与进程捕获和延迟启动验收。OverlayFS、外部卷、跨节点、VM 和 WASI 恢复尚未支持。 |

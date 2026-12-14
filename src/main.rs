@@ -176,6 +176,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // kubelet runs as root; unrelated local users must not reach it.
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660))?;
 
+    let _nri = match config_arc.cri.nri_socket.as_deref() {
+        Some(path) => Some(state_manager.listen_nri(path).await?),
+        None => None,
+    };
+
     // Start gRPC server
     let server = Server::builder()
         .add_service(RuntimeServiceServer::new(runtime_service))
