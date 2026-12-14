@@ -31,6 +31,7 @@ pub(crate) async fn prepare(
                             image.image_id
                         ))
                     })?;
+                cached.check_limit(config).await?;
                 let root = bundle.join(format!("image-volume-{slot}"));
                 let image_dir = config.storage.image_dir.clone();
                 let root = tokio::task::spawn_blocking(move || -> Result<PathBuf> {

@@ -600,6 +600,59 @@ impl Default for Config {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn image_limit_validates_units_and_overflow() {
+    let mut cfg = Config::default().storage;
+    assert_eq!(cfg.image_limit().unwrap(), 10_000_000_000);
+    for (raw, expected) in [
+        ("1", 1),
+        ("25 B", 25),
+        ("3 MB", 3_000_000),
+        ("2MiB", 2 << 20),
+    ] {
+        cfg.max_image_size = raw.into();
+        assert_eq!(cfg.image_limit().unwrap(), expected);
+    }
+    for raw in ["", "0", "-1", "1.2GB", "5XZ", "18446744073709551615KiB"] {
+        cfg.max_image_size = raw.into();
+        assert!(cfg.image_limit().is_err());
+    }
+}
+
+impl StorageConfig {
+    /// Limit the sum of OCI config and compressed layer descriptor sizes.
+    pub(crate) fn image_limit(&self) -> Result<u64> {
+        let raw = self.max_image_size.trim();
+        let end = raw.bytes().take_while(u8::is_ascii_digit).count();
+        let (amount, unit) = raw.split_at(end);
+        let invalid = || {
+            crate::core::Error::Config(
+                "storage.max_image_size requires a positive integer in bytes, SI or IEC units"
+                    .into(),
+            )
+        };
+        let scale = match unit.trim().to_ascii_lowercase().as_str() {
+            "" | "b" => 1,
+            "kb" => 1000,
+            "mb" => 1_000_000,
+            "gb" => 1_000_000_000,
+            "tb" => 1_000_000_000_000,
+            "kib" => 1 << 10,
+            "mib" => 1 << 20,
+            "gib" => 1 << 30,
+            "tib" => 1 << 40,
+            _ => return Err(invalid()),
+        };
+        amount
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(scale))
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)
+    }
+}
+
 impl Config {
     /// Load configuration from file
     pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
@@ -651,6 +704,7 @@ impl Config {
         }
 
         // Validate storage configuration
+        self.storage.image_limit()?;
         let overlay = &self.storage.overlay;
         let limit = overlay.writable_layer_limit_bytes;
         if limit != 0

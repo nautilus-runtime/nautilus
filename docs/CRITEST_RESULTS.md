@@ -4,6 +4,22 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-04 验证
+
+2026-12-14 在 pro6000 的两台隔离 VM 上验证 `347e58c`，daemon SHA-256 为 `0f588270bdc4e61937375f5a89cdfc1b70a36c0744aa914a03ffd55b06830adc`。Linux `6.8.0-149-generic`、systemd、cgroup v2，沿用 NT-02 的固定镜像、NRI 和用户映射配置。critest v1.37.0 全量未过滤，seed 41，每台机器的两个端点共用本机独立 socket。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+两份报告的所有条目与 NT-02 一致，跳过 5 项可选基准。两个 daemon 均无残留子进程。Linux 格式与严格 Clippy 通过。第一次串行 Rust 测试中 Docker Hub 的 alpine 清单请求返回未授权，原代码重跑完整套件 182 通过、0 失败、8 忽略。
+
+[配置核对表](CONFIGURATION.md) 逐节列出了实际执行范围。[资源限制专项](../tests/native_limits_acceptance.py) 使用 crictl v1.37.0，两个驱动均通过以下检查。
+
+- 单镜像上限设为 728781 字节。相同大小的 BusyBox 拉取成功，6 个并发超额 nginx 拉取均返回 ResourceExhausted，镜像索引和缓存文件集合未变化。直接创建超额镜像容器失败且未遗留 bundle。
+- 设置 2 个容器名额。6 个不同 Pod 并发创建，2 个成功，4 个超额。重启 daemon 后仍拒绝创建，停止其中一个仍占用名额。删除后恰好可再创建 1 个。清理后 Pod 和容器列表均为空。
+
 ## NT-02 验证
 
 2026-12-14 在 pro6000 的两台隔离 VM 上验证 `919fdbb`，daemon SHA-256 为 `83189248b966348cb961338024a31246aadf25846a1e13b5583c027e639db1f1`。Linux `6.8.0-149-generic`，systemd、cgroup v2。沿用 NT-01 的配置和固定镜像，critest v1.37.0 全量未过滤，seed 41，运行时及镜像共用该节点的隔离 socket。

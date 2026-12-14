@@ -191,8 +191,7 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
 ### 4.5 镜像(原生分发,零 docker 依赖)
 
 - `pull.rs`:oci-distribution rustls 客户端;sha256 流式校验;层缓存
-  `<image_dir>/layers/<digest>.blob`;`storage.pull_mode = "native"(默认)| "cli"`;
-  `storage.registry_mirror` 支持 docker.io 重写;代理走 HTTPS_PROXY。
+  `<image_dir>/layers/<digest>.blob`。`storage.registry_mirror` 以单一前缀重写拉取地址，也会改写显式指定的非 Docker Hub 仓库。
 - 镜像 config(entrypoint/cmd/env/workdir)从 registry 取 typed ConfigFile。
 - 认证:CRI AuthConfig(username/password + base64 auth)→ Basic 认证。
 - 语义:Image.ID = config digest;size = manifest 层字节;同 digest 多 tag
@@ -343,17 +342,7 @@ nri_socket = "/run/nautilus/nri.sock"
 - sled 持久化 PodState/ContainerState;新增字段均 serde default,旧状态文件兼容。
 - 配置层次:默认值 → TOML 文件;未知节/字段忽略(旧配置向后兼容)。
 
-主要配置节(详见 `src/core/config.rs`):
-
-| 节 | 要点 |
-|---|---|
-| `[runtime]` | state_dir、log_level、worker_threads、`[runtime.runc] driver`(libcontainer/exec)、`[runtime.sandboxes]`(default_handler、wasm_enabled) |
-| `[storage]` | image_dir/container_dir、`pull_mode`(native/cli)、`registry_mirror`、`image_cli`(cli 兜底) |
-| `[network]` | CNI conf/bin 目录、netns_dir、bridge_name/subnet/gateway、dns、firewall |
-| `[cri]` | listen_address、消息大小限制、request/stream 超时 |
-| `[security]` | no_new_privs(默认 true)、read_only_rootfs、seccomp_profile_path |
-| `[policy]` | enabled、path、hooks、fail_closed、fuel_limit、timeout_ms |
-| `[registry]/[auth]/[limits]/[proxy]/[debug]` | registry 认证、资源限额、代理、调试 |
+见[配置生效范围](CONFIGURATION.md)。`runtime.max_containers` 在创建前预留名额，`storage.max_image_size` 按所选平台的配置和压缩层总字节数校验。部分兼容字段仅可解析，不能依赖它们实施策略。
 
 `[cri].request_timeout` 为 `CreateContainer` 设置服务端时限，默认 `30s`，涵盖等待 Pod 锁、镜像准备和容器状态登记。到期返回 gRPC `DeadlineExceeded`；调用方也可以设置更短的时限。RPC 结束时仍在进行的 rootfs 准备会在 Pod 锁内完成并清理未交付的容器及 bundle，共享镜像快照可供后续请求复用。
 

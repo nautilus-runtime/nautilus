@@ -1,11 +1,11 @@
 # Nautilus 容器运行时默认配置文件
-# 此文件包含 Nautilus 的所有配置选项和默认值
+# 配置生效范围见 docs/CONFIGURATION.md。部分兼容项仅供解析。
 
 [runtime]
 # 运行时基本配置
 state_dir = "/var/lib/nautilus"              # 状态数据存储目录
 log_level = "info"                          # 日志级别: error, warn, info, debug, trace
-max_containers = 1000                       # 最大容器数量
+max_containers = 1000                       # 节点容器名额，包括准备中和未删除的退出记录
 default_runtime = "runc"                    # 默认容器运行时
 runc_path = "/usr/bin/runc"
 worker_threads = 4                          # 工作线程数量
@@ -40,7 +40,7 @@ root_dir = "/var/lib/nautilus/storage"      # 存储根目录
 image_dir = "/var/lib/nautilus/images"      # 镜像存储目录
 container_dir = "/var/lib/nautilus/containers" # 容器存储目录
 tmp_dir = "/tmp/nautilus"                   # 临时文件目录
-max_image_size = "10GB"                     # 单个镜像最大大小
+max_image_size = "10GB"                     # OCI 配置与压缩层的总字节上限，支持 GB、GiB 等
 gc_threshold = 0.8                          # 垃圾回收触发阈值
 cache_size = "512MB"                        # 存储缓存大小
 
@@ -53,7 +53,7 @@ ignore_chown_errors = false                 # 忽略 chown 错误
 
 [storage.gc]
 # 垃圾回收配置
-enable = true                               # 启用垃圾回收
+enable = true                               # 兼容项，尚无周期回收器
 interval = "1h"                             # 垃圾回收间隔
 threshold = 0.8                             # 磁盘使用率阈值
 max_unused_age = "24h"                      # 未使用资源最大保留时间
@@ -84,7 +84,7 @@ masquerade = true                           # 启用 NAT 伪装
 # nri_socket = "/run/nautilus/nri.sock"
 # CRI 服务配置
 listen_address = "unix:///var/run/nautilus/nautilus.sock" # 监听地址
-max_concurrent_streams = 1000               # 最大并发流数量
+max_concurrent_streams = 1000               # 只校验为正整数，未接入并发限制
 request_timeout = "30s"                     # CreateContainer 服务端上限，客户端可设置更短时限
 stream_idle_timeout = "4h"                  # 流空闲超时时间
 max_recv_message_size = "16MB"              # 最大接收消息大小
@@ -103,7 +103,7 @@ policies_dir = "/etc/nautilus/security"
 # 安全配置
 enable_selinux = false                      # 启用 SELinux 支持
 enable_apparmor = false                     # 启用 AppArmor 支持
-allow_privileged = false                    # 允许特权容器
+allow_privileged = false                    # 兼容项，未实施全局特权开关
 read_only_root_filesystem = false           # 只读根文件系统
 
 # 默认容器能力

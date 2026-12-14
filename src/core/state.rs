@@ -230,7 +230,23 @@ pub struct StateManager {
 }
 
 #[derive(Debug, Default)]
-struct PodContainers(HashMap<String, BTreeSet<String>>);
+struct PodContainers {
+    committed: HashMap<String, BTreeSet<String>>,
+    preparing: BTreeSet<String>,
+}
+
+/// Held across backend preparation and admission. A successful state commit
+/// converts the reservation to a durable slot under the same lock.
+pub(crate) struct ContainerSlot {
+    slots: Arc<Mutex<PodContainers>>,
+    id: String,
+}
+
+impl Drop for ContainerSlot {
+    fn drop(&mut self) {
+        self.slots.lock().unwrap().preparing.remove(&self.id);
+    }
+}
 
 impl PodContainers {
     fn update(&mut self, prior: Option<&ContainerState>, next: Option<&ContainerState>) {
@@ -238,15 +254,16 @@ impl PodContainers {
             return;
         }
         if let Some(prior) = prior {
-            if let Some(containers) = self.0.get_mut(&prior.pod_id) {
+            if let Some(containers) = self.committed.get_mut(&prior.pod_id) {
                 containers.remove(&prior.id);
                 if containers.is_empty() {
-                    self.0.remove(&prior.pod_id);
+                    self.committed.remove(&prior.pod_id);
                 }
             }
         }
         if let Some(next) = next {
-            self.0
+            self.preparing.remove(&next.id);
+            self.committed
                 .entry(next.pod_id.clone())
                 .or_default()
                 .insert(next.id.clone());
@@ -341,7 +358,12 @@ fn publish_container_events(
     }
 
     let mut containers = Vec::new();
-    for id in pod_containers.0.get(&changed.pod_id).into_iter().flatten() {
+    for id in pod_containers
+        .committed
+        .get(&changed.pod_id)
+        .into_iter()
+        .flatten()
+    {
         if let Some(value) = db.get(format!("container:{id}"))? {
             let container: ContainerState = serde_json::from_slice(&value)?;
             if published_workload(&container) {
@@ -409,6 +431,25 @@ impl StateManager {
         &self,
     ) -> broadcast::Receiver<Arc<ContainerEvent>> {
         self.all_container_events.subscribe()
+    }
+
+    pub(crate) fn reserve_container(&self, id: &str, limit: usize) -> Result<ContainerSlot> {
+        let mut slots = self.pod_containers.lock().unwrap();
+        let used: usize = slots.committed.values().map(BTreeSet::len).sum();
+        if used + slots.preparing.len() >= limit {
+            return Err(crate::core::Error::Performance(format!(
+                "runtime.max_containers limit {limit} reached"
+            )));
+        }
+        if !slots.preparing.insert(id.into()) {
+            return Err(crate::core::Error::Precondition(
+                "duplicate container reservation".into(),
+            ));
+        }
+        Ok(ContainerSlot {
+            slots: self.pod_containers.clone(),
+            id: id.into(),
+        })
     }
 
     /// Generate a new unique container ID
@@ -684,6 +725,35 @@ impl StateManager {
 #[cfg(test)]
 mod event_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn admission_tracks_reservations_commits_and_reopened_state() {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let state = StateManager::new(root.path()).unwrap();
+            let first = state.reserve_container("one", 2).unwrap();
+            let pending = state.reserve_container("pending", 2).unwrap();
+            assert!(state.reserve_container("three", 2).is_err());
+            state
+                .save_container_state(&sample_container("one", "p", None))
+                .await
+                .unwrap();
+            drop(pending);
+            let second = state.reserve_container("two", 2).unwrap();
+            drop(first);
+            assert!(state.reserve_container("three", 2).is_err());
+            let mut c = sample_container("two", "q", None);
+            c.status = ContainerStatus::Stopped;
+            state.save_container_state(&c).await.unwrap();
+            drop(second);
+            assert!(state.reserve_container("three", 2).is_err());
+        }
+        let state = StateManager::new(root.path()).unwrap();
+        assert!(state.reserve_container("three", 2).is_err());
+        state.delete_container_state("two").await.unwrap();
+        let _next = state.reserve_container("three", 2).unwrap();
+        assert!(state.reserve_container("four", 2).is_err());
+    }
 
     fn sample_container(id: &str, pod_id: &str, vm: Option<VmContainer>) -> ContainerState {
         ContainerState {

@@ -168,6 +168,7 @@ struct CachedManifestFile {
 struct HashingWriter<'a, W: AsyncWrite + Unpin> {
     inner: &'a mut W,
     hasher: Sha256,
+    remaining: u64,
 }
 
 impl<'a, W: AsyncWrite + Unpin> AsyncWrite for HashingWriter<'a, W> {
@@ -177,8 +178,15 @@ impl<'a, W: AsyncWrite + Unpin> AsyncWrite for HashingWriter<'a, W> {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         use std::task::Poll;
+        if buf.len() as u64 > self.remaining {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "registry blob exceeds descriptor size",
+            )));
+        }
         match std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
+                self.remaining -= n as u64;
                 self.hasher.update(&buf[..n]);
                 Poll::Ready(Ok(n))
             }
@@ -298,7 +306,37 @@ async fn pull_image_manifest(
     }
 }
 
+// Match CRI Image.size. Count each descriptor, even if another image
+// already paid for the same content-addressed layer on disk.
+fn check_size(config: &Config, manifest: &OciImageManifest) -> Result<()> {
+    let limit = config.storage.image_limit()?;
+    let mut left = limit;
+    for desc in std::iter::once(&manifest.config).chain(&manifest.layers) {
+        let size = u64::try_from(desc.size)
+            .map_err(|_| Error::Image("negative descriptor size".into()))?;
+        left = left.checked_sub(size).ok_or_else(|| {
+            Error::Performance(format!(
+                "image exceeds storage.max_image_size limit of {limit} bytes"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 impl CachedImage {
+    async fn check_limit(&self, config: &Config) -> Result<()> {
+        check_size(config, &self.manifest)?;
+        for ((path, _), desc) in self.blobs.iter().zip(&self.manifest.layers) {
+            if tokio::fs::metadata(path).await?.len() != desc.size as u64 {
+                return Err(Error::Image(format!(
+                    "cached layer size mismatch: {}",
+                    desc.digest
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the platform manifest and make sure every layer blob is in the
     /// content-addressed cache (streaming download + sha256 verify).
     async fn fetch(
@@ -310,18 +348,25 @@ impl CachedImage {
     ) -> Result<Self> {
         let (manifest, manifest_digest) = pull_image_manifest(client, reference, auth).await?;
 
+        check_size(config, &manifest)?;
         // Fetch and parse the image configuration object.
         let cfg_desc = &manifest.config;
         let mut cfg_bytes = Vec::new();
+        let mut cfg_writer = HashingWriter {
+            inner: &mut cfg_bytes,
+            hasher: Sha256::new(),
+            remaining: cfg_desc.size as u64,
+        };
         client
-            .pull_blob(reference, cfg_desc, &mut cfg_bytes)
+            .pull_blob(reference, cfg_desc, &mut cfg_writer)
             .await
             .map_err(|e| Error::Image(format!("pull image config: {e}")))?;
+        let sha256 = cfg_writer.hasher.finalize();
         verify_size(&cfg_bytes, cfg_desc.size)?;
         verify_digest(&cfg_bytes, &cfg_desc.digest)?;
         // OCI ImageID uses SHA-256 even when the configuration descriptor
         // uses another supported digest algorithm.
-        let image_id = format!("sha256:{:x}", Sha256::digest(&cfg_bytes));
+        let image_id = format!("sha256:{sha256:x}");
         let config_file: oci_distribution::config::ConfigFile = serde_json::from_slice(&cfg_bytes)
             .map_err(|e| Error::Image(format!("parse image config: {e}")))?;
 
@@ -336,6 +381,7 @@ impl CachedImage {
                 let mut hw = HashingWriter {
                     inner: &mut file,
                     hasher: Sha256::new(),
+                    remaining: desc.size as u64,
                 };
                 client
                     .pull_blob(reference, desc, &mut hw)
@@ -350,6 +396,9 @@ impl CachedImage {
                     .await
                     .map_err(|e| Error::Image(format!("close layer blob: {e}")))?;
 
+                if hw.remaining != 0 {
+                    return Err(Error::Image(format!("short layer: {}", desc.digest)));
+                }
                 let got = format!("sha256:{:x}", hw.hasher.finalize());
                 if got != desc.digest {
                     return Err(Error::Image(format!(
@@ -358,6 +407,11 @@ impl CachedImage {
                     )));
                 }
                 tmp.persist(&path).map_err(|e| e.error)?;
+            } else if tokio::fs::metadata(&path).await?.len() != desc.size as u64 {
+                return Err(Error::Image(format!(
+                    "cached layer size mismatch: {}",
+                    desc.digest
+                )));
             }
             blobs.push((path, desc.media_type.clone()));
         }
@@ -421,6 +475,7 @@ async fn fetch_for_pull(
 ) -> Result<(String, CachedImage)> {
     let reference = resolve_ref(config, image_ref)?;
     if let Some(cached) = cached_for_pull(config, &reference).await? {
+        cached.check_limit(config).await?;
         return Ok((reference.whole(), cached));
     }
     let cached = CachedImage::fetch(config, &client(&reference), &reference, &auth, false).await?;
@@ -639,9 +694,9 @@ impl CachedImage {
             .manifest
             .layers
             .iter()
-            .map(|d| d.size.max(0) as u64)
-            .sum::<u64>()
-            + self.manifest.config.size.max(0) as u64;
+            .fold(self.manifest.config.size.max(0) as u64, |total, d| {
+                total.saturating_add(d.size.max(0) as u64)
+            });
         // A digest reference already names the manifest digest; legacy caches
         // that never stored it can still serve RepoDigests for such refs.
         let manifest_digest = if !self.manifest_digest.is_empty() {
@@ -751,6 +806,7 @@ async fn prepare_root_inner(
         }
     };
 
+    cached.check_limit(config).await?;
     let workload = cached.workload();
     let root = rootfs_dir.to_owned();
     let snapshot_bundle = snapshot_bundle
@@ -791,6 +847,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn image_budget_counts_config_and_layers_and_bounds_the_stream() {
+        let mut config = Config::default();
+        config.storage.max_image_size = "10".into();
+        let mut manifest = OciImageManifest::default();
+        manifest.config.size = 4;
+        let mut layer = manifest.config.clone();
+        layer.size = 3;
+        manifest.layers = vec![layer.clone(), layer];
+        check_size(&config, &manifest).unwrap();
+        manifest.layers[0].size = 4;
+        assert!(matches!(
+            check_size(&config, &manifest),
+            Err(Error::Performance(_))
+        ));
+        manifest.layers[0].size = -1;
+        assert!(check_size(&config, &manifest).is_err());
+        config.storage.max_image_size = u64::MAX.to_string();
+        manifest.layers[0].size = i64::MAX;
+        manifest.layers[1].size = i64::MAX;
+        assert!(check_size(&config, &manifest).is_err());
+
+        let mut bytes = Vec::new();
+        let mut writer = HashingWriter {
+            inner: &mut bytes,
+            hasher: Sha256::new(),
+            remaining: 3,
+        };
+        writer.write_all(b"ab").await.unwrap();
+        assert!(writer.write_all(b"cd").await.is_err());
+        writer.write_all(b"c").await.unwrap();
+        assert_eq!(bytes, b"abc");
+    }
 
     #[tokio::test]
     async fn explicit_pull_refreshes_tags_but_preserves_offline_digest_and_create() {
