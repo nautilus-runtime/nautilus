@@ -220,3 +220,9 @@ Kata Containers 4.4.0 经 containerd 向 Kubernetes 提供 VM RuntimeClass。其
 每个 VM 容器在宿主私有目录持有独立的 `upper`、`work` 和快照引用。daemon 将合成视图接入该 Pod 的 virtiofsd 挂载命名空间，guest 仍从 `containers/<id>/rootfs` 启动 OCI 容器。挂载前记录 bundle 和挂载身份，删除时先回收 guest 容器，再卸载视图、释放引用。镜像清理会保留仍有引用的树。关闭 OverlayFS、存储不满足快照探测条件或沿用早期 Pod 的导出时，使用原有逐容器解包路径。扩展文件系统指标沿用 guest 的容量与设备标签，可写用量只计算当前容器的 upper，并受单次采样预算约束。[Issue #76](https://github.com/nautilus-runtime/nautilus/issues/76)
 
 首版范围为 Linux CPU 工作负载。GPU 直通、跨主机迁移和 VM 快照需要独立的资源与一致性设计。Firecracker 和 Dragonball 保留为后续 VMM 候选。工作负载兼容性由 CRI 验收结果决定，节点探针与性能测量单独记录。
+
+### NT-19 节点工作区
+
+[Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/fs_share_linux.go) 以 sandbox 共享目录和 bind 挂载交付文件。[Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/block.md) 提供 virtio-block 虚拟盘。工作区需要在 native OCI 与 VM 之间交换同一棵目录，选择沿用每 Pod 的 virtio-fs 交付和既有的私有挂载清场路径。保留 guest 卷的 noexec 限制。生命周期由节点工作区服务管理，快照要求先移除占用容器，不包含虚机内存和进程状态。复制成本随目录内容增长。
+
+[CRI 验收](../tests/native_workspace.py) 由 CLI 通过标准 ContainerConfig.mounts 提交代次目录。原生容器并发申请只有一个胜出，持续写入时拒绝快照和克隆。daemon 重启后继续拒绝第二个写入者。移除后创建克隆，用 Pod VM 修改克隆，另两个原生容器分别检查原件与归档恢复件，最后通过新的原生容器核对 VM 留下的内容。

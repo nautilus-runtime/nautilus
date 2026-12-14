@@ -23,3 +23,21 @@ message UsageResponse {
   uint64 reclaimable_bytes = 4;
   string reason = 5;
 }
+
+// Named writable volumes. The daemon resolves a generation-specific host path
+// for a standard CRI mount, then checks it again at CreateContainer.
+service Workspace {
+  rpc Create(WorkspaceRequest) returns (WorkspaceInfo);
+  rpc Resolve(WorkspaceRequest) returns (WorkspaceInfo);
+  rpc List(WorkspaceListRequest) returns (WorkspaceList);
+  rpc Remove(WorkspaceRequest) returns (WorkspaceInfo);
+  rpc Snapshot(WorkspaceRequest) returns (stream ArchiveChunk);
+  rpc Restore(stream ArchiveChunk) returns (WorkspaceInfo);
+}
+message WorkspaceRequest {
+  string name = 1;
+  string source = 2; // Optional detached workspace to clone during Create.
+}
+message WorkspaceInfo { string host_path = 1; }
+message WorkspaceListRequest {}
+message WorkspaceList { repeated string names = 1; }

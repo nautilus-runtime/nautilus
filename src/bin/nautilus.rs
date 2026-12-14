@@ -32,6 +32,8 @@ use tower::service_fn;
 mod attach;
 #[path = "nautilus/transfer.rs"]
 mod transfer;
+#[path = "nautilus/workspace.rs"]
+mod workspace;
 
 const DEFAULT_SOCKET: &str = "/run/nautilus/nautilus.sock";
 /// Marker label on every sandbox/ctl container so tooling can tell them apart.
@@ -109,6 +111,9 @@ struct RunArgs {
     /// Override the image entrypoint
     #[arg(long)]
     entrypoint: Option<String>,
+    /// Mount a named, detached workspace read-write at /workspace
+    #[arg(long)]
+    workspace: Option<String>,
     /// Working directory inside the container
     #[arg(short = 'w', long = "workdir")]
     workdir: Option<String>,
@@ -133,6 +138,11 @@ struct RunArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Manage persistent local workspaces and detached snapshots
+    Workspace {
+        #[command(subcommand)]
+        command: workspace::Command,
+    },
     /// Run a command in a new container
     Run(Box<RunArgs>),
     /// List containers (-a to include exited ones)
@@ -307,6 +317,9 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
 
     match command {
         Commands::Exec { target, command } => return cmd_exec(&mut r, target, command).await,
+        Commands::Workspace { command } => workspace::dispatch(channel, command)
+            .await
+            .map_err(|e| e.to_string())?,
         Commands::Run(args) => {
             let RunArgs {
                 name,
@@ -319,6 +332,7 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
                 runtime,
                 entrypoint,
                 workdir,
+                workspace,
                 detach,
                 interactive,
                 tty,
@@ -326,6 +340,12 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
                 image,
                 command,
             } = *args;
+            let mounts = match workspace {
+                Some(name) => vec![workspace::mount(channel, name)
+                    .await
+                    .map_err(|e| e.to_string())?],
+                None => vec![],
+            };
             return cmd_run(
                 &mut r,
                 &mut i,
@@ -339,6 +359,7 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
                 runtime,
                 entrypoint,
                 workdir,
+                mounts,
                 detach,
                 attach::Options {
                     stdin: interactive,
@@ -628,6 +649,7 @@ async fn cmd_run(
     runtime: String,
     entrypoint: Option<String>,
     workdir: Option<String>,
+    mounts: Vec<nautilus::proto::runtime::v1::Mount>,
     detach: bool,
     attach: attach::Options,
     rm: bool,
@@ -823,6 +845,7 @@ async fn cmd_run(
             })
             .collect(),
         working_dir: workdir.unwrap_or_default(),
+        mounts,
         stdin: attach.stdin,
         stdin_once: attach.stdin,
         tty: attach.tty,
