@@ -1,6 +1,7 @@
 pub mod core;
 pub mod cri;
 pub mod network;
+mod nri;
 pub mod policy;
 pub mod proto;
 pub mod runtime;

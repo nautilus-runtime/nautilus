@@ -510,6 +510,16 @@ impl ContainerManager {
 
         let backend = self.backend_for(&container_state)?;
         let spec = self.workload_spec_with_net(&container_state).await?;
+        if container_state.sandbox_kind == "runc" {
+            if let Some(plugins) = self.state_manager.plugins().await {
+                let pod = self
+                    .state_manager
+                    .get_pod_state(&container_state.pod_id)
+                    .await?
+                    .ok_or_else(|| Error::Pod("missing sandbox for start".into()))?;
+                plugins.start(&pod, &container_state).await?;
+            }
+        }
         let managed = match backend.start(&spec).await? {
             StartOutcome::Detached { pid } => {
                 container_state.status = ContainerStatus::Running;

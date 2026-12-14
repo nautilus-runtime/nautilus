@@ -210,6 +210,10 @@ impl PodManager {
         // Network namespace setup lives in the CRI layer: PodNet (podnet.rs)
         // creates the holder + netns + CNI wiring and persists it via
         // set_pod_network(). Wasm pods intentionally stay host-net.
+        let plugins = self.state_manager.plugins().await;
+        if let Some(plugins) = plugins.as_ref() {
+            plugins.run(&pod_state).await?;
+        }
         pod_state.status = PodStatus::Running;
 
         self.state_manager.save_pod_state(&pod_state).await?;
@@ -300,6 +304,10 @@ impl PodManager {
                 pod_state.network_ip.clear();
             }
         }
+        let plugins = self.state_manager.plugins().await;
+        if let Some(plugins) = plugins.as_ref() {
+            plugins.stop(&pod_state).await;
+        }
         pod_state.status = PodStatus::Succeeded;
 
         self.state_manager.save_pod_state(&pod_state).await?;
@@ -348,7 +356,11 @@ impl PodManager {
         }
 
         // Remove from state manager
+        let plugins = self.state_manager.plugins().await;
         self.state_manager.delete_pod_state(pod_id).await?;
+        if let Some(plugins) = plugins {
+            plugins.remove(&pod_state).await;
+        }
 
         // Remove from memory cache
         {

@@ -210,6 +210,7 @@ pub enum PodStatus {
 
 #[derive(Debug)]
 pub struct StateManager {
+    pub(crate) nri: std::sync::OnceLock<RwLock<crate::nri::Plugins>>,
     db: Arc<RwLock<Db>>,
     pod_containers: Arc<Mutex<PodContainers>>,
     container_events: broadcast::Sender<Arc<ContainerEvent>>,
@@ -380,6 +381,7 @@ impl StateManager {
             }
         }
         Ok(Self {
+            nri: Default::default(),
             db: Arc::new(RwLock::new(db)),
             pod_containers: Arc::new(Mutex::new(pod_containers)),
             container_events: broadcast::channel(CONTAINER_EVENT_CAPACITY).0,
@@ -430,6 +432,39 @@ impl StateManager {
     }
 
     async fn write_container(&self, id: &str, state: Option<&ContainerState>) -> Result<()> {
+        // Do not hold a database lock across RPCs. Container creation stays
+        // private until admission. Stop and removal follow a durable transition,
+        // including natural exits observed outside the CRI request path.
+        let Some(plugins) = self.plugins().await else {
+            return self.commit_container(id, state).await.map(|_| ());
+        };
+        let prior = self.get_container_state(id).await?;
+        let Some(changed) = state
+            .or(prior.as_ref())
+            .filter(|c| c.sandbox_kind == "runc")
+        else {
+            return self.commit_container(id, state).await.map(|_| ());
+        };
+        let pod = self.get_pod_state(&changed.pod_id).await?;
+        if let Some(pod) = pod.as_ref() {
+            if prior.is_none() && changed.status == ContainerStatus::Created {
+                plugins.create(pod, changed).await?;
+            }
+        }
+        let committed_prior = self.commit_container(id, state).await?;
+        if let Some(pod) = pod {
+            for kind in container_event_kinds(committed_prior.as_ref(), state) {
+                plugins.committed(&pod, changed, kind).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn commit_container(
+        &self,
+        id: &str,
+        state: Option<&ContainerState>,
+    ) -> Result<Option<ContainerState>> {
         // Keep the commit and its snapshot in order even if the RPC disconnects.
         let db = self.db.clone().write_owned().await;
         let pod_containers = self.pod_containers.clone();
@@ -470,7 +505,7 @@ impl StateManager {
                     tracing::warn!(%error, "could not read committed container event snapshot");
                 }
             }
-            Ok(())
+            Ok(prior)
         })
         .await
         .map_err(|e| crate::core::Error::Runtime(format!("container state commit task: {e}")))?

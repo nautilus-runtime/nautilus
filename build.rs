@@ -10,5 +10,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     builder.compile(&["proto/cri-api/runtime/v1/api.proto"], &["proto"])?;
+    tonic_build::configure()
+        .build_client(false)
+        .build_server(false)
+        .compile(&["proto/nri/api.proto"], &["proto"])?;
     Ok(())
 }

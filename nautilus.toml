@@ -78,6 +78,8 @@ enable_iptables = true                      # 启用 iptables 规则
 masquerade = true                           # 启用 NAT 伪装
 
 [cri]
+# 可选的原生 OCI NRI 生命周期插件。仅限受信任的 root 插件，默认关闭。
+# nri_socket = "/run/nautilus/nri.sock"
 # CRI 服务配置
 listen_address = "unix:///var/run/nautilus/nautilus.sock" # 监听地址
 max_concurrent_streams = 1000               # 最大并发流数量
