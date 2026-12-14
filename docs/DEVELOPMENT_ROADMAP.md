@@ -14,7 +14,7 @@
 | CRI 指标 | 原生 OCI 和 VM 通过 kubelet 暴露 cAdvisor 兼容指标。VM 包含可归属的 guest 文件系统、进程和 Pod 网卡，设备 I/O 取决于 guest 的块设备。 [CRI 验证记录](CRITEST_RESULTS.md) |
 | 网络与安全 | 原生 OCI 支持 CNI、hostPort、seccomp 和 AppArmor。Pod VM 当前使用 IPv4 bridge 和 host-local CNI。Wasm 策略可在创建 Pod、创建容器和启动容器时检查请求。[架构](ARCHITECTURE.md) · [VM 设计](VM_RUNTIME.md) |
 
-默认 libcontainer 和外部 runc 分别运行完整未过滤的 `critest` v1.37.0，各自在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，启用 NRI 和 Pod 用户命名空间后各 **137 通过、0 失败、5 跳过**。单独启用基准模式后，两套驱动各自通过余下 5 项。Linux 串行 Rust 测试 184 通过、0 失败，8 项忽略测试曾在特权环境单独通过。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
+默认 libcontainer 和外部 runc 分别运行完整未过滤的 `critest` v1.37.0，各自在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，启用 NRI 和 Pod 用户命名空间后各 **137 通过、0 失败、5 跳过**。单独启用基准模式后，两套驱动各自通过余下 5 项。Linux 串行 Rust 测试 186 通过、0 失败，8 项忽略测试曾在特权环境单独通过。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
 
 ## 后续能力与验收边界
 
@@ -31,7 +31,7 @@
 
 2026 年 8 月还记录了 e2e 等待 `wait4` 偶发挂起、libcontainer 的 DEBUG 日志进入 exec 输出。本轮修复了可复现的并发 ExecSync 环境锁等待、终端启动失败泄漏和日志混入问题，详见[复验记录](CRITEST_RESULTS.md)。早期挂起缺少相同阻塞点的证据，无法确认根因一致。
 
-中长期候选方向包括 Wasm 策略的 WIT/component 接口、镜像签名与验签、镜像 GC、状态存储评估、机密计算和兼容性认证。GPU 透传单独跟踪，已有 CPU/KVM 数据的覆盖范围见 [VM 设计](VM_RUNTIME.md)。
+中长期候选方向包括 Wasm 策略的 WIT/component 接口、镜像签名与验签、按容量与闲置时长触发的镜像淘汰、状态存储评估、机密计算和兼容性认证。GPU 透传单独跟踪，已有 CPU/KVM 数据的覆盖范围见 [VM 设计](VM_RUNTIME.md)。
 
 ## 验证要求
 

@@ -53,8 +53,8 @@ ignore_chown_errors = false                 # 忽略 chown 错误
 
 [storage.gc]
 # 垃圾回收配置
-enable = true                               # 兼容项，尚无周期回收器
-interval = "1h"                             # 垃圾回收间隔
+enable = true                               # 回收明确删除且无引用的镜像内容
+interval = "1h"                             # 已删除内容的回收重试间隔
 threshold = 0.8                             # 磁盘使用率阈值
 max_unused_age = "24h"                      # 未使用资源最大保留时间
 

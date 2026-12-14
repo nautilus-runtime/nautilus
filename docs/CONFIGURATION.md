@@ -19,7 +19,7 @@
 | runtime.sandboxes | `default_handler` 选择默认后端，`wasm_enabled`、`vm_workloads_enabled` 控制可用性。VM 的 `vmm`、`kernel`、`initramfs`、`virtiofsd` 依赖对应宿主能力 | — |
 | storage | `image_dir`、`container_dir`、`max_image_size`。`registry_mirror` 为单一重写前缀，显式的非 Docker Hub 域名也会拼到该前缀下 | `gc_threshold` 仅校验范围。`root_dir`、`tmp_dir`、`cache_size` 未接入。没有 CLI 拉取后端 |
 | storage.overlay | `enabled`、`mount_options`、`writable_layer_limit_bytes` | `ignore_chown_errors` |
-| storage.gc | 尚无按配置周期执行的回收器 | `enable`、`interval`、`threshold`、`max_unused_age` |
+| storage.gc | `enable` 控制已删除镜像的内容回收。`interval` 为重试周期，启动及删除操作另会触发检查。禁用时保留待回收记录 | `threshold`、`max_unused_age` |
 | network | `cni_config_dir`、`cni_bin_dir`、`netns_dir`。`bridge_name`、`subnet`、`gateway` 用于生成默认链。`dns` 的 nameservers、search_domains、options 用作默认值 | `default_network`，firewall 的 `enable_iptables`、`masquerade` |
 | cri | `listen_address` 可被 CLI 覆盖。`nri_socket` 可选。`request_timeout` 用于 CreateContainer 和未指定超时的 CheckpointContainer | `max_concurrent_streams` 仅校验非零。`stream_idle_timeout`、`max_recv_message_size`、`max_send_message_size` 未接入 |
 | security | OCI 使用 `no_new_privileges` 和 `read_only_root_filesystem` 默认值、`seccomp_profile_path` 和 `seccomp_profile_root`。VM 检查只读根，拒绝不支持的 `seccomp`、`enable_apparmor`、`enable_selinux` 等要求 | `enabled`、`selinux`、`apparmor`、`allow_privileged`、`default_capabilities`、`disabled_syscalls`、`policies_dir`、`audit` 均未提供全局强制策略。特权申请受沙箱和容器两级 CRI 声明约束 |

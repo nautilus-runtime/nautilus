@@ -4,6 +4,19 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-06 验证
+
+2026-12-14 在 pro6000 的两台隔离 VM 上验证 `401d207`，daemon SHA-256 为 `6c9af42564e8f5e51e27d0db920dda343b9ab89ae5f68cbe8043912fe19edb0e`。Linux `6.8.0-149-generic`、systemd、cgroup v2。沿用 NT-05 的 NRI、用户映射、固定镜像配置。每台 VM 在同一隔离 socket 上运行两个端点，critest v1.37.0，seed 41，全量未过滤。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+两套报告与 NT-05 逐项一致，5 项跳过均为可选基准，结束时无残留 daemon 子进程。Linux 格式与严格 Clippy 通过。第一次串行 Rust 测试中容器准备遇到 Docker Hub 未授权，原代码重跑完整套件 186 通过、0 失败、8 忽略。
+
+[内容回收专项](../tests/native_content_gc.py) 使用 crictl v1.37.0、无镜像重写的测试 daemon 和本地临时 Registry。旧版 `cfb7a8c` 在两个驱动上均未清理最后一个标签删除后的清单。修复后验证多标签、共享层、暂停中的新拉取、运行中容器与镜像卷。损坏清单时保留待办，修复后重启 daemon，两个节点的 ImageFsInfo 均减少 757760 字节。重复删除成功。单元测试另行模拟删除独占层及部分清单后中断、重新拉取取消回收，以及未知文件保留。本轮未模拟物理断电。
+
 ## NT-05 验证
 
 2026-12-14 在 pro6000 的两台隔离 VM 上验证 `cfb7a8c`，daemon SHA-256 为 `2b56763973339b62879161697ea31284ea047f15ca4215603526245e9a5b163b`。Linux `6.8.0-149-generic`，systemd、cgroup v2。沿用 NT-04 的镜像、NRI 和用户映射配置。critest v1.37.0 未过滤，seed 41，两端点共用每台机器的独立 socket。
