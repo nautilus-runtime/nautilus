@@ -7,7 +7,7 @@
 1. 宿主写入 ASCII `CONNECT 4083\n`，读完 Cloud Hypervisor 的 `OK <port>\n`。
 2. guest 先发 hello。每个帧均为 **4 字节大端无符号长度 + 对应字节数的 UTF-8 JSON**。hello 为 `{"version":1,"sandboxId":"…","nonce":"…","bootId":"…"}`。宿主逐项核对自己的该次启动记录，再发送命令。绑定到同一连接可以在向对端发送 nonce 前识别错误端点。
 3. 宿主发送一个请求，保持连接的写端打开，读取一个应答。每个连接执行一次调用。host 读帧时必须限制应答长度在 1 MiB 内，同时校验协议版本、请求 ID 和 `ok`。guest 限制请求为 1–65536 字节，接收预算 3 秒。错误帧长和传输截断会关闭连接。
-4. 请求包含 hello 的四个字段、`requestId` 和 `op`。容器操作还包含 `containerId`，`podStats` 和 `podMetrics` 省略它。四种 ID 均为小写、带连字符的非零 UUID。`requestId` 由宿主为每次调用生成。VM 重启后，旧 bootId 失效。宿主可关闭 exec 连接取消执行。
+4. 请求包含 hello 的四个字段、`requestId` 和 `op`。容器操作还包含 `containerId`，Pod 操作 `podStats`、`podMetrics`、`podResize`、`podLimits` 省略它。四种 ID 均为小写、带连字符的非零 UUID。`requestId` 由宿主为每次调用生成。VM 重启后，旧 bootId 失效。宿主可关闭 exec 连接取消执行。
 
 | op | 额外字段 | 成功应答 |
 | --- | --- | --- |
@@ -16,6 +16,8 @@
 | `status` | 无 | 返回 `state`，取值 `created`、`running` 或 `exited`。 |
 | `resize` | `limits`，包含 `cpuPeriod`、`cpuQuota`、`cpuShares`、`memoryLimitInBytes` 四个有符号整数 | 在容器自己的 cgroup v2 上完成更新和回读，返回状态与累计生效的 `limits`。 |
 | `stats` | 无 | 返回该运行中容器 cgroup 的 `stats`。 |
+| `podResize` | `limits`，正 CPU 周期、配额及页对齐的正内存上限，份额为零 | 设置 guest 工作负载父 cgroup 的 cpu.max 和 memory.max，回读这两个文件并返回 `limits`。其他 Pod 操作不能附带此字段。 |
+| `podLimits` | 无 | 重试未完成回滚后，从父 cgroup 读取当前 `limits`。 |
 | `podStats` | 无 | 返回工作负载父 cgroup 的 `stats` 和以运行中容器 ID 为键的 `containers` 采样表。无运行中容器时可省略表。 |
 | `podMetrics` | 无 | 与 `podStats` 相同，可附加当前 guest 可归属的文件系统、块 I/O、进程和网络样本。 |
 | `exec` | `argv` 非空数组，最多 256 项。`timeoutMs` 为 0–300000 的整数。0 表示执行无时间上限。 | 返回 `stdout`、`stderr` 和 `exitCode`。两个流独立用标准带填充 Base64 编码，空流可省略。每个流最多 256 KiB，超限返回错误。 |
@@ -23,7 +25,7 @@
 | `readLog` | `offset` 非负有符号 64 位整数，`limit` 为 1–262144。 | `stdout` 为从 offset 开始的 CRI 日志字节的 Base64（空时可省略），`nextOffset` 为 offset 加实际读取字节数。可在进程运行时轮询和重试。 |
 | `remove` | 无 | 结束进程、删除 guest 中的 runc 实例、释放私有运行目录。目标不存在时成功。宿主在同步日志且 remove 成功后负责清理导出的 bundle。 |
 
-新 agent 从创建起在状态应答中携带 `limits`。初始四项为零，表示保留创建规格。更新时只合并非零项，配额和内存可用 `-1` 解除容器自身的上限。只有 `resize` 请求可包含这个对象。缺少 `limits` 的旧版状态仍可读取，宿主对该 agent 的容器热更新返回 `Unimplemented`。
+新 agent 从创建起在状态应答中携带 `limits`。初始四项为零，表示保留创建规格。更新时只合并非零项，配额和内存可用 `-1` 解除容器自身的上限。只有 `resize` 和 `podResize` 请求可包含这个对象。缺少 `limits` 的旧版状态仍可读取，宿主对该 agent 的容器热更新返回 `Unimplemented`。
 
 agent 在容器锁内核对 init 的 pidfd 和 cgroup 归属，保存旧控制值，逐项写入并回读。内存上限低于已用量时返回 `conflict`，宿主映射为 `FailedPrecondition`。失败时逆序恢复，未完全恢复的记录在后续状态请求中重试。事务在 guest 回读并恢复解冻状态后提交。若响应丢失，宿主可用 `status` 重新合并该 init 的累计更新，也可重复发送相同请求。此状态随 guest 存活，daemon 重启后通过原有身份握手同步到 sled。
 

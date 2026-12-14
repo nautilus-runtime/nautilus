@@ -4,6 +4,21 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-22 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `6ca41ad`。Linux 格式与严格 Clippy 通过，串行测试 211 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与 NT-21 逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+Cloud Hypervisor v54.1，virtiofsd 1.11.1，guest 内核 5.15.0-208-generic。Go vet 通过，交叉构建后在 Linux 执行 agent 测试通过。新工作负载 initramfs SHA-256 为 `3d7099a184cb314867183099e255a14f83e270083f89016e9ab7d852813743a6`。在 [双 Pod CRI 工作负载测试](../tests/vm_cri_workloads_test.rs) 的既有环境中添加 `NAUTILUS_TEST_POD_LIMITS=1`，使用新 guest。另一台节点不添加此变量并使用 #41 的旧 guest，两套都通过 CRI、SPDY、异常重启与清场。
+
+- Pod 从 1 核、384 MiB 降到 500m、192 MiB，重复后调至 750m、256 MiB。超出 CPU、内存启动容量及带 16 MiB tmpfs 占用的 250m、8 MiB 请求都被拒绝。最后一次在 guest 写 CPU 后回滚。每次对照持久化配置与 guest 内核控制项，两个容器自身的配置不变。杀死 daemon 后仅将测试数据库改回 500m、192 MiB，重启接管后两处均为 750m、256 MiB。
+- [设备对照试验](../tests/vm_devices.py) 在隔离节点指定 `--daemon`、`--cache` 和包含旧 guest41.cpio.gz、vmlinux、cloud-hypervisor-static、virtiofsd 的 `--assets`，分别运行五种 `--mode`。old-agent 模式明确拒绝新选项，后台就绪探针结束后清场。早期测试在探针执行时检查命名空间，随后把常驻锁文件也计入残留，修正后两类资源分别核对。
+- acpi、virtio-mem、balloon 三种模式使用独立启动包装程序。VMM 报告 1 → 2 vCPU，guest 一秒后仍只有 1 个在线。ACPI 增加 128 MiB 后 MemTotal 从 335544 到 466616 KiB，缩回并等待一秒后未回落。virtio-mem 等待两秒后仍为 335544 KiB。balloon 回收 64 MiB 后为 270008 KiB，释放后回到 335544 KiB。每轮检查恢复后的工作负载身份、重启接管及清场。此处直接调用 VMM 的结果只用于比较设备方案。[暂停及快照评估](VM_RUNTIME.md#nt-24-同节点暂停与迁移评估) 也使用同一脚本和旧 guest。
+
 ## NT-21 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `a8213a4`。Linux 格式与严格 Clippy 通过，串行测试 210 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与 NT-20 逐项一致，跳过 5 项可选基准。
