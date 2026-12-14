@@ -278,8 +278,7 @@ VM 和 WASI 不接受镜像卷。
 - 两个原生驱动都在分离的挂载副本上探测内核递归只读能力。外部驱动还要求配置的 `runc features` 在 `mountOptions` 中明确列出 `rro`。首次探测结果随服务实例缓存，启动包含递归只读主机卷的容器前再次核对外部运行时，避免替换二进制后丢失保护。探测通过后，原生 handler 接受
   `readonly=true` 且私有传播的递归只读主机卷，使用 OCI `rbind` 和 `rro` 覆盖已有子挂载。
   普通只读卷仍允许原有的可写子挂载。VM 和 WASI 不声明递归只读能力。
-- 当前不声明用户命名空间支持。允许省略配置或使用无映射的 `NODE`。显式 `POD` 用户命名空间、
-  UID/GID 映射挂载以及非法模式在分配资源前返回错误，防止沿用节点身份。
+- [Pod 用户命名空间](#pod-用户命名空间)默认关闭。未映射的 Pod 可省略配置或使用不带映射的 `NODE`。不支持的显式映射会被拒绝。
 - 原生 OCI capability 名统一使用 `CAP_` 前缀。按请求从所有已有集合移除指定权限，
   再将普通新增权限写入 effective、permitted 和 bounding。普通新增不扩大 inheritable
   或 ambient。privileged 沙箱透传给无 security_context 的容器（全 caps）。
@@ -304,6 +303,21 @@ VM 和 WASI 不接受镜像卷。
   (默认 100)双保险,策略死循环不拖垮运行时
 - demo:`examples/policy-deny-label`,no_std wasm32 模块 383 字节,按 label 拒绝
 - 后续方向:WIT/component 接口(任意语言写策略)
+
+#### Pod 用户命名空间
+
+原生 OCI 的两个驱动可共享 Pod 级用户命名空间。先在节点上为本 daemon 独占预留一段不与节点账户、其他运行时或从属 ID 池重叠的 UID 和 GID，再在 `[runtime.runc]` 下设置范围。以下仅为示例，管理员需让 kubelet 分配的映射落在此范围内。
+
+```toml
+[runtime.runc]
+userns_range = { start = 524288, length = 1048576 }
+```
+
+- 启用条件包括有效范围、可用的 CNI 插件目录、未配置可写层配额，以及在容器存储文件系统上成功创建用户命名空间和 ID 映射挂载。首次探测结果随 daemon 缓存。每个外部卷所在的文件系统也必须支持 ID 映射，否则启动失败。
+- CRI `POD` 模式只接受从容器 ID 0 开始、节点起点非零、UID 与 GID 完全相同的单段映射。daemon 对照持久记录检查冲突，从预留到删除 Pod 一直占用此范围。容器可继承或显式提交同一映射。拒绝使用主机命名空间、特权模式、主机设备及主机级 sysctl。VM 和 WASI 不声明此特性。
+- `/run/nautilus/userns/<pod-id>` 固定命名空间。网络、IPC 和 PID 持有进程先加入它，随后各自建立命名空间。容器初始进程与 Exec、ExecSync 共享用户命名空间。停止时先清理容器与其他命名空间，再释放用户命名空间。旧 Pod 记录按无映射读取。
+- 映射 Pod 使用独立解包的根文件系统。启动线程在私有挂载命名空间内用 `open_tree`、`mount_setattr` 和 `move_mount` 挂载带有 ID 映射的根目录及卷。运行时配置、日志和 PID 文件保留节点身份。节点上仅保留空的 `/run/nautilus/mapped-view/rootfs` 目录，供两套驱动在发起 Exec 时解析路径。
+- 只接受 UID/GID 映射与 Pod 一致的私有传播主机卷。卷内的 ID 对应宿主文件系统上的原始 ID，不能把不受信任工作负载可写的目录用于节点上的受信任程序。映射挂载设置 `nosuid,nodev`。不支持镜像卷、附加挂载选项、SELinux 重标记或检查点恢复。映射失败时不会回退到节点身份。
 
 #### 可选 NRI 生命周期插件
 
@@ -355,8 +369,8 @@ nri_socket = "/run/nautilus/nri.sock"
 
 | 层 | 工具/脚本 | 现状 |
 |---|---|---|
-| 单元/集成 | `cargo test --locked` 串行运行，另跑 8 项特权测试 | 常规 176 通过，特权 8 项见前轮 |
-| CRI 一致性 | [critest v1.37.0](CRITEST_RESULTS.md) | 启用 NRI 后两个原生驱动各 131 通过、0 失败、11 跳过 |
+| 单元/集成 | `cargo test --locked` 串行运行，另跑 8 项特权测试 | 常规 178 通过，特权 8 通过 |
+| CRI 一致性 | [critest v1.37.0](CRITEST_RESULTS.md) | 启用 NRI 和用户命名空间后，两个原生驱动各 137 通过、0 失败、5 跳过，另各通过 5 项基准 |
 | 端到端冒烟 | `scripts/verify_remote.sh`(13 断言)、`smoke_ctl.sh`/`smoke_workloads.sh` | ALL-P0-PASS |
 | 策略 demo | `examples/policy-deny-label` | POLICY-DENY-PASS |
 
