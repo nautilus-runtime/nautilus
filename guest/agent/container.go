@@ -38,11 +38,11 @@ type container struct {
 	p                process
 	pidfd            int
 	initPID          int
-	rollback         []controlChange
-	initExited       chan struct{} // Wait4 observed exit; output can still be draining
-	done             chan struct{}
-	exited           status // published by closing done
-	log              *os.File
+	controlTransaction
+	initExited chan struct{} // Wait4 observed exit; output can still be draining
+	done       chan struct{}
+	exited     status // published by closing done
+	log        *os.File
 }
 
 func (c *container) current() status {
@@ -247,7 +247,7 @@ func (c *container) stop(grace time.Duration) error {
 func (s *server) dispatch(ctx context.Context, q request) response {
 	useExec, useStop, readLog := q.Op == "exec", q.Op == "stop", q.Op == "readLog"
 	switch q.Op {
-	case "create", "start", "status", "resize", "exec", "stop", "remove", "readLog", "stats", "podStats", "podMetrics":
+	case "create", "start", "status", "resize", "exec", "stop", "remove", "readLog", "stats", "podStats", "podMetrics", "podResize", "podLimits":
 	default:
 		return fail("invalid", "unknown operation")
 	}
@@ -255,6 +255,11 @@ func (s *server) dispatch(ctx context.Context, q request) response {
 		(q.Timeout != nil && ((!useExec && !useStop) || *q.Timeout < 0 || *q.Timeout > 300000)) ||
 		(readLog && (q.Offset == nil || *q.Offset < 0 || q.Limit == nil || *q.Limit < 1 || *q.Limit > maxOutput)) || (!readLog && (q.Offset != nil || q.Limit != nil)) {
 		return fail("invalid", "invalid operation arguments")
+	}
+	if q.Op == "podResize" || q.Op == "podLimits" {
+		s.statsMu.Lock()
+		defer s.statsMu.Unlock()
+		return s.podControls.podLimits(podCgroup, q.Limits)
 	}
 	if q.Op == "podStats" || q.Op == "podMetrics" {
 		return s.podStats(q.Op == "podMetrics")

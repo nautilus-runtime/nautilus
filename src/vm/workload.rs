@@ -62,6 +62,10 @@ pub(crate) enum Operation<'a> {
     Stats,
     PodStats,
     PodMetrics,
+    PodResize {
+        limits: ResizeLimits,
+    },
+    PodLimits,
     Exec {
         argv: &'a [String],
         #[serde(rename = "timeoutMs")]
@@ -235,7 +239,13 @@ impl Channel {
 
     async fn exchange(&mut self, id: &str, operation: Operation<'_>) -> io::Result<Reply> {
         if !(super::guest::canonical_uuid(id)
-            || (matches!(operation, Operation::PodStats | Operation::PodMetrics) && id.is_empty()))
+            || (matches!(
+                operation,
+                Operation::PodStats
+                    | Operation::PodMetrics
+                    | Operation::PodResize { .. }
+                    | Operation::PodLimits
+            ) && id.is_empty()))
         {
             return Err(invalid("invalid container ID"));
         }

@@ -236,6 +236,7 @@ async fn vm_notifications_preserve_boot_capacity_across_downsize_and_rollback() 
         vm_attempt: Some(VmPodAttempt {
             attempt: 1,
             ready_network: None,
+            guest_pod_limits: false,
             boot_resources: Some(boot.clone()),
         }),
         sandbox_resources: Some(boot.clone()),

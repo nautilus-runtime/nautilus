@@ -26,6 +26,8 @@ type controlChange struct {
 	path, before, after string
 }
 
+type controlTransaction struct{ rollback []controlChange }
+
 var errMemoryBusy = errors.New("memory limit below current guest container usage")
 
 func (c *container) ownsCgroup() bool {
@@ -134,9 +136,9 @@ func (r resizeLimits) plan(dir string) ([]controlChange, error) {
 	return changes, nil
 }
 
-// Called under c.mu. Keep the original values until every rollback write
+// Called under the container or Pod accounting lock. Keep the original values until every rollback write
 // succeeds so a subsequent status or stop can retry a partial restoration.
-func (c *container) restoreControls() error {
+func (c *controlTransaction) restoreControls() error {
 	var result error
 	for i := len(c.rollback) - 1; i >= 0; i-- {
 		change := c.rollback[i]
@@ -150,7 +152,7 @@ func (c *container) restoreControls() error {
 	return result
 }
 
-func (c *container) applyControls(dir string, changes []controlChange, alive func() bool) (err error) {
+func (c *controlTransaction) applyControls(dir string, changes []controlChange, alive func() bool) (err error) {
 	defer func() {
 		if err != nil {
 			if restore := c.restoreControls(); restore != nil {
@@ -244,4 +246,47 @@ func (c *container) resize(patch *resizeLimits) error {
 	}
 	c.s.Limits = &next
 	return nil
+}
+
+// The agent and runc run outside this subtree. A memory change freezes only
+// workload processes. The kernel is the source of truth across host restarts.
+func (c *controlTransaction) podLimits(dir string, target *resizeLimits) response {
+	if err := c.restoreControls(); err != nil {
+		return fail("runtime", err)
+	}
+	if target != nil {
+		if target.Period < 1000 || target.Quota < 1000 || target.Memory <= 0 || target.Memory%int64(os.Getpagesize()) != 0 || target.Shares != 0 {
+			return fail("invalid", "expected a complete, page-aligned Pod CPU and memory budget")
+		}
+		changes, err := target.plan(dir)
+		if err != nil {
+			return fail("invalid", err)
+		}
+		if err = c.applyControls(dir, changes, func() bool { return true }); err != nil {
+			if errors.Is(err, errMemoryBusy) {
+				return fail("conflict", err)
+			}
+			return fail("runtime", err)
+		}
+	}
+	cpu, err := readControl(filepath.Join(dir, "cpu.max"))
+	if err != nil {
+		return fail("runtime", err)
+	}
+	memory, err := readControl(filepath.Join(dir, "memory.max"))
+	if err != nil {
+		return fail("runtime", err)
+	}
+	values := strings.Fields(cpu)
+	if len(values) != 2 {
+		return fail("runtime", "invalid Pod cpu.max")
+	}
+	quota, eq := strconv.ParseInt(values[0], 10, 64)
+	period, ep := strconv.ParseInt(values[1], 10, 64)
+	bytes, em := strconv.ParseInt(memory, 10, 64)
+	if eq != nil || ep != nil || em != nil || quota <= 0 || period <= 0 || bytes <= 0 {
+		return fail("runtime", "invalid Pod control")
+	}
+	observed := resizeLimits{Quota: quota, Period: period, Memory: bytes}
+	return success(status{Limits: &observed})
 }

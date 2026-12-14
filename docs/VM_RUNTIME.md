@@ -104,6 +104,30 @@ cargo test --locked --test vm_pod_lifecycle_test two_pods_survive_owner_restart 
 
 CRI 验收使用 `vm_cri_workloads_test` 的双 Pod 场景。先在目标容器创建 16 MiB tmpfs 文件，重复设置 750m、192 MiB，再同时提交 CPU 变更和 8 MiB 内存上限，验证拒绝、回滚及同 Pod 邻居状态。随后调整为 250m、96 MiB，重启 daemon 后核对 guest 的内存统计与 CRI 状态。真实 kubelet 另以 128 MiB 内存开销的 VM RuntimeClass 验证往返调整，详见[测试记录](CRITEST_RESULTS.md)。
 
+### NT-22 Pod 共享资源调整
+
+在 VM Pod 的 CRI `PodSandboxConfig.annotations` 中指定 `nautilus.io/vm-pod-limits = "true"`，并显式传入正的 `cpu_quota`、`cpu_period` 和按 guest 页对齐的 `memory_limit_in_bytes`。该选择记录在每次 VM 启动的元数据里，旧记录按未启用处理。只有支持 [podResize 和 podLimits](GUEST_OCI_PROTOCOL.md) 的 agent 能启动此类 Pod。旧 guest 或无法设置控制项时，回滚整个创建。无此注解仍沿用 #41 的通知行为。
+
+启用后，在 READY 之前将预算应用到 guest 的 `/sys/fs/cgroup/nautilus`。运行中的 `UpdatePodSandboxResources` 可改变这三项，其余资源字段、开销和启动容量保持不变。父 cgroup 约束所有工作负载，不修改容器自身的限额。内存更新冻结该子树并检查使用量，失败时按逆序还原控制项。agent、宿主 VMM 和系统管理进程都在此子树之外。宿主不修改 kubelet 的 cgroup。
+
+guest 内核是运行中 Pod 限额的依据。宿主读回确认后持久化本次通知，`PodSandboxStatus(verbose=true)` 的 `nautilus.vm.guestPodLimits` 返回实时读数，`nautilus.podResources` 为已登记配置。若 guest 已提交且宿主丢失应答或未完成落盘，两者可能暂时不同。重复提交完整预算可重试，daemon 恢复时读取同一启动身份的 guest 来修正宿主记录。无法确认时不报告就绪。
+
+#### 设备热插拔的取舍
+
+[Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/clh.go#L1238-L1315) 的 Cloud Hypervisor 实现将内存请求按块对齐并调用 VMM 的 resize API。[Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/swagger/firecracker.yaml#L679-L731) 提供单独的内存热插拔设备接口。[Cloud Hypervisor v54.1](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v54.1/docs/hotplug.md) 需在启动时指定 hotplug 空间，guest 还需使 CPU 和内存上线。ACPI 缩容要等下一次启动。
+
+[设备试验](../tests/vm_devices.py) 先经 CRI 创建隔离 Pod，再直接调用该测试 VMM 的控制接口并经 ExecSync 读取 guest。仅测试时临时改变 VMM 启动参数。实测 CPU、ACPI 与 virtio-mem 的应答均不足以确认双向生效。balloon 可收回和归还部分内存，但不会增加预留的物理容量。当前保留固定的启动容量，在 guest 中调整可回滚的总预算。若要扩大设备容量，还需验证 guest 驱动、在线与下线协议、宿主预留、内存压力和异常重启。见 [CRI 与设备实测](CRITEST_RESULTS.md#nt-22-验证)。
+
+### NT-24 同节点暂停与迁移评估
+
+在 [VM 设备试验](../tests/vm_devices.py) 的 `--mode pause` 路径中，经 CRI 创建 Pod 和工作负载，向该次启动独有的 Cloud Hypervisor v54.1 控制 socket 请求暂停、快照和恢复。暂停时 VMM 为 Paused，CRI 为 NOTREADY。即使快照调用失败，也会尝试恢复原 VMM。两轮恢复后核对 CRI Ready、运行中状态、容器启动时间、guest boot ID、init 进程启动时钟、可写层标记和 tmpfs 内容。再重启 daemon 核对 Pod 和容器身份，最后通过 CRI 停止并删除。
+
+两台测试节点暂停分别用时 6.4 和 6.3 ms，读取状态和生成快照合计 75.7 和 76.5 ms，恢复到首次 ExecSync 成功用时 49.7 和 69.1 ms。每次产生 384 MiB 的内存文件、约 37 KiB 的状态和 1313 字节的配置。以上是本地调用耗时，未等待磁盘刷写，样本不足以推导 P95。文件含 guest 内存，在私有目录读取验证后删除。两轮都恢复原进程，未从快照重建 VMM。CRI 没有新增暂停接口。
+
+**结论**　暂不对外提供 VM 快照恢复或跨节点迁移。原地暂停足以保留当前进程状态，但暂停期间 kubelet 会看到 NOTREADY。快照中的内存和设备配置不能单独重建私有 virtio-fs 导出、可写层、工作区租约、网络及远端连接。[Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/clh.go#L1369-L1445) 对模板快照单独处理共享内存配置。[Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md#vsock-device-reset) 在快照恢复时重置 vsock。[Cloud Hypervisor v54.1 迁移说明](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v54.1/docs/live_migration.md) 限制了带 vhost-user 设备的 postcopy。当前 Pod VM 通过 virtiofsd 共享文件，不能假设这些资源在另一台机器上自动可用。
+
+推荐先用 NT-19 的离线工作区快照在新节点重建 Pod，保留文件，重新分配身份。只有确需保留进程内存且重建耗时超过业务中断预算时，才投入双机迁移验证。届时必须测量脏页速率、可用带宽、停机窗口和远端恢复时间。需要单写者切换、持久卷与网络交接、源端故障回滚、目标端重新认证及防止旧实例继续执行的机制。恢复验收必须覆盖目标节点从文件启动、Exec 和日志重连、身份隔离、故障演练与双端清场。
+
 ### Pod VM 网络
 
 `PodNet::reserve_vm` 为每个 sandbox attempt 持久化 CNI 配置、插件目录和网络命名空间的设备号及 inode。该 namespace 由 bind mount 持有。`attach_vm` 执行 CNI ADD，从实际 veth 读取 MAC、MTU 和 IPv4 路由，在同一 namespace 内创建 `nttap0`，用 tc 的 ingress redirect 将 veth 与 TAP 双向连接。VMM 服务通过 `NetworkNamespacePath` 进入该 namespace，以 `--net tap=nttap0,mac=<CNI MAC>` 打开 TAP。IP 由 guest 持有，宿主 veth 上不保留该地址。

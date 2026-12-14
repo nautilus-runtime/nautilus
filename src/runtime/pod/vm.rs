@@ -1,6 +1,9 @@
 //! CRI lifecycle of a networked Pod VM. The caller holds the Pod operation
 //! lock. Old owner-only experiments have no VmPodAttempt and stay NOTREADY.
 use super::*;
+use crate::vm::workload::{Operation, ResizeLimits};
+
+pub(crate) const POD_BUDGET: &str = "nautilus.io/vm-pod-limits";
 use crate::core::state::VmPodAttempt;
 use crate::network::PodNet;
 use crate::proto::runtime::v1::DnsConfig;
@@ -103,6 +106,7 @@ impl PodManager {
         pod.vm_attempt = Some(VmPodAttempt {
             attempt,
             boot_resources: pod.sandbox_resources.clone(),
+            guest_pod_limits: pod.annotations.get(POD_BUDGET).is_some_and(|v| v == "true"),
             ready_network: None,
         });
         self.save_vm_pod(&pod).await?;
@@ -137,6 +141,13 @@ impl PodManager {
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+        if pod.vm_attempt.as_ref().is_some_and(|a| a.guest_pod_limits) {
+            let requested = pod
+                .sandbox_resources
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing Pod budget".into()))?;
+            self.guest_budget(&pod, Some(requested)).await?;
         }
         pod.status = PodStatus::Running;
         pod.network_ip = info.ip;
@@ -189,7 +200,20 @@ impl PodManager {
                         std::io::Result::Ok(())
                     }
                     .await;
-                    let status = if health.is_ok() {
+                    // The agent may have committed after the daemon lost its
+                    // connection. Read the kernel controls before reporting Ready.
+                    let budget_ok = if health.is_ok() && attempt.guest_pod_limits {
+                        match self.reconcile_budget(pod).await {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::warn!(pod_id=%pod.id,%error,"guest Pod budget unavailable");
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    let status = if health.is_ok() && budget_ok {
                         PodStatus::Running
                     } else {
                         PodStatus::Unknown
@@ -213,5 +237,183 @@ impl PodManager {
             tracing::warn!(pod_id=%pod.id,%e,"VM cleanup retained for retry");
         }
         Ok(())
+    }
+}
+
+impl PodResources {
+    pub(super) fn check_vm_notification(&self, next: &Self) -> Result<()> {
+        if next.overhead != self.overhead {
+            return Err(Error::Precondition(
+                "cannot change running VM overhead".into(),
+            ));
+        }
+        if let Some(r) = &next.resources {
+            // Kubelet can roll back to the original unaligned limit even
+            // when boot rounded guest RAM down to a 2 MiB boundary.
+            let unchanged = self
+                .resources
+                .as_ref()
+                .is_some_and(|b| b.memory_limit_in_bytes == r.memory_limit_in_bytes);
+            self.check_vm_capacity(
+                r.cpu_quota,
+                r.cpu_period,
+                if unchanged {
+                    0
+                } else {
+                    r.memory_limit_in_bytes
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn budget(
+        r: &crate::proto::runtime::v1::LinuxContainerResources,
+    ) -> Result<ResizeLimits> {
+        if r.cpu_quota < 1000
+            || !(1000..=1_000_000).contains(&r.cpu_period)
+            || r.memory_limit_in_bytes <= 0
+            || r.memory_limit_in_bytes % 4096 != 0
+        {
+            return Err(Error::Config(
+                "VM Pod limits require positive quota, period and page-aligned memory".into(),
+            ));
+        }
+        Ok(ResizeLimits {
+            cpu_period: r.cpu_period,
+            cpu_quota: r.cpu_quota,
+            memory_limit_in_bytes: r.memory_limit_in_bytes,
+            ..Default::default()
+        })
+    }
+
+    fn with_budget(&self, limits: ResizeLimits) -> Result<Self> {
+        let mut next = self.clone();
+        let r = next
+            .resources
+            .as_mut()
+            .ok_or_else(|| Error::Config("missing VM Pod budget".into()))?;
+        r.cpu_quota = limits.cpu_quota;
+        r.cpu_period = limits.cpu_period;
+        r.memory_limit_in_bytes = limits.memory_limit_in_bytes;
+        if Self::budget(r)? != limits {
+            return Err(Error::Runtime("invalid guest Pod limits".into()));
+        }
+        Ok(next)
+    }
+}
+
+impl PodManager {
+    /// The boot reservation and overhead never change. The agent owns a
+    /// single transaction covering all containers under /nautilus.
+    pub(crate) async fn guest_budget(
+        &self,
+        pod: &PodState,
+        target: Option<&PodResources>,
+    ) -> Result<ResizeLimits> {
+        let boot = pod
+            .vm_attempt
+            .as_ref()
+            .filter(|a| a.guest_pod_limits)
+            .and_then(|a| a.boot_resources.as_ref())
+            .ok_or_else(|| Error::Precondition("guest Pod limits not enabled at boot".into()))?;
+        let operation = if let Some(target) = target {
+            let r = target
+                .resources
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing VM Pod limits".into()))?;
+            let limits = PodResources::budget(r)?;
+            if &boot.with_budget(limits)? != target {
+                return Err(Error::Precondition(
+                    "only VM Pod CPU quota, period and memory may change".into(),
+                ));
+            }
+            Operation::PodResize { limits }
+        } else {
+            Operation::PodLimits
+        };
+        let channel = self.vm_store().workload_channel(&pod.id).await?;
+        let reply = channel
+            .call("", operation)
+            .await
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::AlreadyExists => Error::Precondition(err.to_string()),
+                std::io::ErrorKind::InvalidInput => {
+                    Error::Experimental(format!("guest rejected Pod limits: {err}"))
+                }
+                _ => err.into(),
+            })?;
+        let limits = reply
+            .limits
+            .ok_or_else(|| Error::Runtime("guest omitted Pod limits".into()))?;
+        let actual = boot.with_budget(limits)?;
+        if target.is_some_and(|t| t != &actual) {
+            return Err(Error::Runtime("unexpected VM Pod limit readback".into()));
+        }
+        boot.check_vm_notification(&actual)?;
+        Ok(limits)
+    }
+
+    async fn reconcile_budget(&self, pod: &PodState) -> Result<()> {
+        let limits = self.guest_budget(pod, None).await?;
+        let mut recovered = pod.clone();
+        let previous = pod
+            .sandbox_resources
+            .as_ref()
+            .ok_or_else(|| Error::Runtime("missing VM Pod resources".into()))?;
+        let current = previous.with_budget(limits)?;
+        if &current != previous {
+            recovered.sandbox_resources = Some(current);
+            self.state_manager.commit_pod_resize(&recovered).await?;
+            self.pods.write().await.insert(pod.id.clone(), recovered);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::proto::runtime::v1::LinuxContainerResources;
+    #[test]
+    fn aggregate_limits_require_complete_controls_and_preserve_other_fields() {
+        let base = LinuxContainerResources {
+            cpu_period: 100_000,
+            cpu_quota: 80_000,
+            memory_limit_in_bytes: 384 << 20,
+            cpu_shares: 512,
+            ..Default::default()
+        };
+        let boot = PodResources {
+            resources: Some(base.clone()),
+            ..Default::default()
+        };
+        for values in [
+            LinuxContainerResources {
+                cpu_period: 0,
+                ..base.clone()
+            },
+            LinuxContainerResources {
+                cpu_quota: -1,
+                ..base.clone()
+            },
+            LinuxContainerResources {
+                memory_limit_in_bytes: 4097,
+                ..base.clone()
+            },
+        ] {
+            assert!(PodResources::budget(&values).is_err());
+        }
+        let mut limits = PodResources::budget(&base).unwrap();
+        limits.cpu_quota = 60_000;
+        let smaller = boot.with_budget(limits).unwrap();
+        boot.check_vm_notification(&smaller).unwrap();
+        assert_eq!(smaller.resources.unwrap().cpu_shares, 512);
+        limits.cpu_period = 50_000;
+        assert!(boot
+            .check_vm_notification(&boot.with_budget(limits).unwrap())
+            .is_err());
+        limits.cpu_shares = 128;
+        assert!(boot.with_budget(limits).is_err());
     }
 }
