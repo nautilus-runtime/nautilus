@@ -30,6 +30,8 @@ use tower::service_fn;
 
 #[path = "nautilus/attach.rs"]
 mod attach;
+#[path = "nautilus/transfer.rs"]
+mod transfer;
 
 const DEFAULT_SOCKET: &str = "/run/nautilus/nautilus.sock";
 /// Marker label on every sandbox/ctl container so tooling can tell them apart.
@@ -147,6 +149,19 @@ enum Commands {
     },
     /// Pull an image from a registry
     Pull { image: String },
+    /// Save one local platform image as an OCI layout tar
+    Save {
+        #[arg(short, long)]
+        output: PathBuf,
+        image: String,
+    },
+    /// Load one OCI layout tar under an explicit local tag
+    Load {
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(long)]
+        tag: String,
+    },
     /// Remove an image
     Rmi { image: String },
     /// Start one or more stopped containers
@@ -242,7 +257,7 @@ impl tonic::service::Interceptor for Standalone {
     }
 }
 
-async fn connect(socket: &str) -> Result<(RClient, IClient), String> {
+async fn connect(socket: &str) -> Result<(RClient, IClient, Channel), String> {
     let p = socket.to_string();
     let channel: Channel = Endpoint::try_from("http://nautilus")
         .map_err(|e| format!("invalid endpoint: {e}"))?
@@ -257,7 +272,8 @@ async fn connect(socket: &str) -> Result<(RClient, IClient), String> {
         }));
     Ok((
         RuntimeServiceClient::with_interceptor(channel.clone(), Standalone),
-        ImageServiceClient::new(channel),
+        ImageServiceClient::new(channel.clone()),
+        channel,
     ))
 }
 
@@ -281,7 +297,7 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
         .socket
         .or_else(|| std::env::var("NAUTILUS_SOCKET").ok())
         .unwrap_or_else(|| DEFAULT_SOCKET.to_string());
-    let (mut r, mut i) = connect(&socket).await?;
+    let (mut r, mut i, channel) = connect(&socket).await?;
 
     match command {
         Commands::Exec { target, command } => return cmd_exec(&mut r, target, command).await,
@@ -331,6 +347,12 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
         Commands::Ps { all, last } => cmd_ps(&mut r, all, last).await?,
         Commands::Images { repo } => cmd_images(&mut i, repo).await?,
         Commands::Pull { image } => cmd_pull(&mut i, image).await?,
+        Commands::Save { output, image } => transfer::save(channel, image, output)
+            .await
+            .map_err(|e| e.to_string())?,
+        Commands::Load { input, tag } => transfer::load(channel, input, tag)
+            .await
+            .map_err(|e| e.to_string())?,
         Commands::Rmi { image } => cmd_rmi(&mut i, image).await?,
         Commands::Start { targets } => cmd_lifecycle(&mut r, targets, Action::Start).await?,
         Commands::Stop { targets } => cmd_lifecycle(&mut r, targets, Action::Stop).await?,

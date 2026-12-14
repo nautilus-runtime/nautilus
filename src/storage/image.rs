@@ -61,6 +61,11 @@ struct PendingPull {
 pub(crate) type ContentLease = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 pub(super) type IndexGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
+enum Source {
+    Remote(oci_distribution::secrets::RegistryAuth),
+    Archive(std::fs::File),
+}
+
 #[derive(Debug)]
 pub struct ImageManager {
     config: Arc<Config>,
@@ -217,6 +222,40 @@ impl ImageManager {
         let _ = progress_callback; // Suppress unused warning until implementation is complete
         log::info!("Pulling image: {}", image_ref);
 
+        self.install(image_ref, Source::Remote(auth)).await
+    }
+
+    pub(crate) async fn import(&self, tag: &str, file: std::fs::File) -> Result<String> {
+        if tag.contains('@') || tag.is_empty() || tag.len() > 512 {
+            return Err(Error::Image(
+                "expected an image name with an optional tag".into(),
+            ));
+        }
+        self.install(tag, Source::Archive(file)).await
+    }
+
+    pub(crate) async fn export(&self, image: &str) -> Result<std::fs::File> {
+        let lease = self.content_lease().await;
+        let (id, fallback) = self.volume_reference(image).await?;
+        // Tags with the same config may point at different compressed layers.
+        let pinned = if image == id || Some(image) == id.strip_prefix("sha256:") {
+            fallback
+        } else {
+            let digest = super::pull::cached_manifest_for_id(&self.config, image, &id)
+                .await?
+                .ok_or_else(|| Error::Image("missing or changed cached image".into()))?;
+            format!("{}@{digest}", repo_part(image))
+        };
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            super::pull::archive::export(&config, &id, &pinned)
+        })
+        .await
+        .map_err(|e| Error::Storage(format!("archive export: {e}")))?
+    }
+
+    async fn install(&self, image_ref: &str, source: Source) -> Result<String> {
         // Serialize re-pulls of the same normalized reference through both
         // manifest publication and index update while other pulls can proceed.
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -226,8 +265,15 @@ impl ImageManager {
         let _guard = self.pull_locks[slot].lock().await;
         // A failed extraction must not enter the replay journal or replace a working tag.
         let lease = self.content_lease().await;
-        let (pinned, staged) =
-            super::pull::stage_pull(lease.clone(), &self.config, image_ref, auth).await?;
+        let (pinned, staged) = match source {
+            Source::Remote(auth) => {
+                super::pull::stage_pull(lease.clone(), &self.config, image_ref, auth).await?
+            }
+            Source::Archive(file) => {
+                super::pull::archive::stage(lease.clone(), self.config.clone(), &requested, file)
+                    .await?
+            }
+        };
         let pending = PendingPull {
             image_ref: image_ref.to_owned(),
             requested,

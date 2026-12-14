@@ -197,6 +197,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // Start gRPC server
     let server = Server::builder()
         .add_service(RuntimeServiceServer::new(runtime_service))
+        .add_service(
+            nautilus::proto::transfer::image_transfer_server::ImageTransferServer::new(
+                image_service.clone(),
+            ),
+        )
         .add_service(ImageServiceServer::new(image_service))
         .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds));
 

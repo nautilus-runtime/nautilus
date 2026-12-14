@@ -177,6 +177,7 @@ mod tests {
             manifest.layers.push(desc);
         }
         let file = CachedManifestFile {
+            originals: None,
             image_id: image.to_owned(),
             manifest_digest: String::new(),
             config: Default::default(),
