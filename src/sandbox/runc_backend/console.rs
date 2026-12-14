@@ -74,7 +74,7 @@ impl Console {
 }
 
 impl RuncBackend {
-    pub(super) fn external_terminal(
+    pub(super) fn exec_terminal(
         &self,
         id: &str,
         args: &[String],
@@ -99,16 +99,20 @@ impl RuncBackend {
                 return;
             }
             let run = || -> Result<i32> {
-                let console = Console::bind()?;
-                let child = backend.launch_external_exec(
-                    &id,
-                    &args,
-                    &env,
-                    cwd.as_deref(),
-                    std::array::from_fn(|_| Stdio::null()),
-                    Some(&console),
-                )?;
-                let master = match console.receive() {
+                let (child,master) = match backend.driver() {
+                    super::Driver::Libcontainer => {
+                        let (pid,pty) = backend.launch_libcontainer_exec(&id,&args,&env,cwd.as_deref(),None)?;
+                        (pid, pty.map(File::from).ok_or_else(||Error::Runtime("missing libcontainer exec PTY".into())))
+                    }
+                    super::Driver::Exec => {
+                        let console = Console::bind()?;
+                        let pid = backend.launch_external_exec(
+                            &id,&args,&env,cwd.as_deref(),std::array::from_fn(|_| Stdio::null()),Some(&console)
+                        )?;
+                        (pid,console.receive())
+                    }
+                };
+                let master = match master {
                     Ok(file) => Arc::new(file),
                     Err(e) => {
                         let _ = wait_tenant(child, || true);

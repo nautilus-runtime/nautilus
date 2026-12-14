@@ -2,7 +2,10 @@
 """Verify CRI Exec and ExecSync with the init in a delegated systemd sub-cgroup."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import pty
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,7 +20,7 @@ def main():
     parser.add_argument("--image", required=True, help="BusyBox image already pulled")
     args = parser.parse_args()
     endpoint = args.socket if args.socket.startswith("unix://") else f"unix://{args.socket}"
-    command = [args.crictl, "--timeout", "30s", "--runtime-endpoint", endpoint]
+    command = [args.crictl, "--config=/dev/null", "--timeout", "30s", "--runtime-endpoint", endpoint]
 
     def cri(*argv):
         return subprocess.check_output([*command, *argv], text=True, timeout=35).strip()
@@ -32,6 +35,7 @@ def main():
         container_spec = Path(directory) / "container.json"
         container_spec.write_text(json.dumps({
             "metadata": {"name": "exec-scope"},
+            "envs": [{"key": "WORKLOAD_MARK", "value": "native-exec"}],
             "image": {"image": args.image},
             "log_path": "init.log",
             "command": ["/bin/sh", "-ec", """
@@ -69,6 +73,39 @@ exec sleep 120
                       flush=True)
             assert all(result.returncode == 0 and result.stdout.strip() == group
                        for result in results), group
+
+            # The child must receive only its own environment.
+            assert cri("exec", "--sync", container, "sh", "-c", 'echo "$WORKLOAD_MARK"; test -z "$DAEMON_MARK"') == "native-exec"
+
+            def check_output(index):
+                # Both lines belong to the command, including the timestamp.
+                token = f"2026-12-14T00:00:00Z job-{index}"
+                script = 'echo "$1-out"; sleep 0.2; echo "$1-err" >&2'
+                result = subprocess.run(
+                    [*command, "exec", "--sync", container, "sh", "-c", script, "sh", token],
+                    capture_output=True, text=True, timeout=35,
+                )
+                assert result.returncode == 0, result.stderr
+                # crictl --sync prints both response fields on stdout.
+                assert [line for line in result.stdout.splitlines() if line] == [token + "-out", token + "-err"], result.stdout
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(check_output, range(8)))
+            print("ExecSync preserved separate timestamped output for eight requests at concurrency four")
+
+            # Pre-ready terminal failures must release the two child processes
+            # and their channel FDs. Pod removal below also exercises PID cleanup.
+            master, slave = pty.openpty()
+            try:
+                for _ in range(8):
+                    rejected = subprocess.run(
+                        [*command, "exec", "-it", container, "/missing-tty-command"],
+                        stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=15,
+                    )
+                    assert rejected.returncode, "missing executable reported success"
+            finally:
+                os.close(master)
+                os.close(slave)
         finally:
             if container:
                 cri("rm", "-f", container)

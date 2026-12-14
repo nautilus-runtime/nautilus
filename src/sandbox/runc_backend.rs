@@ -20,6 +20,7 @@ use super::ResourceLimits;
 
 pub(crate) mod checkpoint;
 mod console;
+mod executor;
 mod external;
 pub(crate) mod recursive;
 mod resize;
@@ -461,6 +462,7 @@ impl RuncBackend {
 
             refresh_oci_resources(&bundle, resources.as_ref())?;
             let mut builder = ContainerBuilder::new(id.clone(), SyscallType::Linux)
+                .with_executor(executor::ChildExecutor)
                 .with_root_path(&root)
                 .map_err(|e| Error::Runtime(format!("libcontainer {id}: root path: {e}")))?
                 .with_stdout(c_out_fd)
@@ -1086,6 +1088,8 @@ impl RuncBackend {
     }
 }
 
+type ExecIdentity = (Option<u32>, Option<u32>, Vec<u32>, Option<String>, Option<bool>);
+
 type OomBaseline = (PathBuf, u64);
 
 fn oom_sources(pid: u32) -> (Option<PathBuf>, Option<OomBaseline>) {
@@ -1381,13 +1385,7 @@ impl SandboxBackend for RuncBackend {
         cwd: Option<&str>,
         timeout: Option<std::time::Duration>,
     ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-        match self.driver() {
-            Driver::Libcontainer => {
-                self.exec_sync_libcontainer(id, args, env, cwd, timeout)
-                    .await
-            }
-            Driver::Exec => self.exec_sync_exec(id, args, env, cwd, timeout).await,
-        }
+        self.exec_sync_native(id, args, env, cwd, timeout).await
     }
 
     async fn exec_stream(
@@ -1398,8 +1396,8 @@ impl SandboxBackend for RuncBackend {
         cwd: Option<&str>,
         terminal: Option<tokio::sync::mpsc::Receiver<(u16, u16)>>,
     ) -> Result<crate::sandbox::ExecStreams> {
-        if let (Driver::Exec, Some(sizes)) = (self.driver(), terminal) {
-            return Ok(self.external_terminal(id, args, env, cwd, sizes));
+        if let Some(sizes) = terminal {
+            return Ok(self.exec_terminal(id, args, env, cwd, sizes));
         }
         self.exec_stream_native(id, args, env, cwd).await
     }
@@ -1412,7 +1410,7 @@ impl RuncBackend {
     fn container_identity(
         root: &std::path::Path,
         id: &str,
-    ) -> (Option<u32>, Option<u32>, Vec<u32>, Option<String>, Option<bool>) {
+    ) -> ExecIdentity {
         let bundle = std::fs::read_to_string(root.join(id).join("state.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1459,181 +1457,59 @@ impl RuncBackend {
             .unwrap_or((None, None, Vec::new(), None, None))
     }
 
-    /// libcontainer-native exec: joins the container namespaces via the
-    /// tenant builder and captures stdout/stderr through pipes.
-    async fn exec_sync_libcontainer(
+    // A terminal tenant uses the foreground PTY supplied by libcontainer.
+    // Use the same process identity and cgroup as pipe and synchronous exec.
+    fn launch_libcontainer_exec(
         &self,
-        container_id: &str,
+        id: &str,
         args: &[String],
-        env: &[(String, String)],
+        env: &[(String,String)],
         cwd: Option<&str>,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-        use libcontainer::container::builder::ContainerBuilder;
-
+        pipes: Option<[std::os::fd::OwnedFd; 3]>,
+    ) -> Result<(u32,Option<std::os::fd::OwnedFd>)> {
         let root = self.lc_root();
-        let id = container_id.to_string();
-        let cmd_args = args.to_vec();
-        let env_map: std::collections::HashMap<String, String> =
-            env.iter().cloned().collect();
-        let cwd_p = cwd.map(str::to_string);
-
-        tokio::task::spawn_blocking(move || -> Result<(i32, Vec<u8>, Vec<u8>)> {
-            let deadline = timeout.map(|d| std::time::Instant::now() + d);
-            // Capture through temp files: pipes share the daemon's inherited
-            // stdio, and libcontainer intermediate-process tracing can leak
-            // into the streamed output. Regular files isolate cleanly and are
-            // unreadable to the tenant, unlike /dev/null-swapped fds.
-            let out_path = std::env::temp_dir().join(format!("nau-exec-{id}.out"));
-            let err_path = std::env::temp_dir().join(format!("nau-exec-{id}.err"));
-            let out_file = std::fs::File::create(&out_path)
-                .map_err(|e| Error::Runtime(format!("exec out file: {e}")))?;
-            let err_file = std::fs::File::create(&err_path)
-                .map_err(|e| Error::Runtime(format!("exec err file: {e}")))?;
-            let out_owned = std::os::fd::OwnedFd::from(out_file);
-            let err_owned = std::os::fd::OwnedFd::from(err_file);
-
-            // Inherit the container's user identity from its config.json so
-            // exec runs as the same uid/gid as the container process (CRI
-            // exec must honor the container's security context).
-            // The OCI spec lives in the container bundle (state.json.bundle);
-            // libcontainer's own state dir holds only state.json. Resolve the
-            // bundle and read process.user so exec runs as the container uid.
-            let (init_uid, init_gid, init_gids, init_apparmor, init_nnp) =
-                Self::container_identity(&root, &id);
-            eprintln!(
-                "EXEC-IDENT id={id} uid={:?} gid={:?} apparmor={:?} nnp={:?}",
-                init_uid, init_gid, init_apparmor, init_nnp
-            );
-            let mut tenant = ContainerBuilder::new(id.clone(), SyscallType::Linux)
-                .with_root_path(&root)
-                .map_err(|e| Error::Runtime(format!("libcontainer {id}: root: {e}")))?
-                .with_stdout(out_owned)
-                .with_stderr(err_owned)
-                .as_tenant()
-                .with_sub_cgroup(exec_sub_cgroup(&root, &id)?)
-                .with_container_args(cmd_args)
-                .with_env(env_map);
-            if let Some(u) = init_uid {
-                tenant = tenant.with_user(Some(u));
+        let env_map = env.iter().cloned().collect();
+        let (init_uid, init_gid, init_gids, init_apparmor, init_nnp) =
+            Self::container_identity(&root, id);
+        let mut builder = ContainerBuilder::new(id.to_owned(), SyscallType::Linux)
+            .with_executor(executor::ChildExecutor)
+            .with_root_path(&root)
+            .map_err(|e| Error::Runtime(format!("libcontainer {id}: root: {e}")))?
+            ;
+        let tty = pipes.is_none();
+        if let Some([stdin, stdout, stderr]) = pipes {
+            builder = builder.with_stdin(stdin).with_stdout(stdout).with_stderr(stderr);
+        }
+        let mut tenant = builder.as_tenant().with_tty(tty).with_detach(!tty)
+            .with_sub_cgroup(exec_sub_cgroup(&root, id)?)
+            .with_container_args(args.to_vec())
+            .with_env(env_map);
+        if let Some(u) = init_uid {
+            tenant = tenant.with_user(Some(u));
+        }
+        if let Some(g) = init_gid {
+            tenant = tenant.with_group(Some(g));
+        }
+        if !init_gids.is_empty() {
+            tenant = tenant.with_additional_gids(init_gids);
+        }
+        if let Some(a) = &init_apparmor {
+            if !a.is_empty() && a != "unconfined" {
+                tenant = tenant.with_apparmor(Some(a.clone()));
             }
-            if let Some(g) = init_gid {
-                tenant = tenant.with_group(Some(g));
-            }
-            if !init_gids.is_empty() {
-                tenant = tenant.with_additional_gids(init_gids);
-            }
-            if let Some(a) = &init_apparmor {
-                if !a.is_empty() && a != "unconfined" {
-                    eprintln!("EXEC-APPARMOR-PROBE applying profile {a:?}");
-                    tenant = tenant.with_apparmor(Some(a.clone()));
-                }
-            }
-            if matches!(init_nnp, Some(true)) {
-                tenant = tenant.with_no_new_privs(true);
-            }
-            if let Some(c) = &cwd_p {
-                tenant = tenant.with_cwd(Some(std::path::PathBuf::from(c)));
-            }
-            let (pid, _pty) = tenant
-                .build()
-                .map_err(|e| Error::Runtime(format!("libcontainer exec {id}: {e}")))?;
-
-            // Raw libc waitpid: libcontainer's Pid belongs to a different
-            // nix version than ours. With a CRI timeout, poll without
-            // blocking and SIGKILL at the deadline — dropping the future
-            // would otherwise leak the sleep-style workload in the
-            // container (cri-tools verifies the process is gone).
-            let mut st: i32 = 0;
-            let raw_pid = pid.as_raw();
-            let timed_out = loop {
-                let r = unsafe { libc::waitpid(raw_pid, &mut st, libc::WNOHANG) };
-                if r < 0 {
-                    return Err(Error::Runtime(format!(
-                        "exec waitpid: {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                if r == raw_pid {
-                    break false; // reaped
-                }
-                if deadline
-                    .map(|d| std::time::Instant::now() >= d)
-                    .unwrap_or(false)
-                {
-                    unsafe { libc::kill(raw_pid, libc::SIGKILL) };
-                    let _ = unsafe { libc::waitpid(raw_pid, &mut st, 0) };
-                    break true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            };
-            if timed_out {
-                let _ = std::fs::remove_file(&out_path);
-                let _ = std::fs::remove_file(&err_path);
-                return Err(Error::Runtime("exec sync timed out".to_string()));
-            }
-            let code = if libc::WIFEXITED(st) {
-                (libc::WEXITSTATUS(st)) as i32
-            } else if libc::WIFSIGNALED(st) {
-                128 + (libc::WTERMSIG(st)) as i32
-            } else {
-                -1
-            };
-            let out_raw = std::fs::read(&out_path)
-                .map_err(|e| Error::Runtime(format!("exec read out: {e}")))?;
-            let err_raw = std::fs::read(&err_path)
-                .map_err(|e| Error::Runtime(format!("exec read err: {e}")))?;
-            let _ = std::fs::remove_file(&out_path);
-            let _ = std::fs::remove_file(&err_path);
-            // The libcontainer intermediate process inherits our process
-            // logger and can interleave tracing lines (timestamped) into the
-            // captured streams; strip them so CRI exec output stays clean.
-            fn strip_log(bytes: Vec<u8>) -> Vec<u8> {
-                let Ok(text) = String::from_utf8(bytes.clone()) else { return bytes };
-                let lines: Vec<&str> = text.lines().collect();
-                let is_log_line = |l: &str| {
-                    // Timestamped tracing line, possibly ANSI-wrapped:
-                    //   ESC[2m2026-08-26T... or 2026-08-26T...
-                    let raw = l.trim_start_matches('\u{1b}').trim_start_matches("[2m");
-                    let t = raw.trim_start();
-                    let b = t.as_bytes();
-                    b.len() >= 20
-                        && b[0..4].iter().all(|c| c.is_ascii_digit())
-                        && b.get(4) == Some(&b'-')
-                        && b.get(7) == Some(&b'-')
-                        && b.get(10) == Some(&b'T')
-                };
-                let mut saw_log_line = false;
-                let filtered: Vec<&str> = lines
-                    .iter()
-                    .filter(|l| {
-                        let m = is_log_line(l);
-                        if m {
-                            saw_log_line = true;
-                        }
-                        !m
-                    })
-                    .copied()
-                    .collect();
-                if !saw_log_line {
-                    // Nothing looked like a tracing line; pass through untouched.
-                    return bytes;
-                }
-                if filtered.is_empty() {
-                    // Pure log noise: the command itself produced no output.
-                    return Vec::new();
-                }
-                let mut out = filtered.join("\n");
-                // Preserve a trailing newline the command emitted.
-                if text.ends_with('\n') && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.into_bytes()
-            }
-            Ok((code, strip_log(out_raw), strip_log(err_raw)))
-        })
-        .await
-        .map_err(|e| Error::Runtime(format!("exec worker: {e}")))?
+        }
+        if matches!(init_nnp, Some(true)) {
+            tenant = tenant.with_no_new_privs(true);
+        }
+        if let Some(c) = cwd {
+            tenant = tenant.with_cwd(Some(std::path::PathBuf::from(c)));
+        }
+        // Suppress builder tracing here so the forked child cannot write
+        // daemon diagnostics into the tenant's stdout or PTY.
+        let (pid, terminal) = tracing::dispatcher::with_default(
+            &tracing::Dispatch::none(), || tenant.build()
+        ).map_err(|e| Error::Runtime(format!("libcontainer exec {id}: {e}")))?;
+        Ok((pid.as_raw() as u32, terminal))
     }
 
     /// Both drivers hand an actual tenant PID and the same pipes to the
@@ -1754,44 +1630,9 @@ impl RuncBackend {
                         [c_in_fd.into(), c_out_fd.into(), c_err_fd.into()], None,
                     );
                 }
-                let root = backend.lc_root();
-                let env_map = env.into_iter().collect();
-                let (init_uid, init_gid, init_gids, init_apparmor, init_nnp) =
-                    Self::container_identity(&root, &id);
-                let mut tenant = ContainerBuilder::new(id.clone(), SyscallType::Linux)
-                    .with_root_path(&root)
-                    .map_err(|e| Error::Runtime(format!("libcontainer {id}: root: {e}")))?
-                    .with_stdin(c_in_fd)
-                    .with_stdout(c_out_fd)
-                    .with_stderr(c_err_fd)
-                    .as_tenant()
-                    .with_sub_cgroup(exec_sub_cgroup(&root, &id)?)
-                    .with_container_args(cmd_args)
-                    .with_env(env_map);
-                if let Some(u) = init_uid {
-                    tenant = tenant.with_user(Some(u));
-                }
-                if let Some(g) = init_gid {
-                    tenant = tenant.with_group(Some(g));
-                }
-                if !init_gids.is_empty() {
-                    tenant = tenant.with_additional_gids(init_gids);
-                }
-                if let Some(a) = &init_apparmor {
-                    if !a.is_empty() && a != "unconfined" {
-                        tenant = tenant.with_apparmor(Some(a.clone()));
-                    }
-                }
-                if matches!(init_nnp, Some(true)) {
-                    tenant = tenant.with_no_new_privs(true);
-                }
-                if let Some(c) = &cwd_p {
-                    tenant = tenant.with_cwd(Some(std::path::PathBuf::from(c)));
-                }
-                let (pid, _pty) = tenant
-                    .build()
-                    .map_err(|e| Error::Runtime(format!("libcontainer exec {id}: {e}")))?;
-                Ok(pid.as_raw() as u32)
+                backend.launch_libcontainer_exec(
+                    &id,&cmd_args,&env,cwd_p.as_deref(),Some([c_in_fd,c_out_fd,c_err_fd])
+                ).map(|(pid,_)| pid)
             })();
             let outcome = spawn.and_then(|pid| {
                 pid_writer.store(pid, std::sync::atomic::Ordering::Release);

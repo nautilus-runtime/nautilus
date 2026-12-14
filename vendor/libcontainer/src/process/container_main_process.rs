@@ -174,7 +174,13 @@ pub fn container_main_process(container_args: &ContainerArgs) -> Result<(Pid, Op
         InitRequestSequence::new(container_args.container_type, &container_args.spec);
     let foreground_pty_fd = loop {
         let (msg, fd) = match init_main_receiver.recv_init_message() {
-            Err(err @ channel::ChannelError::ExecError(_))
+            // A failed foreground tenant can lose its controlling terminal
+            // and exit before it gets to send ExecFailed.
+            Err(err @ (channel::ChannelError::ExecError(_)
+            | channel::ChannelError::ReceiveError {
+                source: crate::channel::ChannelError::BrokenChannel,
+                ..
+            }))
                 if matches!(
                     container_args.container_type,
                     ContainerType::TenantContainer { .. }

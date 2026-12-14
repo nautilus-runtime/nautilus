@@ -153,7 +153,7 @@ impl RuncBackend {
         read_pid(&pidfile)
     }
 
-    pub(super) async fn exec_sync_exec(
+    pub(super) async fn exec_sync_native(
         &self,
         id: &str,
         args: &[String],
@@ -181,18 +181,17 @@ impl RuncBackend {
             // The anonymous files are private to this invocation.
             let out = tempfile::tempfile()?;
             let err = tempfile::tempfile()?;
-            let pid = backend.launch_external_exec(
-                &id,
-                &args,
-                &env,
-                cwd.as_deref(),
-                [
-                    Stdio::null(),
-                    out.try_clone()?.into(),
-                    err.try_clone()?.into(),
-                ],
-                None,
-            )?;
+            let pid = match backend.driver() {
+                super::Driver::Libcontainer => backend.launch_libcontainer_exec(
+                    &id, &args, &env, cwd.as_deref(),
+                    Some([File::open("/dev/null")?.into(), out.try_clone()?.into(), err.try_clone()?.into()]),
+                )?.0,
+                super::Driver::Exec => backend.launch_external_exec(
+                    &id, &args, &env, cwd.as_deref(),
+                    [Stdio::null(),out.try_clone()?.into(),err.try_clone()?.into()],
+                    None,
+                )?,
+            };
             let code = wait_tenant(pid, cancelled)?;
             Ok((code, capture(out)?, capture(err)?))
         })
