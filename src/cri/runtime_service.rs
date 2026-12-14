@@ -1454,25 +1454,14 @@ impl NautilusRuntimeService {
                 share_pod_pid: false, // resolved after the parse (mode defaults)
             });
 
-        // Privileged sandboxes give their containers full caps even when the
-        // container itself does not request privileged (critest mount
-        // propagation tests run in a privileged pod).
-        let pod_priv = pod.privileged;
-        let mut security = security;
-        if pod_priv {
-            // A container without its own security context still inherits
-            // full capabilities from a privileged sandbox.
-            security = Some(match security {
-                Some(mut sec) => {
-                    sec.privileged = true;
-                    sec
-                }
-                None => crate::sandbox::ContainerSecurity {
-                    privileged: true,
-                    ..Default::default()
-                },
-            });
+        // A sandbox permits privileged containers. Only the individual
+        // container's security context can request those privileges.
+        if !pod.privileged && security.as_ref().is_some_and(|s| s.privileged) {
+            return Err(Status::permission_denied(
+                "sandbox does not allow privileged containers",
+            ));
         }
+        let mut security = security;
 
         // CRI validation: run_as_group without run_as_user must error.
         if let Some(sc) = config
@@ -2493,12 +2482,24 @@ impl RuntimeService for NautilusRuntimeService {
         request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
         use crate::proto::runtime::v1 as rt;
-        let cond = |t: &str| rt::RuntimeCondition {
-            r#type: t.to_string(),
-            status: true,
-            reason: "".to_string(),
-            message: "".to_string(),
+        let cond =
+            |kind: &str, reason: &str, check: crate::core::Result<()>| rt::RuntimeCondition {
+                r#type: kind.to_owned(),
+                status: check.is_ok(),
+                reason: if check.is_err() {
+                    reason.to_owned()
+                } else {
+                    String::new()
+                },
+                message: check.err().map(|e| e.to_string()).unwrap_or_default(),
+            };
+        let runc = &self._config.runtime.runc;
+        let runtime = if self.sandbox_registry.canonical("") == "runc" && runc.driver == "exec" {
+            crate::core::config::check_executable(&runc.path)
+        } else {
+            Ok(())
         };
+        let network = self.pod_net.check_ready().await;
         let mut names = self.sandbox_registry.list_handlers();
         names.insert(0, String::new());
         if self
@@ -2522,10 +2523,12 @@ impl RuntimeService for NautilusRuntimeService {
             })
             .collect();
         Ok(Response::new(StatusResponse {
-            // kubelet/crictl require BOTH conditions to consider the runtime
-            // sane.
+            // A missing CNI dependency must not prevent hostNetwork workloads.
             status: Some(rt::RuntimeStatus {
-                conditions: vec![cond("RuntimeReady"), cond("NetworkReady")],
+                conditions: vec![
+                    cond("RuntimeReady", "RuntimeNotReady", runtime),
+                    cond("NetworkReady", "NetworkPluginNotReady", network),
+                ],
             }),
             runtime_handlers: handlers,
             features: Some(rt::RuntimeFeatures {

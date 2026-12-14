@@ -1,5 +1,7 @@
 # Nautilus 开发路线图
 
+[演进任务和验收条件](EVOLUTION.md)按生产可靠性、生产运维与 AI 工作负载、高级运行时能力分三个里程碑跟踪。
+
 ## 当前能力
 
 截至 2026-12-14，kubelet 和 Nautilus CLI 通过同一 CRI v1 socket 管理三类工作负载。节点默认可运行原生 OCI 容器和 WASI Preview 1 命令。按 [Pod VM 节点指南](VM_RUNTIMECLASS.md) 配置 KVM、系统级 systemd、Cloud Hypervisor、virtiofsd、guest 镜像和网络后，kubelet 可以通过 RuntimeClass 为每个 Pod 创建独立的 Linux guest。
@@ -12,7 +14,7 @@
 | CRI 指标 | 原生 OCI 和 VM 通过 kubelet 暴露 cAdvisor 兼容指标。VM 包含可归属的 guest 文件系统、进程和 Pod 网卡，设备 I/O 取决于 guest 的块设备。 [CRI 验证记录](CRITEST_RESULTS.md) |
 | 网络与安全 | 原生 OCI 支持 CNI、hostPort、seccomp 和 AppArmor。Pod VM 当前使用 IPv4 bridge 和 host-local CNI。Wasm 策略可在创建 Pod、创建容器和启动容器时检查请求。[架构](ARCHITECTURE.md) · [VM 设计](VM_RUNTIME.md) |
 
-默认 libcontainer 和外部 runc 分别运行完整未过滤的 `critest` v1.37.0，各自在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，启用 NRI 和 Pod 用户命名空间后各 **137 通过、0 失败、5 跳过**。单独启用基准模式后，两套驱动各自通过余下 5 项。Linux 串行 Rust 测试 178 通过、0 失败，8 项忽略测试在特权环境单独通过。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
+默认 libcontainer 和外部 runc 分别运行完整未过滤的 `critest` v1.37.0，各自在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，启用 NRI 和 Pod 用户命名空间后各 **137 通过、0 失败、5 跳过**。单独启用基准模式后，两套驱动各自通过余下 5 项。Linux 串行 Rust 测试 179 通过、0 失败，8 项忽略测试曾在特权环境单独通过。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
 
 ## 后续能力与验收边界
 

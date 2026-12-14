@@ -24,47 +24,74 @@ async fn test_e2e_pod_lifecycle() {
     let pod_name = format!("test-pod-{}", Uuid::new_v4());
     let pod_config = create_test_pod_config(&pod_name, &test_env.temp_dir);
 
-    // Create pod through CRI service
-    let create_result = RuntimeService::run_pod_sandbox(
-        &*test_env.runtime_service,
-        tonic::Request::new(nautilus::proto::runtime::v1::RunPodSandboxRequest {
-            config: Some(pod_config_to_proto(&pod_config)),
+    // No CNI is installed in this fixture. Only explicit host networking
+    // may bypass the failed readiness check.
+    use nautilus::proto::runtime::v1 as rt;
+    let mut sandbox = pod_config_to_proto(&pod_config);
+    let err = test_env
+        .runtime_service
+        .run_pod_sandbox(tonic::Request::new(rt::RunPodSandboxRequest {
+            config: Some(sandbox.clone()),
             runtime_handler: String::new(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert!(err.message().contains("loopback"));
+    assert!(test_env.pod_manager.list_pods().await.unwrap().is_empty());
+    sandbox.linux = Some(rt::LinuxPodSandboxConfig {
+        security_context: Some(rt::LinuxSandboxSecurityContext {
+            namespace_options: Some(rt::NamespaceOption {
+                network: rt::NamespaceMode::Node.into(),
+                pid: rt::NamespaceMode::Container.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
         }),
-    )
-    .await;
+        ..Default::default()
+    });
+    let pod_id = test_env
+        .runtime_service
+        .run_pod_sandbox(tonic::Request::new(rt::RunPodSandboxRequest {
+            config: Some(sandbox),
+            runtime_handler: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .pod_sandbox_id;
+    let pod = test_env
+        .pod_manager
+        .get_pod_state(&pod_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pod.id, pod_id);
+    assert_eq!(pod.name, pod_name);
+    assert!(pod.host_network && pod.network_namespace.is_none());
+    assert!(test_env
+        .pod_manager
+        .list_pods()
+        .await
+        .unwrap()
+        .iter()
+        .any(|p| p.id == pod_id));
 
-    let pod_id = match create_result {
-        Ok(response) => {
-            let created_pod_id = response.into_inner().pod_sandbox_id;
-            println!("✓ Pod created successfully: {}", created_pod_id);
-            created_pod_id
-        }
-        Err(e) => panic!("pod sandbox creation failed: {e}"),
-    };
-
-    // Test pod status query
-    let status_result = test_env.pod_manager.get_pod_state(&pod_id).await;
-    assert!(status_result.is_ok());
-
-    if let Ok(Some(pod_state)) = status_result {
-        assert_eq!(pod_state.id, pod_id);
-        assert_eq!(pod_state.name, pod_name);
-        println!("✓ Pod status verified: {:?}", pod_state.status);
-    }
-
-    // Test pod listing
-    let pods = test_env.pod_manager.list_pods().await.unwrap_or_default();
-    let found_pod = pods.iter().find(|p| p.id == pod_id);
-    if found_pod.is_some() {
-        println!("✓ Pod found in listing");
-    }
-
-    // Cleanup - remove pod
-    let remove_result = test_env.pod_manager.remove_pod(&pod_id).await;
-    if remove_result.is_ok() {
-        println!("✓ Pod removed successfully");
-    }
+    test_env
+        .runtime_service
+        .stop_pod_sandbox(tonic::Request::new(rt::StopPodSandboxRequest {
+            pod_sandbox_id: pod_id.clone(),
+        }))
+        .await
+        .unwrap();
+    test_env
+        .runtime_service
+        .remove_pod_sandbox(tonic::Request::new(rt::RemovePodSandboxRequest {
+            pod_sandbox_id: pod_id,
+        }))
+        .await
+        .unwrap();
+    assert!(test_env.pod_manager.list_pods().await.unwrap().is_empty());
 }
 
 /// E2E test for complete container lifecycle
@@ -473,6 +500,8 @@ async fn setup_test_environment() -> TestEnvironment {
 
     let mut config = Config::default();
     config.runtime.state_dir = state_dir.clone();
+    config.network.cni_config_dir = temp_dir.path().join("cni");
+    config.network.cni_bin_dir = temp_dir.path().join("plugins");
     config.storage.root_dir = temp_dir.path().join("storage");
     config.storage.image_dir = temp_dir.path().join("images");
     config.storage.container_dir = temp_dir.path().join("containers");
@@ -581,4 +610,46 @@ fn pod_config_to_proto(config: &PodConfig) -> nautilus::proto::runtime::v1::PodS
         linux: None,
         windows: None,
     }
+}
+
+#[tokio::test]
+async fn readiness_probes_are_read_only_and_follow_cni_repairs() {
+    use nautilus::proto::runtime::v1 as rt;
+    use std::fs;
+    let env = setup_test_environment().await;
+    let dir = env.temp_dir.path().join("cni");
+    let bin = env.temp_dir.path().join("plugins");
+    fs::create_dir(&bin).unwrap();
+    let ready = || async {
+        let status = env
+            .runtime_service
+            .status(tonic::Request::new(rt::StatusRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        status
+            .conditions
+            .into_iter()
+            .find(|c| c.r#type == "NetworkReady")
+            .unwrap()
+    };
+    for name in ["loopback", "bridge", "host-local"] {
+        let condition = ready().await;
+        assert!(!condition.status && condition.message.contains(name));
+        std::os::unix::fs::symlink("/bin/true", bin.join(name)).unwrap();
+    }
+    assert!(ready().await.status);
+    assert!(!dir.exists());
+    fs::create_dir(&dir).unwrap();
+    let cfg = dir.join("01-first.conflist");
+    fs::write(dir.join("02-next.conf"), r#"{"type":"bridge"}"#).unwrap();
+    for invalid in ["{", r#"{"plugins":[]}"#, r#"{"plugins":[{}]}"#] {
+        fs::write(&cfg, invalid).unwrap();
+        assert!(!ready().await.status);
+        assert!(!dir.join("10-nautilus.conflist").exists());
+    }
+    fs::remove_file(cfg).unwrap();
+    assert!(ready().await.status);
 }

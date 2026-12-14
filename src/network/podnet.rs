@@ -19,6 +19,7 @@ pub struct PodNetInfo {
     pub ip: String,
 }
 
+#[derive(Clone)]
 pub struct PodNet {
     pub(super) config: Arc<Config>,
 }
@@ -32,10 +33,38 @@ impl PodNet {
         PathBuf::from(&self.config.network.netns_dir)
     }
 
-    /// True when CNI plugin binaries exist. Without them we fall back to
-    /// host-network pods rather than failing every RunPodSandbox.
+    /// Probe the selected configuration without allocating a sandbox or
+    /// writing the default conflist. Re-read it so repairs take effect live.
+    pub(crate) async fn check_ready(&self) -> Result<()> {
+        let net = self.clone();
+        tokio::task::spawn_blocking(move || net.validate_chain())
+            .await
+            .map_err(|e| Error::Network(format!("CNI readiness worker: {e}")))?
+    }
+
+    fn validate_chain(&self) -> Result<()> {
+        let (_, _, plugins) = self.read_chain(false, false)?;
+        let check = |plugin: &serde_json::Value| {
+            let name = plugin["type"]
+                .as_str()
+                .filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..")
+                .ok_or_else(|| Error::Network("invalid or missing CNI plugin type".into()))?;
+            crate::core::config::check_executable(&self.config.network.cni_bin_dir.join(name))
+                .map_err(|e| Error::Network(e.to_string()))
+        };
+        for plugin in plugins {
+            check(&plugin)?;
+            if let Some(ipam) = plugin.get("ipam") {
+                if !ipam.is_null() && !ipam.as_object().is_some_and(|v| v.is_empty()) {
+                    check(ipam)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn available(&self) -> bool {
-        Path::new(&self.config.network.cni_bin_dir).is_dir()
+        self.config.network.cni_bin_dir.is_dir()
     }
 
     /// Set up a standalone sandbox. The CRI service persists the reservation
@@ -67,13 +96,7 @@ impl PodNet {
         sysctls: &[(String, String)],
         mapped: bool,
     ) -> Result<Option<PodNetInfo>> {
-        if !self.available() {
-            if mapped {
-                return Err(Error::Network("mapped Pod requires CNI".into()));
-            }
-            tracing::warn!(bin_dir = %self.config.network.cni_bin_dir.display(), "CNI unavailable; using host network");
-            return Ok(None);
-        }
+        self.check_ready().await?;
         let handle = self.create_netns(pod_id, sysctls, mapped).await?;
         Ok(Some(PodNetInfo {
             netns_path: handle.path.to_string_lossy().into_owned(),
@@ -136,7 +159,7 @@ impl PodNet {
     /// Invoke the CNI plugin chain (ADD or DEL) for one pod.
     ///
     /// Config resolution: `*.conflist`/`*.conf`/`*.json` from
-    /// `[network].cni_config_dir`, sorted. When the directory holds no valid
+    /// `[network].cni_config_dir`, sorted. When the directory holds no
     /// configuration we generate a stock loopback+bridge list using the
     /// configured bridge name/subnet/gateway.
     async fn cni_chain(
@@ -268,14 +291,26 @@ impl PodNet {
         &self,
         require_config: bool,
     ) -> Result<(String, String, Vec<serde_json::Value>)> {
+        self.read_chain(require_config, !require_config)
+    }
+
+    fn read_chain(
+        &self,
+        require_config: bool,
+        publish_default: bool,
+    ) -> Result<(String, String, Vec<serde_json::Value>)> {
         use std::fs;
-
-        let dir = PathBuf::from(&self.config.network.cni_config_dir);
-        let _ = fs::create_dir_all(&dir);
-
-        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-            .map_err(|e| Error::Network(format!("readdir {}: {e}", dir.display())))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
+        let dir = &self.config.network.cni_config_dir;
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|e| e.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|e| Error::Network(format!("readdir {}: {e}", dir.display())))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_config => Vec::new(),
+            Err(e) => return Err(Error::Network(format!("readdir {}: {e}", dir.display()))),
+        };
+        let mut files: Vec<PathBuf> = entries
+            .into_iter()
             .filter(|p| {
                 matches!(
                     p.extension().and_then(|e| e.to_str()),
@@ -285,17 +320,11 @@ impl PodNet {
             .collect();
         files.sort();
 
-        for f in files {
-            let config = fs::read_to_string(&f)
-                .map_err(Error::from)
-                .and_then(|text| {
-                    serde_json::from_str::<serde_json::Value>(&text).map_err(Error::from)
-                });
-            let v = match config {
-                Ok(v) => v,
-                Err(e) if require_config => return Err(e),
-                Err(_) => continue,
-            };
+        if let Some(f) = files.first() {
+            let data =
+                fs::read(f).map_err(|e| Error::Network(format!("read {}: {e}", f.display())))?;
+            let v: serde_json::Value = serde_json::from_slice(&data)
+                .map_err(|e| Error::Network(format!("invalid CNI config {}: {e}", f.display())))?;
             let name = v
                 .get("name")
                 .and_then(|n| n.as_str())
@@ -306,10 +335,15 @@ impl PodNet {
                 .and_then(|n| n.as_str())
                 .unwrap_or("1.0.0")
                 .to_owned();
-            let plugins = if let Some(plugins) = v.get("plugins").and_then(|p| p.as_array()) {
-                plugins.clone()
-            } else {
-                vec![v]
+            let plugins = match v.get("plugins") {
+                Some(serde_json::Value::Array(plugins)) if !plugins.is_empty() => plugins.clone(),
+                Some(_) => {
+                    return Err(Error::Network(format!(
+                        "empty or invalid plugin list in {}",
+                        f.display()
+                    )))
+                }
+                None => vec![v],
             };
             return Ok((name, version, plugins));
         }
@@ -321,7 +355,7 @@ impl PodNet {
             )));
         }
 
-        // No usable configuration: generate the default loopback+bridge list.
+        // No configuration files: generate the default loopback+bridge list.
         let conf = serde_json::json!({
             "cniVersion": "1.0.0",
             "name": "nautilus",
@@ -343,9 +377,18 @@ impl PodNet {
                 }
             ]
         });
-        let out = dir.join("10-nautilus.conflist");
-        fs::write(&out, serde_json::to_vec_pretty(&conf).unwrap_or_default())
-            .map_err(|e| Error::Network(format!("write {}: {e}", out.display())))?;
+        if publish_default {
+            // Readers must never see half a file during concurrent first use.
+            fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer_pretty(&mut tmp, &conf)?;
+            if let Err(e) = tmp.persist_noclobber(dir.join("10-nautilus.conflist")) {
+                if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(Error::Network(format!("publish default CNI config: {e}")));
+                }
+                return self.read_chain(true, false);
+            }
+        }
         Ok((
             "nautilus".to_string(),
             "1.0.0".to_string(),

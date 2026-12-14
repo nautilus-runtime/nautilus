@@ -174,7 +174,7 @@ pub struct PodState {
     /// pid mode POD join it by the handle path. None for host-pid pods.
     #[serde(default)]
     pub pidns_holder_pid: Option<i32>,
-    /// Sandbox asked for a privileged pod; containers inherit full caps.
+    /// The sandbox permits containers that explicitly request privilege.
     #[serde(default)]
     pub privileged: bool,
     /// Sandbox runs hostNetwork (namespace_options.network == NODE): no CNI
