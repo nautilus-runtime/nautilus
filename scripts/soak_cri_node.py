@@ -226,6 +226,11 @@ class Node:
     def batch(pool, fn, items):
         jobs = [pool.submit(fn, item) for item in items]
         wait(jobs)
+        # Preserve every failed phase in the wave file before propagating the
+        # first exception. Cleanup runs as a separate batch on the same items.
+        for item, job in zip(items, jobs):
+            if (error := job.exception()) is not None:
+                item.setdefault("errors", {})[fn.__name__] = str(error)[-1500:]
         return [job.result() for job in jobs]
 
     def hold(self, index, until, pool, items, boots):

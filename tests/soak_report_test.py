@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from pathlib import Path
 import sys
@@ -5,7 +6,29 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from soak_cri_node import Node
 import summarize_soak as summary
+
+
+class BatchEvidence(unittest.TestCase):
+    def test_all_failures_survive_cleanup(self):
+        def launch(item):
+            if item["id"] != 1:
+                raise RuntimeError(f"failure {item['id']}")
+
+        def remove(item):
+            if item["id"] == 2:
+                raise RuntimeError("cleanup error")
+
+        items = [dict(id=i) for i in range(3)]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with self.assertRaisesRegex(RuntimeError, "failure 0"):
+                Node.batch(pool, launch, items)
+            with self.assertRaisesRegex(RuntimeError, "cleanup error"):
+                Node.batch(pool, remove, items)
+        self.assertEqual(items[0]["errors"], {"launch": "failure 0"})
+        self.assertNotIn("errors", items[1])
+        self.assertEqual(items[2]["errors"], {"launch": "failure 2", "remove": "cleanup error"})
 
 
 class DwellEvidence(unittest.TestCase):

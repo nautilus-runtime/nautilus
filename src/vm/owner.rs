@@ -15,6 +15,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::process::Command;
@@ -128,6 +129,32 @@ struct Lease {
     marker: PathBuf,
     draft: PathBuf,
     lock: File,
+    slot: i64,
+    outstanding_submissions: AtomicUsize,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A canceled or timed out systemd client can still be submitting a job.
+        // In that case let the kernel release the OFD lock on the last close.
+        if *self.outstanding_submissions.get_mut() != 0 {
+            return;
+        }
+        // An unrelated concurrent fork can hold a copy until exec even with
+        // CLOEXEC. Finish our byte-range operation before the next status read.
+        let mut range: libc::flock = unsafe { std::mem::zeroed() };
+        range.l_type = libc::F_UNLCK as _;
+        range.l_whence = libc::SEEK_SET as _;
+        range.l_start = self.slot;
+        range.l_len = 1;
+        while unsafe { libc::fcntl(self.lock.as_raw_fd(), libc::F_OFD_SETLK, &range) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                tracing::warn!(%error, "VM lease unlock deferred to last close");
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -244,6 +271,8 @@ impl PodVmStore {
             root,
             marker,
             lock,
+            slot,
+            outstanding_submissions: AtomicUsize::new(0),
         }))
     }
 
@@ -569,7 +598,12 @@ impl Lease {
                 Ok(())
             });
         }
-        Self::command(cmd).await
+        // Only a reaped client discharges its submission. A later successful
+        // rollback must not mask a previous client's indeterminate outcome.
+        self.outstanding_submissions.fetch_add(1, Ordering::Relaxed);
+        let output = Self::command(cmd).await?;
+        self.outstanding_submissions.fetch_sub(1, Ordering::Relaxed);
+        Ok(output)
     }
 
     async fn command(mut cmd: Command) -> io::Result<Output> {
@@ -1100,6 +1134,43 @@ mod tests {
         .is_err());
         drop(reader);
         assert!(store.lease(ID, Operation::Remove).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn completed_writer_releases_lease_even_with_inherited_fd() {
+        let work = tempfile::tempdir().unwrap();
+        let store = PodVmStore::new(work.path().join("store"));
+        let writer = store.lease(ID, Operation::Start).await.unwrap().unwrap();
+        let inherited = writer.lock.try_clone().unwrap();
+        assert!(writer
+            .submit(Command::new("/bin/true"))
+            .await
+            .unwrap()
+            .status
+            .success());
+        drop(writer);
+        assert!(store.status(ID).await.unwrap().is_none());
+        drop(inherited);
+    }
+
+    #[tokio::test]
+    async fn canceled_submission_keeps_lease_until_last_inherited_fd_closes() {
+        let work = tempfile::tempdir().unwrap();
+        let store = PodVmStore::new(work.path().join("store"));
+        let writer = store.lease(ID, Operation::Start).await.unwrap().unwrap();
+        let inherited = writer.lock.try_clone().unwrap();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("5");
+        assert!(timeout(Duration::from_millis(25), writer.submit(cmd))
+            .await
+            .is_err());
+        drop(writer);
+        assert_eq!(
+            store.status(ID).await.unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(inherited);
+        assert!(store.status(ID).await.unwrap().is_none());
     }
 
     #[tokio::test]
