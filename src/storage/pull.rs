@@ -7,6 +7,8 @@
 //! anywhere on the host.
 
 pub(crate) mod gc;
+pub(crate) mod hosts;
+use hosts::Transport;
 pub(crate) mod volume;
 
 use crate::core::{Config, Error, Result};
@@ -49,7 +51,16 @@ fn client(reference: &Reference) -> Client {
     // Docker-style default: loopback registries may serve plain HTTP
     // (insecure-registries 127.0.0.0/8). Everything else stays HTTPS-only.
     let registry = reference.registry();
-    let loopback = matches!(registry, "localhost" | "::1") || registry.starts_with("127.");
+    let loopback = registry
+        .parse::<http::uri::Authority>()
+        .is_ok_and(|address| {
+            let host = address.host();
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
     Client::new(ClientConfig {
         protocol: if loopback {
             ClientProtocol::HttpsExcept(vec![registry.to_owned()])
@@ -215,6 +226,17 @@ const MANIFEST_MEDIA_TYPES: &[&str] = &[
     OCI_IMAGE_INDEX_MEDIA_TYPE,
 ];
 
+fn check_descriptor_digest(value: &str) -> Result<()> {
+    if let Some((algorithm, hex)) = value.split_once(':') {
+        if matches!((algorithm, hex.len()), ("sha256", 64) | ("sha512", 128))
+            && hex.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Ok(());
+        }
+    }
+    Err(Error::Image("invalid OCI descriptor digest".into()))
+}
+
 fn verify_digest(bytes: &[u8], expected: &str) -> Result<()> {
     let actual = if expected.starts_with("sha256:") {
         format!("sha256:{:x}", Sha256::digest(bytes))
@@ -242,15 +264,11 @@ fn verify_size(bytes: &[u8], expected: i64) -> Result<()> {
 }
 
 async fn pull_manifest(
-    client: &Client,
+    client: &Transport<'_>,
     reference: &Reference,
-    auth: &RegistryAuth,
     size: Option<i64>,
 ) -> Result<(OciManifest, String)> {
-    let (body, reported_digest) = client
-        .pull_manifest_raw(reference, auth, MANIFEST_MEDIA_TYPES)
-        .await
-        .map_err(|e| Error::Image(format!("pull manifest {reference}: {e}")))?;
+    let (body, reported_digest) = client.manifest(reference).await?;
     if let Some(size) = size {
         verify_size(&body, size)?;
     }
@@ -279,11 +297,10 @@ async fn pull_manifest(
 }
 
 async fn pull_image_manifest(
-    client: &Client,
+    client: &Transport<'_>,
     reference: &Reference,
-    auth: &RegistryAuth,
 ) -> Result<(OciImageManifest, String)> {
-    let (manifest, digest) = pull_manifest(client, reference, auth, None).await?;
+    let (manifest, digest) = pull_manifest(client, reference, None).await?;
     match manifest {
         OciManifest::Image(image) => Ok((image, digest)),
         OciManifest::ImageIndex(index) => {
@@ -292,12 +309,13 @@ async fn pull_image_manifest(
                 .ok_or_else(|| {
                     Error::Image(format!("no image in {reference} matches this node"))
                 })?;
+            check_descriptor_digest(&entry.digest)?;
             let pinned = Reference::with_digest(
                 reference.registry().into(),
                 reference.repository().into(),
                 entry.digest.clone(),
             );
-            match pull_manifest(client, &pinned, auth, Some(entry.size)).await? {
+            match pull_manifest(client, &pinned, Some(entry.size)).await? {
                 (OciManifest::Image(image), digest) => Ok((image, digest)),
                 _ => Err(Error::Image(format!(
                     "expected an image manifest at {pinned}"
@@ -342,14 +360,18 @@ impl CachedImage {
     /// content-addressed cache (streaming download + sha256 verify).
     async fn fetch(
         config: &Config,
-        client: &Client,
+        requested: &str,
         reference: &Reference,
         auth: &RegistryAuth,
         publish_ref: bool,
     ) -> Result<Self> {
-        let (manifest, manifest_digest) = pull_image_manifest(client, reference, auth).await?;
+        let client = Transport::new(config, requested, reference, auth)?;
+        let (manifest, manifest_digest) = pull_image_manifest(&client, reference).await?;
 
         check_size(config, &manifest)?;
+        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+            check_descriptor_digest(&descriptor.digest)?;
+        }
         // Fetch and parse the image configuration object.
         let cfg_desc = &manifest.config;
         let mut cfg_bytes = Vec::new();
@@ -358,10 +380,7 @@ impl CachedImage {
             hasher: Sha256::new(),
             remaining: cfg_desc.size as u64,
         };
-        client
-            .pull_blob(reference, cfg_desc, &mut cfg_writer)
-            .await
-            .map_err(|e| Error::Image(format!("pull image config: {e}")))?;
+        client.blob(reference, cfg_desc, &mut cfg_writer).await?;
         let sha256 = cfg_writer.hasher.finalize();
         verify_size(&cfg_bytes, cfg_desc.size)?;
         verify_digest(&cfg_bytes, &cfg_desc.digest)?;
@@ -384,10 +403,7 @@ impl CachedImage {
                     hasher: Sha256::new(),
                     remaining: desc.size as u64,
                 };
-                client
-                    .pull_blob(reference, desc, &mut hw)
-                    .await
-                    .map_err(|e| Error::Image(format!("pull layer {}: {e}", desc.digest)))?;
+                client.blob(reference, desc, &mut hw).await?;
                 hw.inner
                     .flush()
                     .await
@@ -479,7 +495,7 @@ async fn fetch_for_pull(
         cached.check_limit(config).await?;
         return Ok((reference.whole(), cached));
     }
-    let cached = CachedImage::fetch(config, &client(&reference), &reference, &auth, false).await?;
+    let cached = CachedImage::fetch(config, image_ref, &reference, &auth, false).await?;
     let pinned = Reference::with_digest(
         reference.registry().to_owned(),
         reference.repository().to_owned(),
@@ -649,10 +665,7 @@ pub async fn image_facts(
     let reference = resolve_ref(config, image_ref)?;
     let cached = match load_cached(config, &reference).await {
         Some(c) => c,
-        None => {
-            let c = client(&reference);
-            CachedImage::fetch(config, &c, &reference, &auth, true).await?
-        }
+        None => CachedImage::fetch(config, image_ref, &reference, &auth, true).await?,
     };
     Ok(cached.facts(image_ref))
 }
@@ -804,8 +817,14 @@ async fn prepare_root_inner(
             // Container creation has no CRI AuthConfig; the image is expected
             // to be pulled (with credentials) beforehand — anonymous covers
             // public registries.
-            let c = client(&reference);
-            CachedImage::fetch(config, &c, &reference, &RegistryAuth::Anonymous, true).await?
+            CachedImage::fetch(
+                config,
+                image_ref,
+                &reference,
+                &RegistryAuth::Anonymous,
+                true,
+            )
+            .await?
         }
     };
 

@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-10 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `40306b4`，Linux 格式与严格 Clippy 通过，串行测试 193 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket，完整未过滤。两种驱动的 142 个结果逐项与 NT-07 一致，跳过 5 个可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+另跑 [Registry 专项](../tests/native_registry_hosts.py)。旧版无法使用配置的 HTTPS 路由。新版在两个驱动通过 503 回退、按能力分流、下载缓存凭据隔离、私有 CA 隔离、拒绝不受信令牌服务及清单摘要不符等检查。完整回归另用本地固定摘要镜像，覆盖原有单前缀模式、Pod 权限和网络故障、IPC、强制重启及清场。
+
 ## NT-07 验证
 
 2026-12-14 在 pro6000 两台隔离 VM 测试 `047bb81`。Linux `6.8.0-149-generic`，systemd、cgroup v2、NRI 和用户映射。Linux 格式与严格 Clippy 通过，串行测试 189 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，每台节点两个端点共用同一 socket，完整未过滤。两种驱动的全部用例与 NT-08 逐项一致，跳过 5 项可选基准。

@@ -409,6 +409,34 @@ pub struct RegistryConfig {
     pub default_registry: String,
     pub insecure_registries: Vec<String>,
     pub registry_mirrors: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub hosts: HashMap<String, Vec<RegistryEndpoint>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryEndpoint {
+    pub server: String,
+    pub capabilities: Vec<RegistryCapability>,
+    #[serde(default)]
+    pub auth: RegistryCredentials,
+    pub ca_file: Option<PathBuf>,
+    pub token_server: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryCapability {
+    Resolve,
+    Pull,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryCredentials {
+    #[default]
+    Anonymous,
+    Cri,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,6 +612,7 @@ impl Default for Config {
                 default_registry: "docker.io".to_string(),
                 insecure_registries: vec![],
                 registry_mirrors: vec![],
+                hosts: HashMap::new(),
             },
             auth: AuthConfig {
                 config_file: "/root/.docker/config.json".into(),
@@ -684,6 +713,7 @@ impl Config {
 
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
+        crate::storage::pull::hosts::validate(self)?;
         // Validate runtime configuration
         if self.runtime.max_containers == 0 {
             return Err(crate::core::Error::Config(

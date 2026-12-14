@@ -25,7 +25,28 @@
 | security | OCI 使用 `no_new_privileges` 和 `read_only_root_filesystem` 默认值、`seccomp_profile_path` 和 `seccomp_profile_root`。VM 检查只读根，拒绝不支持的 `seccomp`、`enable_apparmor`、`enable_selinux` 等要求 | `enabled`、`selinux`、`apparmor`、`allow_privileged`、`default_capabilities`、`disabled_syscalls`、`policies_dir`、`audit` 均未提供全局强制策略。特权申请受沙箱和容器两级 CRI 声明约束 |
 | policy | `enabled` 且 `path` 非空时，按 `hooks` 调用。使用 `fail_closed`、`fuel_limit`、`timeout_ms` | — |
 | limits | — | `max_open_files`、`max_processes` 仅校验非零。`max_memory_usage`、`max_cpu_usage` 未接入 |
-| registry、auth、proxy | 凭据由 CRI PullImage 提供 | `default_registry`、`insecure_registries`、`registry_mirrors`、`config_file`、`credential_helpers`、`http_proxy`、`https_proxy`、`no_proxy` |
+| registry、auth、proxy | 按源域配置 `registry.hosts` 端点。凭据由 CRI PullImage 提供 | `default_registry`、`insecure_registries`、`registry_mirrors`、`config_file`、`credential_helpers`、`http_proxy`、`https_proxy`、`no_proxy` |
 | environment、debug | — | `default_env`、`enable_pprof`、`pprof_address`、`enable_debug_api`、`debug_api_address` |
 
 可复核入口包括 [daemon 启动](../src/main.rs)、[后端注册](../src/sandbox/mod.rs)、[原生 OCI](../src/sandbox/runc_backend.rs)、[安全上下文](../src/sandbox/spec.rs)、[VM](../src/sandbox/vm_backend.rs)、[CNI](../src/network/podnet.rs)、[CRI](../src/cri/runtime_service.rs) 和 [Wasm 策略](../src/policy/mod.rs)。本表区分实际调用与仅解析的字段。资源限制的实机验收见 [CRI 记录](CRITEST_RESULTS.md)。
+
+## 按源域配置 Registry
+
+```toml
+[[registry.hosts."registry.example"]]
+server = "https://cache.example"
+capabilities = ["pull"]
+
+[[registry.hosts."registry.example"]]
+server = "https://registry.example"
+capabilities = ["resolve", "pull"]
+auth = "cri"
+ca_file = "/etc/nautilus/registry-ca.pem"
+token_server = "https://auth.example"
+```
+
+按镜像源域名及端口匹配。上述配置只允许源站将标签解析为摘要，按摘要下载清单、配置和层时先试缓存。每组至少包含一个 `pull`，只配置 `pull` 时需按摘要拉取。首次连接出错或返回 404、429、5xx 时按声明顺序尝试下一个具备对应能力的端点。禁止重定向，不隐式追加源站，摘要不符或认证失败时终止。能力划分参考 [containerd registry hosts](https://github.com/containerd/containerd/blob/main/docs/hosts.md)。
+
+端点 URL 只填协议、域名及可选端口。默认为匿名。仅原始 HTTPS 源站可设置 `auth = "cri"`，使用 CRI 用户名和密码或编码的 auth，提供 server_address 时检查其与源域匹配。支持 Basic 和 [Bearer 认证](https://docs.docker.com/reference/api/registry/auth/)，令牌请求仅申请当前仓库的拉取权限。令牌服务默认与端点同源，跨域时须显式指定可信 HTTPS `token_server`，该服务也能收到登录凭据。可用绝对路径的 PEM 文件为单个端点及其令牌服务补充 CA。无需私有 CA 或独立认证服务时省略对应字段。
+
+未配置的域继续使用原拉取路径。`registry.hosts` 与 `storage.registry_mirror` 互斥。旧的全局镜像前缀跨域重写时不传递源站凭据。
