@@ -15,6 +15,8 @@ sudo python3 scripts/verify_cri_node.py --daemon "$DAEMON" --cache "$CACHE" \
 
 脚本验证缓存，启动仅监听回环地址的临时仓库和独立 systemd 服务，检查混合特权、CNI 插件缺失、配置损坏、外部运行时不可用、IPC 隔离、用户映射及重启。随后运行完整 critest，启用 NRI 和用户映射。结果目录保留版本与摘要、专项日志和 Ginkgo JSON。仅当用例数和结果符合[基线](../docs/CRITEST_RESULTS.md)、无工作负载或遗留进程、挂载与命名空间检查通过、测试服务及网桥已清理时才写入 `clean`。失败时保留控制台所示临时目录，检查日志及挂载后销毁测试 VM。
 
+节点回归还会在管道测试中重启服务，在 PTY 测试中强制终止 daemon，并在暂停 daemon 后校验连续日志和离线退出码。可加 `--upgrade-to /absolute/path/to/new/nautilusd`，在第一次管道重启时切换测试目录内的软链接；两份二进制均需支持兼容的 OCI 托管协议。后续完整 critest 使用新版本。另可在空闲专用 VM 上对同一镜像执行 `python3 tests/native_supervisor_cost.py --socket "$SOCKET" --unit "$UNIT" --image "$IMAGE"`，记录 1 和 16 个驻留容器下的 PSS 与线程数。
+
 ## 在隔离节点运行 critest v1.37.0
 
 [`critest_registry.py`](critest_registry.py) 为 Linux/amd64 验收提供只读的本地镜像源。它按[固定清单](critest-images-v1.37.0.txt)解析 22 个引用，对每个索引、平台 manifest、配置和层核对 SHA-256，并核对描述符中的字节数。清单保留同一镜像的多标签、跨仓库引用和原始摘要，适合验证镜像 ID、状态和删除。切换 cri-tools 版本时需重新核对引用和摘要。

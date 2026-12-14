@@ -12,7 +12,7 @@ runc 容器与 WASM 工作负载，生命周期策略用 Wasm 进程内热插拔
 
 | 问题 | 回答 |
 |---|---|
-| 为什么要 Rust? | wasmtime / libcontainer 可进程内嵌入;Go 生态只能靠 shim 子进程拼装 |
+| 为什么要 Rust? | 可直接调用 Wasmtime 和 libcontainer，独立选择工作负载的托管方式 |
 | 为什么不用 containerd/CRI-O? | 单二进制多引擎、默认加固、常驻 <10MB,三者无现成方案同时满足 |
 
 ## 2. 总体架构
@@ -61,7 +61,7 @@ WASI 容器由 daemon 内的 Wasmtime 执行。CRI 先持久化 Running，再放
 |---|---|---|
 | 异步运行时 | tokio 1.x | 全 feature |
 | gRPC | tonic 0.12 + prost 0.13 | UDS 监听 |
-| OCI 容器引擎 | **youki libcontainer 0.8.0** | 默认进程内运行，支持外部 runc 驱动。exec 继承 OCI 安全设置的差异见[依赖说明](../vendor/libcontainer/NAUTILUS.md)。 |
+| OCI 容器引擎 | **youki libcontainer 0.8.0** | 默认在 OCI 托管进程内运行，支持外部 runc 驱动。exec 继承 OCI 安全设置的差异见[依赖说明](../vendor/libcontainer/NAUTILUS.md)。 |
 | WASM | wasmtime 26 + wasmtime-wasi 26 | 沙箱执行 + 策略引擎复用 |
 | 镜像分发 | oci-distribution 0.11(rustls) | 原生拉取,零 docker CLI 依赖 |
 | 流式协议 | spdystream-rs 0.1.2 | remotecommand v4 与 port-forward。原生 OCI 与 VM 均可连接原 init 和调整其 PTY 窗口，VM 的端口转发由 guest 拨号。 |
@@ -130,7 +130,7 @@ pub trait Sandbox: Send + Sync {
 - PodState 记 `runtime_handler`、ContainerState 记 `sandbox_kind`
   (serde default 向后兼容旧状态文件)。
 
-### 4.2 runc 后端(libcontainer 进程内)
+### 4.2 原生 OCI 后端
 
 - 默认 `ContainerBuilder::as_init().build()` + `start/kill/delete`,
   fork 在 `spawn_blocking` 执行;`runtime.runc.driver = "exec"` 回退子进程方案。
@@ -139,8 +139,18 @@ pub trait Sandbox: Send + Sync {
   (cpu shares/quota/period/cpuset/memory,仅写非零约束)。
 - **init stdio** 使用可经 `/proc/self/fd` 重开的 pipe，TTY 容器使用独立 devpts 内的 PTY。阻塞读写线程将输出写入 CRI 日志，并通过有界队列送给 Attach 客户端。
 - 两个驱动都在 create 后、start 前记录 init 的 cgroup 和父级 `oom_kill` 基线。结合自身 `memory.events` 采样和父级回读判断退出码 137 是否为 OOMKilled。外部驱动按 bundle 的 init PID、OCI cgroupsPath 和实际成员关系定位 cgroup v2，拒绝采集其他容器的 scope。
-- 外部驱动在 daemon 启动时启用 Linux child subreaper。runc 分离出的 init 和 exec 进程由 daemon 按 PID 回收。删除 HostPID 工作负载时，其他进程组的子进程也可能被收养。删除后用 pidfd 和所属 cgroup 核对身份，只回收该容器的已退出子进程。
+- 托管进程启用 Linux child subreaper，按 PID 回收 init。外部驱动的 daemon 另行启用 subreaper，按 PID 回收通过它启动的 exec 进程。删除 HostPID 工作负载时，其他进程组的子进程也可能被收养。删除后用 pidfd 和所属 cgroup 核对身份，只回收该容器的已退出子进程。
 - 日志:CRI LogPath 标准落盘(RFC3339 行格式、append、rotate 后 reopen)。
+
+#### Daemon 重启与升级
+
+每次原生 OCI Start 都由 `nautilusd --oci-supervisor` 托管一个 init。复用同一二进制，托管进程不打开 sled、不监听 CRI。daemon 通过私有 socketpair 传入本次启动参数。托管进程持有管道或 PTY、写入 CRI 日志、观察 OOM 和 waitpid，通过有界队列为当前 daemon 提供 Attach。部署需保留 systemd 的 `KillMode=process`。
+
+实例 UUID、节点 boot ID、进程 PID 和启动时钟记录在 bundle 下仅属主管理的 `.supervisor` 目录中。托管进程原子更新 `owner.json`，记录退出状态后自行结束。新 daemon 先核对本次实例、进程身份及 Unix socket 对端凭据，再建立新的转发通道。旧的 SPDY 连接会断开，客户端需重新请求 Attach。离线期间的历史输出可通过 CRI 日志读取。若仅托管进程丢失，确认对应 init 已消失后才以 `SupervisorLost` 和未知退出码 -1 收敛。
+
+参考 [containerd Runtime v2](https://github.com/containerd/containerd/blob/main/docs/runtime-v2.md) 的 shim 生命周期分离和 [Docker live restore](https://docs.docker.com/engine/daemon/live-restore/) 对离线日志管道容量的说明。按容器托管可单独处理退出、回收和故障，代价是每个存活的 init 多一个进程。若规模测试表明此项限制密度，再评估按 Pod 共享托管进程的成本和故障范围。[重启、升级及内存对照](CRITEST_RESULTS.md#nt-07-验证)。
+
+升级前已在旧式 daemon 内启动的容器无法补领已关闭的文件描述符。需要连续日志和重新 Attach 时，在升级后重建这些容器。接管要求同一台运行中的主机、相同驱动、兼容协议和相同状态目录。主机重启、变更驱动和跨节点迁移不在保证范围。
 
 #### 单容器检查点
 
