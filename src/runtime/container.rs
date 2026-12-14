@@ -244,6 +244,9 @@ impl ContainerManager {
             attempt,
         } = request;
         let container_id = StateManager::generate_container_id();
+        let _slot = self
+            .state_manager
+            .reserve_container(&container_id, self._config.runtime.max_containers)?;
         let open_stdin = stdin;
 
         // CRI log convention: the kubelet gives the sandbox a log_directory

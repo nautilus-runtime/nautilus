@@ -268,6 +268,10 @@ impl ImageService for NautilusImageService {
             creds,
             None, // TODO: Implement progress callback
         );
+        let pull_error = |e: crate::core::Error| match e {
+            crate::core::Error::Performance(_) => Status::from(e),
+            other => Status::internal(format!("Failed to pull image: {other}")),
+        };
         let image_id = match budget {
             Some(d) => {
                 let started = std::time::Instant::now();
@@ -291,13 +295,11 @@ impl ImageService for NautilusImageService {
                                 image_spec.image
                             )));
                         }
-                        r.map_err(|e| Status::internal(format!("Failed to pull image: {}", e)))?
+                        r.map_err(pull_error)?
                     }
                 }
             }
-            None => work
-                .await
-                .map_err(|e| Status::internal(format!("Failed to pull image: {}", e)))?,
+            None => work.await.map_err(pull_error)?,
         };
 
         Ok(Response::new(PullImageResponse {
