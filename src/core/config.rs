@@ -134,6 +134,17 @@ fn default_runc_driver() -> String {
     "libcontainer".to_string()
 }
 
+pub(crate) fn check_executable(path: &std::path::Path) -> Result<()> {
+    use nix::unistd::{access, AccessFlags};
+    if !path.is_file() || access(path, AccessFlags::X_OK).is_err() {
+        return Err(crate::core::Error::Config(format!(
+            "missing or non-executable program {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 impl Default for RuncConfig {
     fn default() -> Self {
         Self {
