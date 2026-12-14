@@ -4,6 +4,21 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-17 原生 CDI 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `e2e7be8`。Linux 格式与严格 Clippy 通过，串行测试 205 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与NT-16逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[原生专项](../tests/native_cdi.py) 在旧版双驱动上复现未找到的设备仍创建成功。新版两种驱动均验证 JSON/YAML 选择、公共环境被设备值覆盖、附加组、只读标记文件、允许的钩子只执行一次。用 /dev/fuse 和 /dev/loop-control 实测已分配的设备可打开，未分配的同号设备即使创建节点也无法打开。未申请的容器同样受限。缺失、重复或冲突的名称、损坏或可写的规范、未知钩子以及设备号不匹配均拒绝，未残留容器目录。
+
+[kubelet 调度专项](../tests/kubelet_cdi_acceptance.py) 使用 k3s v1.37.2+k3s1 控制面、kubelet v1.37.2 和[测试设备插件](../tests/fixtures/cdi-plugin/main.go)。第一个 Pod 请求唯一资源并在容器内打开设备。第二个 Pod 等待调度且原因为该资源不足。释放后第二个 Pod 就绪。两台节点均通过。初次测试过早停止 kubelet，手动卸载遗留的测试投射卷。调整测试生命周期后重跑，验证无容器、命名空间、运行时记录、测试卷或 kubelet 挂载残留。
+
+另在 pro6000 宿主 5.15 内核只读运行 `--doctor`。NVIDIA Toolkit 1.20.0 生成的 /run/cdi/nvidia.yaml 在允许 nvidia-cdi-hook 后通过 CDI 子检查，禁止钩子时出现 `cdi.specs`。样例配置的 CNI 目录在两种情况下均未通过检查。未使用宿主 GPU。两台 6.8 节点没有 NVIDIA 设备，真实 GPU 调度与模型推理仍待验收。
+
 ## NT-16 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，测试 `6081275`。Linux 格式与严格 Clippy 通过，串行测试 203 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与NT-15逐项一致，跳过 5 项可选基准。
