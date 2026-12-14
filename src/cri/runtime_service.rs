@@ -1302,6 +1302,19 @@ impl NautilusRuntimeService {
         if pod.runtime_handler == "vm" {
             validate_vm_container(&config).map_err(|(code, msg)| Status::new(code, msg))?;
         }
+        if !config.cdi_devices.is_empty() {
+            if self.sandbox_registry.canonical(&pod.runtime_handler) != "runc"
+                || pod.userns.is_some()
+                || !config.devices.is_empty()
+            {
+                return Err(Status::unimplemented(
+                    "CDI requires native OCI without user mappings or legacy devices",
+                ));
+            }
+            if self._config.cdi.is_none() {
+                return Err(Status::failed_precondition("CDI is disabled on this node"));
+            }
+        }
         if pod.userns.is_some() && !config.devices.is_empty() {
             return Err(Status::unimplemented(
                 "mapped Pods do not support host devices",
@@ -1418,6 +1431,7 @@ impl NautilusRuntimeService {
             .as_ref()
             .and_then(|l| l.security_context.as_ref())
             .map(|sc| crate::sandbox::ContainerSecurity {
+                cdi_devices: Vec::new(),
                 no_new_privs: sc.no_new_privs,
                 readonly_rootfs: sc.readonly_rootfs,
                 seccomp_profile_path: {
@@ -1618,6 +1632,10 @@ impl NautilusRuntimeService {
                     ..Default::default()
                 });
             }
+        }
+
+        if let Some(sec) = &mut security {
+            sec.cdi_devices = config.cdi_devices.into_iter().map(|d| d.name).collect();
         }
 
         // CRI envs → key/value map; backends merge them over image config env.
@@ -2667,6 +2685,15 @@ impl RuntimeService for NautilusRuntimeService {
             let before = lookup().await?;
             let guard = self.pod_manager.operation_guard(&before.pod_id).await;
             let container = lookup().await?;
+            if container
+                .security
+                .as_ref()
+                .is_some_and(|s| !s.cdi_devices.is_empty())
+            {
+                return Err(Status::unimplemented(
+                    "checkpoint of CDI devices is unsupported",
+                ));
+            }
             if self
                 .pod_manager
                 .get_pod_state(&before.pod_id)

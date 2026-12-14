@@ -131,6 +131,11 @@ disabled_syscalls = [
     "swapoff"
 ]
 
+# Optional native CDI 0.7.0. Use trusted root-owned paths without symlinks.
+# [cdi]
+# spec_dirs = ["/run/cdi"]
+# allowed_hooks = ["/usr/bin/nvidia-cdi-hook"]
+
 [metrics]
 # 省略 listen 时禁用。仅允许回环地址，GET /metrics 返回 Prometheus 指标。
 # listen = "127.0.0.1:9323"

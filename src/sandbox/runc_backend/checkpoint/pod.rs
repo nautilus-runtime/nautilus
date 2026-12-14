@@ -342,9 +342,11 @@ impl RuncBackend {
                 || c.open_stdin
                 || c.tty
                 || c.image_id.is_empty()
-                || c.security.as_ref().is_some_and(|s| s.privileged)
+                || c.security
+                    .as_ref()
+                    .is_some_and(|s| s.privileged || !s.cdi_devices.is_empty())
             {
-                return Err(invalid("checkpoint requires non-privileged OCI containers without volumes, stdin or tty"));
+                return Err(invalid("checkpoint requires non-privileged OCI containers without CDI devices, volumes, stdin or tty"));
             }
             let pid = c
                 .pid

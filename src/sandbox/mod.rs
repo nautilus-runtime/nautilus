@@ -6,6 +6,7 @@
 //!   * `runc` – real OCI containers via the runc CLI (libcontainer migration follows)
 //!   * `wasi` – WASM workloads executed in-process by wasmtime
 
+pub(crate) mod cdi;
 pub(crate) mod init_io;
 pub mod runc_backend;
 pub mod spec;
@@ -67,6 +68,8 @@ pub struct ResourceLimits {
 /// `None`/false fields fall back to daemon-level `[security]` defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContainerSecurity {
+    #[serde(default)]
+    pub cdi_devices: Vec<String>,
     pub no_new_privs: bool,
     pub readonly_rootfs: bool,
     /// Path to an OCI seccomp profiles JSON (per-request override).

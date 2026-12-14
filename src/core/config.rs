@@ -14,6 +14,7 @@ pub struct Config {
     #[serde(default)]
     pub metrics: MetricsConfig,
     pub tracing: Option<TracingConfig>,
+    pub cdi: Option<CdiConfig>,
     pub environment: EnvironmentConfig,
     pub proxy: ProxyConfig,
     pub registry: RegistryConfig,
@@ -22,6 +23,14 @@ pub struct Config {
     /// In-process Wasm policy engine (P1b). Optional; zero cost when disabled.
     #[serde(default = "PolicyConfig::default")]
     pub policy: PolicyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CdiConfig {
+    pub spec_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub allowed_hooks: Vec<PathBuf>,
 }
 
 /// In-process Wasm policy engine configuration.
@@ -618,6 +627,7 @@ impl Default for Config {
             security: SecurityConfig::default(),
             metrics: MetricsConfig::default(),
             tracing: None,
+            cdi: None,
             debug: DebugConfig {
                 enable_pprof: false,
                 pprof_address: "localhost:6060".to_string(),
@@ -760,6 +770,22 @@ impl Config {
                     "metrics.listen requires a loopback address and a non-zero port".into(),
                 ),
             ));
+        }
+        if let Some(cdi) = &self.cdi {
+            if cdi.spec_dirs.is_empty()
+                || cdi
+                    .spec_dirs
+                    .iter()
+                    .chain(&cdi.allowed_hooks)
+                    .any(|p| !p.is_absolute())
+            {
+                return Err((
+                    "cdi",
+                    crate::core::Error::Config(
+                        "CDI requires spec directories and absolute paths".into(),
+                    ),
+                ));
+            }
         }
         crate::telemetry::validate(self.tracing.as_ref()).map_err(|e| ("tracing", e))?;
         crate::storage::pull::hosts::validate(self).map_err(|e| ("registry.hosts", e))?;
