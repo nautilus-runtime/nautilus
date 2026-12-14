@@ -257,10 +257,11 @@ VM 和 WASI 不接受镜像卷。
 - Go 客户端 SPDY 请求流不带 `:path` 伪头 → 用 parse_upgrade_request +
   Connection::serve 自行拼装解析路径
 - 退出码走 error 流 metav1.Status JSON(空 EOF = 成功);v1 portforward 纯字节中继
-- 两个原生驱动的 `SandboxBackend::exec_stream` 使用独立管道传递 stdin、stdout 和 stderr。外部驱动通过 `runc exec --detach --pid-file` 取得容器内命令对应的宿主 PID。断连时关闭退出结果接收端，负责 waitpid 的工作线程只向仍未回收的子进程发出 SIGKILL。外部 ExecSync 同样在超时后终止并回收该命令。
+- 两个原生驱动的非终端 Exec 使用独立管道传递 stdin、stdout 和 stderr。外部驱动通过 `runc exec --detach --pid-file` 取得容器内命令对应的宿主 PID。断连时关闭退出结果接收端，负责 waitpid 的工作线程只向仍未回收的子进程发出 SIGKILL。外部 ExecSync 同样在超时后终止并回收该命令。
 
 - 原生 OCI Attach 的 token 绑定现有 init 实例。首个输出客户端最多回读每个通道最早的 16 KiB，随后接收实时输出。stdin 同时由一个客户端使用。断开连接释放其写入权，`stdinOnce` 同时关闭 pipe 写端或向 canonical PTY 发送 EOF 字符。
-- 原生 OCI Attach 要求 init 由当前 daemon 启动。两个驱动均支持非终端 Attach，init PTY 仍要求 libcontainer。原生 Exec 单独使用 tenant 进程，仍使用非终端 stdio。
+- 原生 OCI Attach 要求 init 由当前 daemon 启动。两个驱动均支持管道和终端 Attach。libcontainer 的 Exec 仍使用管道。
+- 外部 runc 为终端 init 和每次终端 Exec 分别创建 PTY。daemon 在权限为 0700 的临时目录内监听一次性 Unix socket，通过 `--console-socket` 接收一个 PTY 主端，校验描述符类型并设置 close-on-exec。init 的主端由原有 Attach 和日志通道管理，断开后仍可重连。Exec 的主端只属于该次命令。两者均合并 stdout 和 stderr，按客户端发送的宽高调整窗口。
 - WASI Preview 1 Attach 连接当前执行实例的异步管道。启用 stdin 后，模块可在连接前等待输入，`stdinOnce` 在客户端结束输入时交付 EOF。Attach 分开转发 stdout 和 stderr，并保留本地模块的原始日志及 OCI 打包模块的 CRI 日志格式。Stop 可以取消正在等待输入的任务。
 
 ### 4.7 安全
@@ -273,9 +274,9 @@ VM 和 WASI 不接受镜像卷。
 - 原生 OCI 与 VM 在准备工作负载时解析用户身份。`Merge` 合并镜像中该 UID 对应账号的组和 CRI 指定的组，
   `Strict` 只使用请求的附加组。初始身份随容器保存，`ContainerStatus.user.linux` 的组列表含主 GID，
   旧记录不推测身份。WASI 没有 Linux 容器进程，拒绝 `Strict` 请求。
-- 默认 libcontainer 驱动在分离的挂载副本上探测递归只读能力。探测通过后，原生 handler 接受
+- 两个原生驱动都在分离的挂载副本上探测内核递归只读能力。外部驱动还要求配置的 `runc features` 在 `mountOptions` 中明确列出 `rro`。首次探测结果随服务实例缓存，启动包含递归只读主机卷的容器前再次核对外部运行时，避免替换二进制后丢失保护。探测通过后，原生 handler 接受
   `readonly=true` 且私有传播的递归只读主机卷，使用 OCI `rbind` 和 `rro` 覆盖已有子挂载。
-  普通只读卷仍允许原有的可写子挂载。外部 runc、VM 和 WASI 不声明递归只读能力。
+  普通只读卷仍允许原有的可写子挂载。VM 和 WASI 不声明递归只读能力。
 - 当前不声明用户命名空间支持。允许省略配置或使用无映射的 `NODE`。显式 `POD` 用户命名空间、
   UID/GID 映射挂载以及非法模式在分配资源前返回错误，防止沿用节点身份。
 - 原生 OCI capability 名统一使用 `CAP_` 前缀。按请求从所有已有集合移除指定权限，

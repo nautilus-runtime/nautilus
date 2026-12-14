@@ -15,6 +15,7 @@ import time
 import uuid
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--exec-tty', action='store_true', help='also verify external runc terminal Exec')
 parser.add_argument('--node', required=True)
 parser.add_argument('--socket', required=True, help='CRI endpoint used by kubelet')
 parser.add_argument('--image', default='registry.k8s.io/e2e-test-images/busybox:1.29-2')
@@ -39,10 +40,13 @@ def create(name, code, tty, once):
     call([*k, 'wait', '--for=condition=Ready', '--timeout=85s', 'pod/' + name])
 
 class TerminalAttach:
+    def __init__(self, command=None):
+        self.command = command or ['attach', '-it', 'term']
+
     def __enter__(self):
         self.master, slave = pty.openpty()
         self.resize(24, 80)
-        self.client = subprocess.Popen([*k, 'attach', '-it', 'term'], stdin=slave, stdout=slave, stderr=slave)
+        self.client = subprocess.Popen([*k, *self.command], stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         self.out = b''
         return self
@@ -103,6 +107,22 @@ done''', True, False)
     phase = call([*k, 'get', 'pod', 'term', '-o', 'jsonpath={.status.phase}'])
     assert phase == b'Running', phase
     time.sleep(0.5)
+    if args.exec_tty:
+        script = r'''test -t 0 && test -t 1 && test -t 2 || exit 1
+trap 'echo exec-sigint; exit 43' INT
+echo exec-ready >&2
+while IFS= read -r line; do
+    echo "exec=$line size=$(stty size)"
+done'''
+        with TerminalAttach(['exec', '-it', 'term', '--', 'sh', '-c', script]) as client:
+            client.expect(b'exec-ready')
+            client.expect(b'exec=first size=24 80', repeat=b'first\n')
+            client.resize(31, 109)
+            client.expect(b'exec=second size=31 109', repeat=b'second\n')
+            client.send(b'\x03')
+            client.expect(b'exec-sigint')
+            assert client.client.wait(timeout=8) == 43, client.out
+        print('exec terminal, merged stderr, resize, Ctrl-C and exit 43', flush=True)
     with TerminalAttach() as second:
         second.expect(b'init=1 input=reattached size=24 80', repeat=b'reattached\n')
         second.send(b'\x03')
