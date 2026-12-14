@@ -234,6 +234,7 @@ fn privileged_removes_apparmor_profile() {
         host_network: false,
         host_pid: false,
         host_ipc: false,
+        private_ipc: false,
         share_pod_pid: false,
     };
     apply_security(&mut spec, Some(&sec), &defaults());

@@ -1,4 +1,5 @@
 pub mod container;
+pub(crate) mod ipc;
 pub mod pod;
 
 pub use container::ContainerManager;

@@ -100,6 +100,22 @@ def main():
             rpc("CheckpointPod", expected=3, **{**checkpoint, "container_ids": ids * 2})
             rpc("CheckpointPod", expected=3, options={"unknown": "1"}, **checkpoint)
             assert not list(root.iterdir())
+            rpc("CheckpointPod", expected=9, **{**checkpoint, "container_ids": ids[:1]})
+            shared = Path("/run/nautilus/shm") / old / "value"
+            shared.write_text("keep")
+            try:
+                rpc("CheckpointPod", expected=9, **checkpoint)
+                assert shared.read_text() == "keep"
+            finally:
+                shared.unlink()
+            handle = Path("/run/nautilus/ipcns") / old
+            ns = ["nsenter", f"--ipc={handle}", "--"]
+            segment = subprocess.check_output(ns + ["ipcmk", "-M", "4096"], text=True).split()[-1]
+            try:
+                rpc("CheckpointPod", expected=9, **checkpoint)
+            finally:
+                subprocess.run(ns + ["ipcrm", "-m", segment], check=True)
+            assert not list(root.iterdir())
             if args.fault_dir:
                 signal = args.fault_dir / "fault-group"
                 observed = args.fault_dir / "frozen-group"
@@ -186,6 +202,10 @@ def main():
                 assert (args.containers / cid / "rootfs/tmp/boots").read_text() == "boot\n"
                 state = json.loads(subprocess.check_output([args.runc, "state", cid]))
                 assert state["status"] == "running"
+                restored = Path("/proc") / str(state["pid"]) / "ns/ipc"
+                assert restored.samefile(Path("/run/nautilus/ipcns") / target)
+                assert not restored.samefile(handle)
+                assert (restored.parent.parent / "root/dev/shm").samefile(Path("/run/nautilus/shm") / target)
                 print(name, "CREATED", marks[name], "RUNNING", tick(cid), "PID", state["pid"])
             assert digest() == saved
     finally:

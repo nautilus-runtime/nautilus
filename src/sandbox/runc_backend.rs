@@ -861,8 +861,7 @@ impl RuncBackend {
             }
         }
         if !host_ipc {
-            // Fresh IPC namespace by default; replaced by the pod's dedicated
-            // one when its sysctls created it (see run_pod_sandbox).
+            // Private IPC unless the Pod supplies its namespace below.
             namespaces.push(serde_json::json!({"type": "ipc"}));
         }
         namespaces.push(serde_json::json!({"type": "uts"}));
@@ -1043,6 +1042,15 @@ impl RuncBackend {
         if volumes.iter().any(|v| v.propagation == "rshared") {
             spec["linux"]["rootfsPropagation"] = serde_json::json!("rshared");
         }
+        if volumes
+            .iter()
+            .any(|v| Path::new(&v.container_path) == Path::new("/dev/shm"))
+        {
+            spec["mounts"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|m| m["destination"] != "/dev/shm");
+        }
         // CRI host paths and private image volumes.
         for (index, v) in volumes.iter().enumerate() {
             // Propagation requires the HOST side of a bind to carry the shared
@@ -1066,6 +1074,13 @@ impl RuncBackend {
                 // Host paths need rbind to include kubelet-created submounts.
                 vec!["rbind".into(), if v.readonly { "ro" } else { "rw" }.into()]
             };
+            if v.container_path == "/dev/shm" && v.host_path.starts_with(crate::runtime::ipc::ROOT)
+            {
+                options.push("noexec".to_owned());
+                if user_ns.is_none() {
+                    options.extend(["nosuid".to_owned(), "nodev".to_owned()]);
+                }
+            }
             let source = if user_ns.is_some() {
                 options.extend(["nosuid".to_owned(), "nodev".to_owned()]);
                 super::userns::volume_path(index)

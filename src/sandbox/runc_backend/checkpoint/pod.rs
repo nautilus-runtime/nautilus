@@ -123,7 +123,7 @@ fn hash_copy(mut src: File, mut dst: impl Write, cancel: &CancellationToken) -> 
 
 // The target supplies a new namespace path, cgroup parent and resource limits.
 // All other effective OCI settings must match, including process credentials.
-fn identity(bundle: &Path) -> Result<serde_json::Value> {
+fn identity(bundle: &Path, pod_id: &str) -> Result<serde_json::Value> {
     let mut spec: serde_json::Value =
         serde_json::from_reader(File::open(bundle.join("config.json"))?)?;
     let linux = spec["linux"]
@@ -135,6 +135,7 @@ fn identity(bundle: &Path) -> Result<serde_json::Value> {
         .get_mut("namespaces")
         .and_then(|v| v.as_array_mut())
         .ok_or_else(|| invalid("missing namespaces"))?;
+    let mut shared = None;
     for ty in ["pid", "ipc", "network"] {
         let ns = namespaces
             .iter_mut()
@@ -145,16 +146,76 @@ fn identity(bundle: &Path) -> Result<serde_json::Value> {
                 return Err(invalid("a managed Pod network is required"));
             }
             ns["path"] = serde_json::Value::Null;
+        } else if ty == "ipc" && ns.get("path").is_some() {
+            let path = Path::new(ns["path"].as_str().unwrap_or_default());
+            if path != crate::network::podnet::ipcns_dir().join(pod_id) {
+                return Err(invalid("unmanaged Pod IPC namespace"));
+            }
+            shared = Some(crate::runtime::ipc::path(pod_id));
+            ns["path"] = serde_json::Value::Null;
         } else if ns.get("path").is_some() {
-            return Err(invalid(
-                "shared PID or IPC namespaces cannot be checkpointed",
-            ));
+            return Err(invalid("shared PID namespaces cannot be checkpointed"));
         }
+    }
+    if let Some(source) = shared {
+        let mount = spec["mounts"]
+            .as_array_mut()
+            .and_then(|all| all.iter_mut().find(|m| m["destination"] == "/dev/shm"))
+            .ok_or_else(|| invalid("missing Pod shm"))?;
+        if mount["type"] != "bind" || mount["source"].as_str() != source.to_str() {
+            return Err(invalid("unmanaged Pod shm"));
+        }
+        mount["source"] = serde_json::Value::Null;
     }
     if let Some(env) = spec["process"]["env"].as_array_mut() {
         env.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     }
     Ok(spec)
+}
+
+// runc joins the target IPC namespace on restore. Its per-process dumps
+// cannot reconstruct a common set of objects between independent restores.
+fn check_empty_ipc(id: &str, shm: &Path, stage: &Path) -> Result<()> {
+    use nix::mount::{mount, MsFlags};
+    use nix::sched::{setns, CloneFlags};
+    use std::io;
+    // Count allocated inodes too. An unlinked file can still be mapped.
+    let stat = nix::sys::statvfs::statvfs(shm).map_err(io::Error::from)?;
+    if stat.files().checked_sub(stat.files_free()) != Some(1) || fs::read_dir(shm)?.next().is_some()
+    {
+        return Err(Error::Precondition("Pod shared memory is in use".into()));
+    }
+    // Only the scoped thread joins the IPC namespace. Mount its message
+    // queues in a private view so no mount reaches the daemon or host.
+    let view = tempfile::tempdir_in(stage)?;
+    let ns = File::open(crate::network::podnet::ipcns_dir().join(id))?;
+    let empty = std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> io::Result<bool> {
+                crate::storage::snapshot::private_namespace()?;
+                setns(&ns, CloneFlags::CLONE_NEWIPC)?;
+                for table in ["shm", "msg", "sem"] {
+                    let data = fs::read_to_string(format!("/proc/sysvipc/{table}"))?;
+                    if data.lines().count() != 1 {
+                        return Ok(false);
+                    }
+                }
+                mount(
+                    Some("mqueue"),
+                    view.path(),
+                    Some("mqueue"),
+                    MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                    None::<&str>,
+                )?;
+                Ok(fs::read_dir(view.path())?.next().is_none())
+            })
+            .join()
+    })
+    .map_err(|_| Error::Runtime("IPC inspection worker panicked".into()))??;
+    if !empty {
+        return Err(Error::Precondition("Pod IPC objects are in use".into()));
+    }
+    Ok(())
 }
 
 // Pin each cgroup before freezing any task. On every return path (including
@@ -259,6 +320,7 @@ impl RuncBackend {
     pub(crate) fn capture_group(
         &self,
         containers: Vec<ContainerState>,
+        shared_pod: Option<&str>,
         output: &Path,
         cancel: &CancellationToken,
     ) -> Result<TempDir> {
@@ -297,7 +359,7 @@ impl RuncBackend {
             entries.push(Entry {
                 name: c.name.clone(),
                 image_id: c.image_id.clone(),
-                spec: identity(&bundle)?,
+                spec: identity(&bundle, &c.pod_id)?,
                 digest: [0; 32],
             });
             let control = freezer(&c.id, pid)?;
@@ -312,6 +374,9 @@ impl RuncBackend {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(output)?;
         frozen.freeze_all(cancel)?;
+        if let Some(id) = shared_pod {
+            check_empty_ipc(id, &crate::runtime::ipc::path(id), stage.path())?;
+        }
         for (i, c) in containers.iter().enumerate() {
             let work = tempfile::tempdir_in(stage.path())?;
             let images = work.path().join("checkpoint");
@@ -407,7 +472,7 @@ impl RestoreSet {
             .ok_or_else(|| invalid("container absent from checkpoint"))?;
         let bundle = backend.bundle_dir(&c.id);
         if entry.image_id != c.image_id
-            || entry.spec != identity(&bundle)?
+            || entry.spec != identity(&bundle, &c.pod_id)?
             || !c.volumes.is_empty()
             || c.open_stdin
             || c.tty
@@ -539,7 +604,7 @@ mod tests {
         });
         let load = |spec: &serde_json::Value| {
             fs::write(dir.path().join("config.json"), spec.to_string()).unwrap();
-            identity(dir.path())
+            identity(dir.path(), "test")
         };
         let source = load(&spec).unwrap();
         spec["linux"]["namespaces"][2]["path"] = json!("/net/new");
@@ -556,6 +621,17 @@ mod tests {
             *changed.pointer_mut(path).unwrap() = value;
             assert_ne!(source, load(&changed).unwrap());
         }
+        spec["linux"]["namespaces"][1]["path"] = json!("/unmanaged");
+        assert!(load(&spec).is_err());
+        spec["linux"]["namespaces"][1]["path"] = json!("/run/nautilus/ipcns/test");
+        assert!(load(&spec).is_err());
+        spec["mounts"] =
+            json!([{"type":"bind", "source":"/run/nautilus/shm/other", "destination":"/dev/shm"}]);
+        assert!(load(&spec).is_err());
+        spec["mounts"][0]["source"] = json!("/run/nautilus/shm/test");
+        let shared = load(&spec).unwrap();
+        assert_ne!(source, shared);
+        assert_eq!(shared["mounts"][0]["source"], serde_json::Value::Null);
         spec["linux"]["namespaces"][0]["path"] = json!("/shared");
         assert!(load(&spec).is_err());
     }

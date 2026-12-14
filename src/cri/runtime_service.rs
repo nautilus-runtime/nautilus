@@ -95,7 +95,11 @@ fn pod_status(pod: PodState, state: PodSandboxState) -> PodSandboxStatus {
         Some(NamespaceOption {
             network: mode(pod.host_network),
             pid: mode(pod.host_pid),
-            ipc: mode(pod.host_ipc),
+            ipc: if pod.ipc == crate::core::state::NativeIpc::Container {
+                NamespaceMode::Container as i32
+            } else {
+                mode(pod.host_ipc)
+            },
             userns_options: pod.userns.map(|ids| UserNamespace {
                 mode: NamespaceMode::Pod as i32,
                 uids: vec![mapping(ids)],
@@ -669,6 +673,7 @@ impl NautilusRuntimeService {
             self.pod_manager.set_pod_pidns(pod_id, None).await?;
         }
         if ipc_pid.is_some() {
+            crate::runtime::ipc::remove(pod_id)?;
             crate::network::podnet::destroy_pod_ipcns(pod_id, ipc_pid).await?;
             self.pod_manager.set_pod_ipc(pod_id, None).await?;
         }
@@ -944,7 +949,18 @@ impl NautilusRuntimeService {
             .and_then(|sc| sc.namespace_options.as_ref());
         let pod_host_network = pod_ns.is_some_and(|n| n.network() as i32 == node_mode);
         let pod_host_pid = pod_ns.is_some_and(|n| n.pid() as i32 == node_mode);
+        use crate::core::state::NativeIpc;
         let pod_host_ipc = pod_ns.is_some_and(|n| n.ipc() as i32 == node_mode);
+        let ipc = if handler == "runc" {
+            match NamespaceMode::try_from(pod_ns.map_or(0, |n| n.ipc)) {
+                Ok(NamespaceMode::Container) => NativeIpc::Container,
+                Ok(NamespaceMode::Pod) => NativeIpc::Pod,
+                Ok(NamespaceMode::Node) => NativeIpc::Node,
+                _ => return Err(Status::invalid_argument("unsupported Pod IPC mode")),
+            }
+        } else {
+            NativeIpc::Legacy
+        };
 
         let dns = config.dns_config.as_ref();
         let pod_id = self
@@ -978,6 +994,7 @@ impl NautilusRuntimeService {
                 host_network: pod_host_network,
                 host_pid: pod_host_pid,
                 host_ipc: pod_host_ipc,
+                ipc,
                 cgroup_parent: config
                     .linux
                     .as_ref()
@@ -1074,7 +1091,10 @@ impl NautilusRuntimeService {
                         .await
                         .map_err(Status::from)?;
                 }
-                if userns.is_some() || !ipc_scoped.is_empty() {
+                if ipc != NativeIpc::Pod && !ipc_scoped.is_empty() {
+                    return Err(Status::invalid_argument("IPC sysctls require Pod IPC"));
+                }
+                if ipc == NativeIpc::Pod {
                     ipc_pid = Some(
                         crate::network::podnet::create_pod_ipcns(
                             &pod_id,
@@ -1088,6 +1108,7 @@ impl NautilusRuntimeService {
                         .set_pod_ipc(&pod_id, ipc_pid)
                         .await
                         .map_err(Status::from)?;
+                    crate::runtime::ipc::create(&pod_id)?;
                 }
                 if !pod_host_pid {
                     pause_pid = Some(
@@ -1451,8 +1472,36 @@ impl NautilusRuntimeService {
                     .as_ref()
                     .map(|n| n.ipc() == crate::proto::runtime::v1::NamespaceMode::Node)
                     .unwrap_or(false),
+                private_ipc: sc
+                    .namespace_options
+                    .as_ref()
+                    .is_some_and(|n| n.ipc() == NamespaceMode::Container),
                 share_pod_pid: false, // resolved after the parse (mode defaults)
             });
+
+        if pod.runtime_handler == "runc" {
+            if let Some(ns) = config
+                .linux
+                .as_ref()
+                .and_then(|l| l.security_context.as_ref())
+                .and_then(|s| s.namespace_options.as_ref())
+            {
+                match NamespaceMode::try_from(ns.ipc) {
+                    Ok(NamespaceMode::Node) if !pod.host_ipc => {
+                        return Err(Status::permission_denied("sandbox does not allow host IPC"))
+                    }
+                    Ok(NamespaceMode::Container) if pod.host_ipc => {
+                        return Err(Status::invalid_argument(
+                            "private IPC conflicts with host IPC",
+                        ))
+                    }
+                    Ok(NamespaceMode::Target) | Err(_) => {
+                        return Err(Status::invalid_argument("unsupported container IPC mode"))
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // A sandbox permits privileged containers. Only the individual
         // container's security context can request those privileges.

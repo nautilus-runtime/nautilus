@@ -458,13 +458,9 @@ impl ContainerManager {
                     }
                     spec.user_ns = Some((crate::sandbox::userns::path(&pod.id), range));
                 }
+                super::ipc::join(&mut spec, &pod)?;
                 spec.network_ns = pod.network_namespace;
                 spec.cgroup_parent = pod.cgroup_parent;
-                // Dedicated pod IPC ns exists only when its sysctls needed one.
-                let h = crate::network::podnet::ipcns_dir().join(&state.pod_id);
-                if h.exists() {
-                    spec.ipc_ns = Some(h.to_string_lossy().to_string());
-                }
                 if !pod.hostname.is_empty() {
                     spec.hostname = Some(pod.hostname.clone());
                 }
