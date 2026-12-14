@@ -16,7 +16,7 @@ pub(crate) async fn prepare(
     let mut roots = HashMap::new();
     for (slot, volume) in volumes.iter_mut().enumerate() {
         let Some(image) = &volume.image else { continue };
-        let root = match roots.entry(&image.image_id) {
+        let root = match roots.entry(&image.manifest) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let reference = resolve_ref(config, &image.manifest)?;
@@ -31,6 +31,7 @@ pub(crate) async fn prepare(
                             image.image_id
                         ))
                     })?;
+                super::signature::admit(config, &image.manifest, &cached.manifest_digest).await?;
                 cached.check_limit(config).await?;
                 let root = bundle.join(format!("image-volume-{slot}"));
                 let image_dir = config.storage.image_dir.clone();

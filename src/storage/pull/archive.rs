@@ -28,7 +28,7 @@ fn append(out: &mut tar::Builder<File>, name: &str, size: u64, input: impl Read)
     Ok(())
 }
 
-fn check_layer(mut input: impl Read, desc: &OciDescriptor) -> Result<()> {
+pub(super) fn check_layer(mut input: impl Read, desc: &OciDescriptor) -> Result<()> {
     let mut hasher = Sha256::new();
     let size = std::io::copy(&mut input, &mut hasher)?;
     if size != desc.size as u64 || format!("sha256:{:x}", hasher.finalize()) != desc.digest {
@@ -285,16 +285,18 @@ impl Layout {
 pub(in crate::storage) async fn stage(
     lease: ContentLease,
     config: Arc<Config>,
-    requested: &str,
+    image_ref: &str,
     file: File,
 ) -> Result<(String, Option<StagedTree>)> {
-    let reference = parse_ref(requested)?;
+    let reference = resolve_ref(&config, image_ref)?;
+    let image_ref = image_ref.to_owned();
     let cfg = config.clone();
     let guard = lease.clone();
     let (digest, json) = tokio::task::spawn_blocking(move || -> Result<_> {
         let _guard = guard;
         let mut layout = Layout::open(file)?;
         let image = layout.verify(&cfg)?;
+        signature::verify(&cfg, &image_ref, &image.manifest_digest)?;
         layout.install(&cfg, &image)?;
         let json = serde_json::to_vec(&image)?;
         Ok((image.manifest_digest, json))

@@ -9,6 +9,7 @@
 pub(super) mod archive;
 pub(crate) mod gc;
 pub(crate) mod hosts;
+pub(crate) mod signature;
 use hosts::Transport;
 pub(crate) mod volume;
 
@@ -143,7 +144,23 @@ async fn load_cached(config: &Config, reference: &Reference) -> Option<CachedIma
     let text = tokio::fs::read_to_string(manifest_cache_path(config, reference))
         .await
         .ok()?;
-    let file: CachedManifestFile = serde_json::from_str(&text).ok()?;
+    let mut file: CachedManifestFile = serde_json::from_str(&text).ok()?;
+    if config.registry.verification.is_some() {
+        // Use only metadata derived from the bytes covered by the signature.
+        let raw = file.originals.as_ref()?;
+        if reference
+            .digest()
+            .is_some_and(|d| d != file.manifest_digest)
+        {
+            return None;
+        }
+        verify_digest(raw.manifest.as_bytes(), &file.manifest_digest).ok()?;
+        file.manifest = serde_json::from_str(&raw.manifest).ok()?;
+        verify_size(raw.config.as_bytes(), file.manifest.config.size).ok()?;
+        verify_digest(raw.config.as_bytes(), &file.manifest.config.digest).ok()?;
+        verify_digest(raw.config.as_bytes(), &file.image_id).ok()?;
+        file.config = serde_json::from_str(&raw.config).ok()?;
+    }
     let cache_dir = layer_cache_dir(config);
     let mut blobs = Vec::with_capacity(file.manifest.layers.len());
     for desc in &file.manifest.layers {
@@ -366,10 +383,26 @@ fn check_size(config: &Config, manifest: &OciImageManifest) -> Result<()> {
     Ok(())
 }
 
+async fn verify_cached_layer(
+    config: &Config,
+    path: &Path,
+    desc: &oci_distribution::manifest::OciDescriptor,
+) -> Result<()> {
+    if config.registry.verification.is_some() {
+        let path = path.to_owned();
+        let desc = desc.clone();
+        tokio::task::spawn_blocking(move || archive::check_layer(File::open(path)?, &desc))
+            .await
+            .map_err(|e| Error::Storage(format!("check cached layer: {e}")))??;
+    }
+    Ok(())
+}
+
 impl CachedImage {
     async fn check_limit(&self, config: &Config) -> Result<()> {
         check_size(config, &self.manifest)?;
         for ((path, _), desc) in self.blobs.iter().zip(&self.manifest.layers) {
+            verify_cached_layer(config, path, desc).await?;
             if tokio::fs::metadata(path).await?.len() != desc.size as u64 {
                 return Err(Error::Image(format!(
                     "cached layer size mismatch: {}",
@@ -392,6 +425,7 @@ impl CachedImage {
         let client = Transport::new(config, requested, reference, auth)?;
         let (manifest, manifest_digest, body) = pull_image_manifest(&client, reference).await?;
 
+        signature::admit(config, requested, &manifest_digest).await?;
         check_size(config, &manifest)?;
         for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
             check_descriptor_digest(&descriptor.digest)?;
@@ -448,11 +482,14 @@ impl CachedImage {
                     )));
                 }
                 tmp.persist(&path).map_err(|e| e.error)?;
-            } else if tokio::fs::metadata(&path).await?.len() != desc.size as u64 {
-                return Err(Error::Image(format!(
-                    "cached layer size mismatch: {}",
-                    desc.digest
-                )));
+            } else {
+                if tokio::fs::metadata(&path).await?.len() != desc.size as u64 {
+                    return Err(Error::Image(format!(
+                        "cached layer size mismatch: {}",
+                        desc.digest
+                    )));
+                }
+                verify_cached_layer(config, &path, desc).await?;
             }
             blobs.push((path, desc.media_type.clone()));
         }
@@ -517,6 +554,7 @@ async fn fetch_for_pull(
 ) -> Result<(String, CachedImage)> {
     let reference = resolve_ref(config, image_ref)?;
     if let Some(cached) = cached_for_pull(config, &reference).await? {
+        signature::admit(config, image_ref, &cached.manifest_digest).await?;
         cached.check_limit(config).await?;
         return Ok((reference.whole(), cached));
     }
@@ -575,9 +613,13 @@ pub(super) async fn publish_cached(
 ) -> Result<ImageFacts> {
     let pinned = parse_ref(pinned)?;
     let requested = parse_ref(requested)?;
+    signature::admit(config, image_ref, pinned.digest().unwrap_or_default()).await?;
     let cached = load_cached(config, &pinned)
         .await
         .ok_or_else(|| Error::Image(format!("missing cached manifest for {pinned}")))?;
+    if config.registry.verification.is_some() && staged.is_none() && prepare_snapshot {
+        cached.check_limit(config).await?;
+    }
     let facts = cached.facts(image_ref);
     let dir = config.storage.container_dir.clone();
     let overlay = config.storage.overlay.clone();
@@ -701,6 +743,7 @@ pub async fn image_facts(
         Some(c) => c,
         None => CachedImage::fetch(config, image_ref, &reference, &auth, true).await?,
     };
+    signature::admit(config, image_ref, &cached.manifest_digest).await?;
     Ok(cached.facts(image_ref))
 }
 
@@ -862,6 +905,7 @@ async fn prepare_root_inner(
         }
     };
 
+    signature::admit(config, image_ref, &cached.manifest_digest).await?;
     cached.check_limit(config).await?;
     let workload = cached.workload();
     let root = rootfs_dir.to_owned();

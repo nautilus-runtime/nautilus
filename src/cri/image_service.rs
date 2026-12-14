@@ -278,6 +278,7 @@ impl ImageService for NautilusImageService {
             None, // TODO: Implement progress callback
         );
         let pull_error = |e: crate::core::Error| match e {
+            crate::core::Error::Security(_) => Status::permission_denied(e.to_string()),
             crate::core::Error::Performance(_) => Status::from(e),
             other => Status::internal(format!("Failed to pull image: {other}")),
         };
