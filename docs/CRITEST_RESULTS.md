@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-12 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `ea591c4`，Linux 格式与严格 Clippy 通过，串行测试 198 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket。默认关闭验签的完整未过滤回归与 NT-11 逐项一致，跳过 5 个可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[启用策略的专项](../tests/native_image_verification.py) 在旧版确认未签名镜像仍可拉取。新版两种驱动都拒绝缺签、篡改、错误仓库、错误平台摘要及非信任密钥，启动时隔离失效的待提交记录。通过 CRI 拉取已签镜像，导出后更换公钥并关闭测试 Registry，旧签名及未获授权的离线改名被拒绝。新签名通过导入和按摘要拉取。同长度篡改缓存层被拒绝，撤销签名后缓存启动也被拒绝，恢复后执行得到 `verified-ok` 并清场。另复跑 NT-10 和 NT-11 的专项。验签样本由 OpenSSL 独立生成，覆盖 P-256 分离签名格式，未使用外部 Sigstore 服务。
+
 ## NT-11 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `946cd69`，Linux 格式与严格 Clippy 通过，串行测试 196 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket，完整未过滤。两种驱动的 142 个结果逐项与 NT-10 一致，跳过 5 个可选基准。
