@@ -474,11 +474,16 @@ impl RuncBackend {
                     if let Some(fd) = c_in_fd {
                         builder = builder.with_stdin(fd);
                     }
-                    let (mut container, terminal) = builder
+                    let init = builder
                         .as_init(bundle.clone())
                         .with_detach(!tty)
-                        .with_systemd(systemd)
-                        .build()
+                        .with_systemd(systemd);
+                    // The child inherits tracing after stdio redirection, even
+                    // before the parent calls start(). Keep its log streams clean.
+                    let (mut container, terminal) =
+                        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                            init.build()
+                        })
                         .map_err(|e| Error::Runtime(format!("libcontainer {id}: create: {e}")))?;
                     if tty && terminal.is_none() {
                         container.delete(true).map_err(lc)?;

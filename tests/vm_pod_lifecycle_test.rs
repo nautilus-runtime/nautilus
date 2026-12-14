@@ -160,6 +160,28 @@ async fn start_daemon_in(root: &Path, new_netns: bool) -> Result<(Child, Client)
     Ok((daemon, cri))
 }
 
+// The CRI socket opens while the background readiness VM is booting.
+// Wait for the probe to be removed before the test interrupts the daemon
+// or its CNI plugins. Identity-only guests never advertise the handler.
+async fn start_workload_daemon(root: &Path) -> Result<(Child, Client)> {
+    let (mut daemon, mut cri) = start_daemon_in(root, false).await?;
+    timeout(Duration::from_secs(75), async {
+        loop {
+            if let Some(exit) = daemon.try_wait()? {
+                anyhow::bail!("nautilusd exited during VM readiness: {exit}");
+            }
+            let status = cri.status(StatusRequest::default()).await?.into_inner();
+            if status.runtime_handlers.iter().any(|h| h.name == "vm") {
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("waiting for nautilusd to finish its VM readiness probe")??;
+    Ok((daemon, cri))
+}
+
 async fn sandbox_guest(cri: &mut Client, id: &str) -> Result<Option<String>> {
     let response = cri
         .pod_sandbox_status(PodSandboxStatusRequest {
@@ -778,7 +800,7 @@ async fn cri_pod_network_survives_daemon_restart_and_releases_on_stop() -> Resul
     };
     let mut attempts = Vec::new();
     let result = async {
-        let (mut daemon, mut cri) = start_daemon_in(root, false).await?;
+        let (mut daemon, mut cri) = start_workload_daemon(root).await?;
         let mut invalid = request("unsupported");
         invalid
             .config
@@ -822,7 +844,7 @@ async fn cri_pod_network_survives_daemon_restart_and_releases_on_stop() -> Resul
         }
         ensure!(records[0].1 != records[1].1);
         daemon.kill().await?;
-        let (mut daemon, mut cri) = start_daemon_in(root, false).await?;
+        let (mut daemon, mut cri) = start_workload_daemon(root).await?;
         for (id, ip, boot) in &records {
             let response = cri
                 .pod_sandbox_status(PodSandboxStatusRequest {
@@ -843,7 +865,7 @@ async fn cri_pod_network_survives_daemon_restart_and_releases_on_stop() -> Resul
         ensure!(leases.join("network13").join(&records[0].1).is_file());
         std::os::unix::fs::symlink(plugins.join("bridge"), &bridge)?;
         daemon.kill().await?;
-        let (mut daemon, mut cri) = start_daemon_in(root, false).await?;
+        let (mut daemon, mut cri) = start_workload_daemon(root).await?;
         ensure!(!leases.join("network13").join(&records[0].1).exists());
         ensure!(Command::new("ping")
             .args(["-c1", "-W1", &records[1].1])
