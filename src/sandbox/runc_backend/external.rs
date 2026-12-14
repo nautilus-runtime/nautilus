@@ -11,8 +11,14 @@ use std::io::{Read, Seek};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+// Deleting a sandbox can race a disconnect. Do not let orphan collection
+// release a PID between the tenant waiter's parent check and kill. Never
+// hold this lock during runc calls, procfs scans or polling sleeps.
+static REAP_GUARD: Mutex<()> = Mutex::new(());
 
 pub(super) fn read_pid(path: &Path) -> Result<u32> {
     fs::read_to_string(path)?
@@ -84,6 +90,7 @@ impl RuncBackend {
                 {
                     continue;
                 }
+                let _guard = REAP_GUARD.lock().unwrap();
                 match waitid(
                     Id::PIDFd(fd.as_fd()),
                     WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG,
@@ -205,14 +212,16 @@ pub(super) fn wait_tenant(pid: u32, cancelled: impl Fn() -> bool) -> Result<i32>
     let pid = Pid::from_raw(pid as i32);
     let mut killed = false;
     loop {
+        let guard = (!killed && cancelled()).then(|| REAP_GUARD.lock().unwrap());
         match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {
-                if !killed && cancelled() {
+                if guard.is_some() {
                     match kill(pid, Signal::SIGKILL) {
                         Ok(()) | Err(Errno::ESRCH) => killed = true,
                         Err(e) => return Err(std::io::Error::from(e).into()),
                     }
                 }
+                drop(guard);
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)) if killed => {
