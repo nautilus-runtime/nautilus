@@ -198,7 +198,19 @@ fn container_status(c: StoredContainer, image_id: String) -> runtime::v1::Contai
                 }
             }),
         image_id,
-        user: None,
+        user: c.initial_user.map(|mut user| {
+            // CRI reports the complete group list, including the primary GID.
+            user.groups.push(user.gid);
+            user.groups.sort_unstable();
+            user.groups.dedup();
+            ContainerUser {
+                linux: Some(LinuxContainerUser {
+                    uid: user.uid.into(),
+                    gid: user.gid.into(),
+                    supplemental_groups: user.groups.into_iter().map(i64::from).collect(),
+                }),
+            }
+        }),
         stop_signal: 0, // SIGTERM (proto enum 0); not configurable yet
     }
 }
@@ -845,8 +857,22 @@ impl NautilusRuntimeService {
         if pod.runtime_handler == "vm" {
             validate_vm_container(&config).map_err(|(code,msg)| Status::new(code,msg))?;
         }
-        let strict_groups = config.linux.as_ref().and_then(|l| l.security_context.as_ref())
-            .is_some_and(|s| s.supplemental_groups_policy == SupplementalGroupsPolicy::Strict as i32);
+        let strict_groups = if let Some(sc) = config.linux.as_ref().and_then(|l| l.security_context.as_ref()) {
+            if sc.supplemental_groups.iter().copied()
+                .chain(sc.run_as_user.iter().chain(&sc.run_as_group).map(|v| v.value))
+                .any(|id| !(0..i64::from(u32::MAX)).contains(&id))
+            {
+                return Err(Status::invalid_argument("invalid Linux user or group ID"));
+            }
+            SupplementalGroupsPolicy::try_from(sc.supplemental_groups_policy)
+                .map_err(|_| Status::invalid_argument("unknown supplemental groups policy"))?
+                == SupplementalGroupsPolicy::Strict
+        } else {
+            false
+        };
+        if strict_groups && matches!(pod.runtime_handler.as_str(), "wasi" | "wasm") {
+            return Err(Status::unimplemented("WASI does not have a Linux process identity"));
+        }
 
         // CRI resource constraints → backend-agnostic limits.
         let resources = config
@@ -1798,7 +1824,10 @@ impl RuntimeService for NautilusRuntimeService {
                 conditions: vec![cond("RuntimeReady"), cond("NetworkReady")],
             }),
             runtime_handlers: handlers,
-            features: None,
+            features: Some(rt::RuntimeFeatures {
+                supplemental_groups_policy: true,
+                ..Default::default()
+            }),
             info: if request.into_inner().verbose {
                 [(super::AUTO_REMOVE_ANNOTATION.to_owned(), "true".to_owned())].into_iter().collect()
             } else {

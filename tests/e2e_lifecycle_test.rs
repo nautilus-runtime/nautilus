@@ -304,6 +304,7 @@ async fn test_e2e_state_persistence() {
             attempt: 0,
             image: "alpine:latest".to_string(),
             image_id: String::new(),
+            initial_user: None,
             env: HashMap::new(),
             wasi_args: Vec::new(),
             status: nautilus::core::ContainerStatus::Running,

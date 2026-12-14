@@ -111,6 +111,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strict_groups_do_not_inherit_image_memberships() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("etc")).unwrap();
+        std::fs::write(
+            dir.path().join("etc/passwd"),
+            "worker:x:1000:1000::/:/bin/sh\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("etc/group"),
+            "other:x:12:worker2\nteam:x:50:root,worker\nshared:x:42:worker\n",
+        )
+        .unwrap();
+        let requested = &[42, 42, 10];
+        assert_eq!(groups(&root, 1000, requested, false).unwrap(), [10, 42, 50]);
+        assert_eq!(groups(&root, 1000, requested, true).unwrap(), [10, 42]);
+        assert_eq!(groups(&root, 99, requested, false).unwrap(), [10, 42]);
+    }
+
+    #[test]
     fn image_identity_and_cri_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::open(dir.path()).unwrap();

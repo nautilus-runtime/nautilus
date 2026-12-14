@@ -264,6 +264,19 @@ pub struct ExecStreams {
     pub exit: tokio::sync::oneshot::Receiver<Result<i32>>,
 }
 
+/// Identity used to create the initial OCI process, independent of later setuid calls.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProcessUser {
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+}
+
+pub struct PreparedImage {
+    pub image_id: String,
+    pub user: Option<ProcessUser>,
+}
+
 /// A pluggable isolation backend behind a RuntimeClass handler.
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
@@ -276,9 +289,9 @@ pub trait SandboxBackend: Send + Sync {
 
     /// Prepare once and return the image identity used by this container. An
     /// OCI backend obtains this from the same manifest that supplied its rootfs.
-    async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<String> {
+    async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<PreparedImage> {
         self.prepare(spec).await?;
-        Ok(spec.image_ref.clone())
+        Ok(PreparedImage { image_id: spec.image_ref.clone(), user: None })
     }
 
     /// Start the workload.

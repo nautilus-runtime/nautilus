@@ -19,6 +19,8 @@ pub struct ContainerState {
     /// Config digest of the manifest that supplied the prepared OCI rootfs.
     #[serde(default)]
     pub image_id: String,
+    #[serde(default)]
+    pub initial_user: Option<crate::sandbox::ProcessUser>,
     pub status: ContainerStatus,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -629,6 +631,7 @@ mod event_tests {
             name: "c".into(),
             image: "img".into(),
             image_id: String::new(),
+            initial_user: None,
             status: ContainerStatus::Created,
             created_at: chrono::Utc::now(),
             started_at: None,

@@ -44,7 +44,9 @@ impl ContainerManager {
                 state.vm.as_mut().unwrap().cursor = claim.cursor();
                 manager.save_guest(&state).await?;
                 claim.publish()?;
-                state.image_id = backend.prepare_image(&spec).await?;
+                let prepared = backend.prepare_image(&spec).await?;
+                state.image_id = prepared.image_id;
+                state.initial_user = prepared.user;
                 let created = backend.call(&state.id, Operation::Status).await?;
                 observe(&mut state, created)?;
                 state.vm.as_mut().expect("VM creation intent").preparing = false;
