@@ -4,6 +4,19 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-08 验证
+
+2026-12-14 在 pro6000 的两台 Linux `6.8.0-149-generic` 隔离 VM 上运行 [节点回归脚本](../scripts/verify_cri_node.py)，代码 `dc72054`，daemon 摘要与 NT-06 相同。使用 systemd、cgroup v2、crictl 与 critest v1.37.0，开启 NRI 和用户映射。每轮从 88 个校验过的对象启动本地仓库，两个端点共用本轮 socket。未过滤，seed 41。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+与 NT-06 的 Ginkgo 报告按层级、用例名及源码位置逐项一致。5 项跳过均为可选基准。两个节点均通过混合特权、CNI 故障与恢复、IPC 和用户映射重启专项。清场检查覆盖 CRI 对象、运行时条目、命名空间、测试目录挂载和 daemon 子进程。首轮 libcontainer 的用户映射受测试目录 0700 限制，改为 0711 后通过。
+
+[Linux Rust 检查](../scripts/test-linux.sh) 在 pro6000 构建机连续三轮通过。每轮格式、严格 Clippy 通过，串行测试 186 通过、0 失败、8 忽略。测试程序没有外网路由。镜像和容器生命周期测试使用内置 OCI 仓库，检查 HTTP 下载、摘要、解包、状态和删除。[复验步骤](../scripts/README.md#linux-回归检查)。
+
 ## NT-06 验证
 
 2026-12-14 在 pro6000 的两台隔离 VM 上验证 `401d207`，daemon SHA-256 为 `6c9af42564e8f5e51e27d0db920dda343b9ab89ae5f68cbe8043912fe19edb0e`。Linux `6.8.0-149-generic`、systemd、cgroup v2。沿用 NT-05 的 NRI、用户映射、固定镜像配置。每台 VM 在同一隔离 socket 上运行两个端点，critest v1.37.0，seed 41，全量未过滤。

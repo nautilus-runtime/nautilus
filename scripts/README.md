@@ -1,6 +1,19 @@
 # Nautilus CRI 测试脚本使用指南
 
-本目录包含了用于测试 Nautilus CRI 兼容性的脚本集合。所有脚本都已优化为在非 root 用户下运行，需要 sudo 权限时会自动提示。
+## Linux 回归检查
+
+[Linux Rust checks](../.github/workflows/linux-tests.yml) 在 PR 和主线推送时运行 `scripts/test-linux.sh`，包含格式、严格 Clippy 和串行 `cargo test --locked`。在安装好构建依赖及 Rust 的 `wasm32-unknown-unknown` 目标的专用 Linux 构建机上以普通用户执行。脚本先用独立锁文件构建策略测试所需的 WASM 示例。测试程序通过 `sudo -n` 进入独立的 PID、挂载、IPC 和网络命名空间，使用临时 /run、/var/lib 和独立的 cni0。镜像生命周期用例连接测试进程内的 OCI 仓库。拉取 Cargo 依赖仍可能需要网络。测试代码拥有 root 权限，仅在可丢弃的环境运行可信代码。
+
+### 双驱动节点回归
+
+在两台空闲、可丢弃的 Linux amd64 VM 各执行一次下面的命令，分别设置 `DRIVER=libcontainer` 和 `DRIVER=exec`。也可在同一台 VM 上按顺序执行，结果目录每次须为新目录。需有 systemd、cgroup v2、Python 3.10+、iproute2、util-linux、runc、crictl 和 critest v1.37.0，及 /opt/cni/bin 下的 loopback、bridge、host-local。预留 UID/GID 1000–1049575 和 10.238.91.0/24，节点应有非回环主机地址。不要在工作节点或共享构建机执行。按下一节第 1 步准备镜像缓存，复制到 VM 后可断网。
+
+```sh
+sudo python3 scripts/verify_cri_node.py --daemon "$DAEMON" --cache "$CACHE" \
+  --driver "$DRIVER" --results "$RESULTS"
+```
+
+脚本验证缓存，启动仅监听回环地址的临时仓库和独立 systemd 服务，检查混合特权、CNI 插件缺失、配置损坏、外部运行时不可用、IPC 隔离、用户映射及重启。随后运行完整 critest，启用 NRI 和用户映射。结果目录保留版本与摘要、专项日志和 Ginkgo JSON。仅当用例数和结果符合[基线](../docs/CRITEST_RESULTS.md)、无工作负载或遗留进程、挂载与命名空间检查通过、测试服务及网桥已清理时才写入 `clean`。失败时保留控制台所示临时目录，检查日志及挂载后销毁测试 VM。
 
 ## 在隔离节点运行 critest v1.37.0
 
