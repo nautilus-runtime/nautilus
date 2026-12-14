@@ -1,7 +1,8 @@
 //! Local-only image transfer. The daemon never resolves a client file path.
 use super::NautilusImageService;
 use crate::proto::transfer::{
-    image_transfer_server::ImageTransfer, ArchiveChunk, LoadResponse, SaveRequest,
+    image_transfer_server::ImageTransfer, ArchiveChunk, LoadResponse, SaveRequest, UsageRequest,
+    UsageResponse,
 };
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
@@ -16,6 +17,17 @@ fn io_error(err: std::io::Error) -> Status {
 #[tonic::async_trait]
 impl ImageTransfer for NautilusImageService {
     type SaveStream = Pin<Box<dyn Stream<Item = Result<ArchiveChunk, Status>> + Send>>;
+
+    async fn usage(
+        &self,
+        request: Request<UsageRequest>,
+    ) -> Result<Response<UsageResponse>, Status> {
+        self.image_manager()
+            .preview_removal(&self.state_manager, &request.into_inner().image)
+            .await
+            .map(Response::new)
+            .map_err(Status::from)
+    }
 
     async fn save(
         &self,

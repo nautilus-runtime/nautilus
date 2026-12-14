@@ -43,6 +43,7 @@ def main():
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--cache", type=Path, required=True)
     p.add_argument("--unit", required=True)
+    p.add_argument("--client", type=Path, help="also verify the image-usage preview")
     args = p.parse_args()
     images = args.dir / "images"
     sock = args.dir / "cri.sock"
@@ -66,6 +67,21 @@ def main():
                                  input=struct.pack(">BI", 0, len(body)) + body,
                                  timeout=20, capture_output=True, check=True)
         assert b"grpc-status: 0" in result.stdout, result.stdout
+
+    def inventory():
+        return {str(path.relative_to(images)): (s.st_ino, s.st_size, s.st_mtime_ns, s.st_blocks * 512)
+                for path in images.rglob("*") if path.is_file() for s in [path.stat()]}
+
+    def preview(ref):
+        before = inventory()
+        report = json.loads(subprocess.check_output([
+            args.client, "--socket", sock, "image-usage", "--json", ref], timeout=10))
+        assert inventory() == before, "preview changed image content or metadata"
+        assert report["exclusive_bytes"] > 0
+        return report
+
+    def accounted():
+        return sum(record[-1] for record in inventory().values())
 
     def used():
         data = json.loads(cri("imagefsinfo", "-o", "json"))
@@ -113,13 +129,26 @@ def main():
         assert not cri("pods", "-q")
         for tag in ("one", "alias"):
             cri("pull", prefix + tag)
+        if args.client:
+            alias = preview(prefix + "one")
+            assert alias["reason"] == "untag" and alias["reclaimable_bytes"] == 0, alias
         remove(prefix + "one")
         assert cri("inspecti", prefix + "alias") and blob.exists()
         assert not (markers / first).exists()
         cri("pull", prefix + "two")
+        if args.client:
+            plan = preview(prefix + "alias")
+            assert plan["shared_bytes"] == blob.stat().st_blocks * 512, plan
+            assert plan["reclaimable_bytes"] == plan["exclusive_bytes"], plan
+            initial = accounted()
         remove(prefix + "alias")
         wait_for(lambda: not (markers / first).exists())
         assert not manifests(first) and manifests(second) and blob.exists()
+        if args.client:
+            assert initial - accounted() == plan["reclaimable_bytes"], plan
+            print("shared removal matched", plan, flush=True)
+            last = preview(second)
+            assert not last["shared_bytes"] and last["reclaimable_bytes"] > layer["size"], last
         with ThreadPoolExecutor(1) as pool:
             pending = pool.submit(cri, "pull", prefix + "next")
             try:
@@ -146,6 +175,10 @@ def main():
                     image=dict(image=first, user_specified_image=prefix + "one"))])))
             cid = cri("create", pid, cfg, pod)
             cri("start", cid)
+            if args.client:
+                for ref in (first, third):
+                    pinned = preview(ref)
+                    assert pinned["reason"] == "in-use" and pinned["reclaimable_bytes"] < layer["size"]
             remove(first)
             remove(third)
             time.sleep(1.2)
@@ -168,6 +201,15 @@ def main():
         remove(third)
         assert not cri("pods", "-q") and not cri("ps", "-a", "-q")
         print("PASS tags, shared layer, in-flight pull, workload and volume pins, retry, released", before-after)
+        if args.client:
+            cri("pull", prefix + "one")
+            plan = preview(first)
+            assert plan["reclaimable_bytes"] > layer["size"] and not plan["shared_bytes"], plan
+            initial = accounted()
+            subprocess.check_call([args.client, "--socket", sock, "rmi", first], timeout=10)
+            wait_for(lambda: not list(markers.iterdir()))
+            assert initial - accounted() == plan["reclaimable_bytes"], plan
+            print("exclusive removal matched", plan)
         srv.shutdown()
 
 

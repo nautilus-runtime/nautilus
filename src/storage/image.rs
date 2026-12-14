@@ -694,37 +694,16 @@ impl ImageManager {
         // Un-tag (or un-digest) when the request named one of several
         // references on this record; the record itself survives until its
         // last reference is removed.
-        let asked_by_tag = info.repo_tags.iter().any(|t| same_reference(t, image_ref));
-        if asked_by_tag && info.repo_tags.len() > 1 {
-            info.repo_tags.retain(|t| !same_reference(t, image_ref));
+        if untags_only(&info, image_ref) {
+            if info.repo_tags.len() > 1 {
+                info.repo_tags.retain(|t| !same_reference(t, image_ref));
+            }
+            if info.repo_digests.len() > 1 {
+                info.repo_digests.retain(|d| !same_reference(d, image_ref));
+            }
             self.save_image_info(&info).await?;
             images.insert(info.id.clone(), info);
-            log::info!(
-                "Untagged {} (record keeps {} tag(s))",
-                image_ref,
-                images
-                    .get(&target_key)
-                    .map(|i| i.repo_tags.len())
-                    .unwrap_or(0)
-            );
-            return Ok(());
-        }
-        let asked_by_digest = info
-            .repo_digests
-            .iter()
-            .any(|d| same_reference(d, image_ref));
-        if asked_by_digest && info.repo_digests.len() > 1 {
-            info.repo_digests.retain(|d| !same_reference(d, image_ref));
-            self.save_image_info(&info).await?;
-            images.insert(info.id.clone(), info);
-            log::info!(
-                "Removed digest ref {} (record keeps {} digest(s))",
-                image_ref,
-                images
-                    .get(&target_key)
-                    .map(|i| i.repo_digests.len())
-                    .unwrap_or(0)
-            );
+            log::info!("Removed image reference {}", image_ref);
             return Ok(());
         }
 
@@ -855,6 +834,74 @@ impl ImageManager {
         Ok(true)
     }
 
+    /// Report a single RemoveImage outcome against a stable store. Never replay
+    /// a journal, enrich an image, create a directory or queue behind a pull.
+    pub(crate) async fn preview_removal(
+        &self,
+        state: &crate::core::StateManager,
+        name: &str,
+    ) -> Result<crate::proto::transfer::UsageResponse> {
+        let busy = || Error::Precondition("image store busy, retry the preview".into());
+        let exclusive = self.content.clone().try_write_owned().map_err(|_| busy())?;
+        let update = self
+            .index_update
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| busy())?;
+        let root = self.image_store_path.clone();
+        if fs::try_exists(root.join("pull.pending")).await? {
+            return Err(busy());
+        }
+        let (record, legacy) = {
+            let images = self.images.read().await;
+            let key = locate_image(&images, name)
+                .ok_or_else(|| Error::Image("image not found".into()))?;
+            (
+                images[key].clone(),
+                images.values().any(|i| i.image_id.is_empty()),
+            )
+        };
+        let reason = if untags_only(&record, name) {
+            "untag"
+        } else if !self.config.storage.gc.enable {
+            "gc-disabled"
+        } else if legacy {
+            "unknown-reference"
+        } else {
+            let mut reason = "remove";
+            for container in state.list_containers().await? {
+                // Historical states may lack a persisted identity. Do not
+                // invoke a cache helper that can create manifest directories.
+                if container.image_id == record.image_id
+                    || container
+                        .volumes
+                        .iter()
+                        .filter_map(|v| v.image.as_ref())
+                        .any(|img| img.image_id == record.image_id)
+                {
+                    reason = "in-use";
+                    break;
+                }
+                if container.image_id.is_empty()
+                    || container
+                        .volumes
+                        .iter()
+                        .filter_map(|v| v.image.as_ref())
+                        .any(|img| img.image_id.is_empty())
+                {
+                    reason = "unknown-reference";
+                }
+            }
+            reason
+        };
+        tokio::task::spawn_blocking(move || {
+            let _guards = (exclusive, update);
+            super::pull::gc::preview(&root, &record, reason)
+        })
+        .await
+        .map_err(|e| Error::Storage(format!("image usage preview: {e}")))?
+    }
+
     pub(crate) async fn filesystem_usage(&self) -> Result<super::usage::Report> {
         let guard = self.usage_lock.clone().lock_owned().await;
         let images = self.image_store_path.clone();
@@ -954,6 +1001,12 @@ fn repo_part(image_ref: &str) -> &str {
             .unwrap_or(no_digest),
         _ => no_digest,
     }
+}
+
+fn untags_only(info: &ImageInfo, name: &str) -> bool {
+    (info.repo_tags.len() > 1 && info.repo_tags.iter().any(|t| same_reference(t, name)))
+        || (info.repo_digests.len() > 1
+            && info.repo_digests.iter().any(|d| same_reference(d, name)))
 }
 
 /// Resolve a caller-supplied reference to the store key naming that record:

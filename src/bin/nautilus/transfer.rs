@@ -49,3 +49,31 @@ pub(super) async fn load(channel: Channel, input: PathBuf, tag: String) -> anyho
     println!("Loaded {}", result.image_id);
     Ok(())
 }
+
+pub(super) async fn usage(channel: Channel, image: String, json: bool) -> anyhow::Result<()> {
+    let report = ImageTransferClient::new(channel)
+        .usage(nautilus::proto::transfer::UsageRequest { image })
+        .await?
+        .into_inner();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "image_id":report.image_id,
+                "shared_bytes":report.shared_bytes,
+                "exclusive_bytes":report.exclusive_bytes,
+                "reclaimable_bytes":report.reclaimable_bytes,
+                "reason":report.reason
+            })
+        );
+    } else {
+        println!("IMAGE ID  {}", report.image_id);
+        println!("SHARED (B)    EXCLUSIVE (B)    RECLAIMABLE (B)    ACTION");
+        println!(
+            "{:<14}{:<17}{:<19}{}",
+            report.shared_bytes, report.exclusive_bytes, report.reclaimable_bytes, report.reason
+        );
+        println!("Image store files only. Excludes snapshots and writable layers.");
+    }
+    Ok(())
+}

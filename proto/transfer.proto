@@ -4,6 +4,7 @@ package nautilus.transfer.v1;
 // Local extension on the daemon's Unix socket, independent of Kubernetes CRI.
 // Load starts with a header (tag and length), followed by data-only chunks.
 service ImageTransfer {
+  rpc Usage(UsageRequest) returns (UsageResponse);
   rpc Save(SaveRequest) returns (stream ArchiveChunk);
   rpc Load(stream ArchiveChunk) returns (LoadResponse);
 }
@@ -14,3 +15,11 @@ message ArchiveChunk {
   bytes data = 3;
 }
 message LoadResponse { string image_id = 1; }
+message UsageRequest { string image = 1; }
+message UsageResponse {
+  string image_id = 1;
+  uint64 shared_bytes = 2;
+  uint64 exclusive_bytes = 3;
+  uint64 reclaimable_bytes = 4;
+  string reason = 5;
+}
