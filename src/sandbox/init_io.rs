@@ -70,6 +70,12 @@ impl Output {
         output.subscribers.clear();
     }
 
+    pub(super) fn lagged(&self) {
+        for (_, lagged) in self.0.lock().unwrap().subscribers.drain(..) {
+            let _ = lagged.try_send(());
+        }
+    }
+
     fn unsubscribe(&self, session: &mpsc::Sender<()>) {
         self.0
             .lock()
@@ -93,6 +99,8 @@ pub(crate) struct InitIo {
     input: Mutex<Input>,
     terminal: Mutex<Option<Arc<File>>>,
     stdin_once: bool,
+    remote_resize: Option<Resize>,
+    pub(super) drained: watch::Sender<bool>,
     exit: watch::Sender<Option<std::result::Result<i32, String>>>,
 }
 
@@ -148,8 +156,49 @@ impl InitIo {
             }),
             terminal: Mutex::new(terminal),
             stdin_once,
+            remote_resize: None,
+            drained: watch::channel(false).0,
             exit: watch::channel(None).0,
         }
+    }
+
+    pub(super) fn proxy(
+        pid: u32,
+        writer: Option<mpsc::Sender<Bytes>>,
+        resize: Option<Resize>,
+        once: bool,
+    ) -> Self {
+        let mut io = Self::with_writer(pid, writer, None, once);
+        io.remote_resize = resize;
+        io
+    }
+
+    pub(super) async fn forward_input(&self, bytes: Bytes) -> Result<()> {
+        let writer = self
+            .input
+            .lock()
+            .unwrap()
+            .writer
+            .clone()
+            .ok_or_else(|| Error::Runtime("closed input".into()))?;
+        writer
+            .send(bytes)
+            .await
+            .map_err(|_| Error::Runtime("closed input".into()))
+    }
+
+    pub(super) fn resize(&self, width: u16, height: u16) {
+        if let Some(terminal) = self.terminal.lock().unwrap().as_ref() {
+            resize_terminal(terminal, width, height);
+        }
+    }
+
+    pub(super) fn closed_input(&self) -> bool {
+        self.input.lock().unwrap().writer.is_none()
+    }
+
+    pub(super) fn drained_output(&self) -> bool {
+        self.stdout.0.lock().unwrap().finished && self.stderr.0.lock().unwrap().finished
     }
 
     pub(super) fn close_stdin(&self) {
@@ -179,24 +228,26 @@ impl InitIo {
         let (lagged, mut lagged_rx) = mpsc::channel(1);
         let stdout = self.stdout.subscribe(options.stdout, &lagged);
         let stderr = self.stderr.subscribe(options.stderr, &lagged);
-        let resize = terminal.map(|file| {
-            let (tx, mut rx) = mpsc::channel(4);
-            let mut closed = closed.clone();
-            let mut exit = self.exit.subscribe();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = closed.wait_for(|closed| *closed) => break,
-                        _ = exit.wait_for(Option::is_some) => break,
-                        size = rx.recv() => match size {
-                            Some((width, height)) => resize_terminal(&file, width, height),
-                            None => break,
-                        },
+        let resize = terminal
+            .map(|file| {
+                let (tx, mut rx) = mpsc::channel(4);
+                let mut closed = closed.clone();
+                let mut exit = self.exit.subscribe();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = closed.wait_for(|closed| *closed) => break,
+                            _ = exit.wait_for(Option::is_some) => break,
+                            size = rx.recv() => match size {
+                                Some((width, height)) => resize_terminal(&file, width, height),
+                                None => break,
+                            },
+                        }
                     }
-                }
-            });
-            tx
-        });
+                });
+                tx
+            })
+            .or_else(|| self.remote_resize.clone());
         let (done, exit) = oneshot::channel();
         let mut workload_exit = self.exit.subscribe();
         tokio::spawn(async move {

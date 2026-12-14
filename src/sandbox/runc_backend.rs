@@ -24,6 +24,7 @@ mod executor;
 mod external;
 pub(crate) mod recursive;
 mod resize;
+pub mod supervisor;
 
 fn host_resolv_conf(host_network: bool) -> std::io::Result<Option<Vec<u8>>> {
     let config = match std::fs::read("/etc/resolv.conf") {
@@ -1443,6 +1444,9 @@ impl SandboxBackend for RuncBackend {
             return Err(Error::Precondition(
                 "restored workloads require the original runc driver".into(),
             ));
+        }
+        if supervisor::enabled() {
+            return supervisor::start(self, spec).await;
         }
         match self.driver() {
             Driver::Libcontainer => self.start_libcontainer(spec).await,

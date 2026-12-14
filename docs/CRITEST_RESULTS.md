@@ -4,6 +4,30 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-07 验证
+
+2026-12-14 在 pro6000 两台隔离 VM 测试 `047bb81`。Linux `6.8.0-149-generic`，systemd、cgroup v2、NRI 和用户映射。Linux 格式与严格 Clippy 通过，串行测试 189 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，每台节点两个端点共用同一 socket，完整未过滤。两种驱动的全部用例与 NT-08 逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[重启专项](../tests/native_restart_acceptance.py) 在旧版无托管进程时无法在重启后 Attach。默认驱动返回 FailedPrecondition。升级验证从支持同一托管协议的中间构建 `28282f551969bb8fae733e30198783f4bbfb42a50061752d0b32ebb77052c888` 更换为 `ff893b5b0036a12c118948ccabc15ce35e3cd61dd841e1b3e6de26174fc8f3d1`，核对新进程可执行文件。替换后通过管道重新 Attach，另一轮强制终止 daemon 后通过 PTY 重新 Attach，确认终端尺寸 27×93、输入回显、每条日志仅出现一次及退出码 37。暂停 daemon 后，init 继续输出 4096 行并退出。强制终止并重启 daemon 后，日志顺序完整、退出码为 43。两台 VM 的 CRI 对象、命名空间、挂载、运行时、子进程及托管进程清场检查通过。
+
+外部驱动在普通 rootfs 上另行运行 [CRIU 4.3.1 双容器检查点](../tests/native_pod_checkpoint_acceptance.py)。首版未传递 overlay 开关，恢复被拒绝。修正后验证冻结、故障及超时回滚、断开恢复、归档完整性、独立启动和清场。
+
+### 原生 OCI 托管成本
+
+[驻留采样](../tests/native_supervisor_cost.py) 在同一台各 4 vCPU、6 GiB 的测试 VM 上分别启动旧版和新版 release。旧版摘要 `8a72faaaeeb8706b7a1791bd779167dcd2522bbe88e44c65cdcd93edfd7fbd6a`，新版 `c45872b72cdf30b2f2280701b4fbded4934546bce14c754d96200c858370d9c6`。同一 Pod 中运行 BusyBox sleep，等待 1 秒后读取三次 PSS 取中位数。只统计 daemon 和托管进程。
+
+| 驱动 | 旧版 1 / 16 个容器 PSS KiB | 新版 1 / 16 个容器 PSS KiB | 16 个容器时旧版 / 新版总线程 |
+|---|---:|---:|---:|
+| libcontainer | 25814 / 33917 | 33328 / 59853 | 64 / 96 |
+| 外部 runc | 28816 / 36637 | 30443 / 62246 | 64 / 96 |
+
+16 个容器的 PSS 总差额分别约为 25.3 和 25.0 MiB，多 16 个托管进程和 32 个线程。删除后托管进程归零。单次小规模对照仅用于取舍，密度上限与长时间增长由 NT-09 另测。
+
 ## NT-08 验证
 
 2026-12-14 在 pro6000 的两台 Linux `6.8.0-149-generic` 隔离 VM 上运行 [节点回归脚本](../scripts/verify_cri_node.py)，代码 `dc72054`，daemon 摘要与 NT-06 相同。使用 systemd、cgroup v2、crictl 与 critest v1.37.0，开启 NRI 和用户映射。每轮从 88 个校验过的对象启动本地仓库，两个端点共用本轮 socket。未过滤，seed 41。
