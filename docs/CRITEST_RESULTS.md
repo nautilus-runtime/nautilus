@@ -4,6 +4,20 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-02 验证
+
+2026-12-14 在 pro6000 的两台隔离 VM 上验证 `919fdbb`，daemon SHA-256 为 `83189248b966348cb961338024a31246aadf25846a1e13b5583c027e639db1f1`。Linux `6.8.0-149-generic`，systemd、cgroup v2。沿用 NT-01 的配置和固定镜像，critest v1.37.0 全量未过滤，seed 41，运行时及镜像共用该节点的隔离 socket。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+与 NT-01 的 Ginkgo 结果逐项一致，5 项为可选基准测试。两个 daemon 测试结束时均无残留子进程。Linux 格式检查、严格 Clippy 通过，Rust 串行测试 179 通过、0 失败、8 忽略。
+
+- [IPC 专项](../tests/native_ipc_acceptance.py) 在两个驱动上以 crictl v1.37.0 验证同 Pod 共享 IPC inode、SysV 段可见性和 `/dev/shm` 读写，跨 Pod 与独立 IPC 隔离，hostIPC、挂载覆盖、映射 UID/GID、重启后增加成员及重复 Stop 清理。使用私有映射范围、一次性 systemd 单元和 `KillMode=process` 保留工作负载。
+- [Pod 检查点](../tests/native_pod_checkpoint_acceptance.py) 在外部 runc、CRIU 4.3.1 和普通根文件系统通过。遗漏共享成员、有共享文件或有 SysV 内存段均拒绝捕获。第二次 dump 失败、超时、客户端断开时，源容器恢复运行。成功恢复的两个进程均加入目标 Pod 的 IPC 命名空间和 tmpfs，未复用源 Pod。未声明支持迁移已有共享对象。
+
 ## NT-01 和 NT-03 验证
 
 2026-12-14 在 pro6000 的两台隔离 VM 验证 `058c2e1`。daemon SHA-256 为 `9bccad203c2673db2ee660207081af333d9935f1e79455c71c17c661cd27469b`。Linux `6.8.0-149-generic`，systemd、cgroup v2，沿用下节 NRI、用户映射和固定镜像配置。每台 VM 的运行时与镜像端点使用同一个独立 Unix socket。完整运行 critest v1.37.0，seed 41，无过滤。

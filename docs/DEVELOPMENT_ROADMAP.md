@@ -25,7 +25,7 @@
 | NRI 插件 | 原生 OCI 已通过 13 项插件注册、同步与生命周期测试。默认关闭。[可选配置](ARCHITECTURE.md#可选-nri-生命周期插件)仅支持观察和准入，暂不支持插件修改资源或驱逐容器。 |
 | Pod 用户命名空间 | 两个原生驱动均通过 6 项测试及双容器挂载、Exec 和重启验收。[可选配置](ARCHITECTURE.md#pod-用户命名空间)仅接受预留范围内的单段 UID/GID 映射，卷映射须与 Pod 一致。 |
 | [资源原地调整 #41](https://github.com/nautilus-runtime/nautilus/issues/41) | 已验证原生 OCI 与固定容量 VM 中的容器限额调整、Pod 通知、回滚和 daemon 重启。VM 的 vCPU 与 RAM 热插拔、WASI 资源更新待评估。 |
-| [Checkpoint 与 Restore #42](https://github.com/nautilus-runtime/nautilus/issues/42) | 外部 runc 在同节点通过单容器取证、Pod 一致冻结、普通根目录与进程捕获和延迟启动验收。OverlayFS、外部卷、跨节点、VM 和 WASI 恢复尚未支持。 |
+| [Checkpoint 与 Restore #42](https://github.com/nautilus-runtime/nautilus/issues/42) | 外部 runc 在同节点通过单容器取证、Pod 一致冻结、普通根目录与进程捕获和延迟启动验收。共享 IPC 需包含所有运行中的共享成员且无待迁移的共享对象。OverlayFS、外部卷、跨节点、VM 和 WASI 恢复尚未支持。 |
 
 2026-11-24 的 BusyBox OCI 对照中，预热串行创建加启动 P95 为 47.3 ms，四路并发为 92.2 ms。Pod VM 在单节点连续完成 6 波，每波 16 路并发启动与回收，共 96 个 Pod、960 次热 ExecSync，整波回收 P95 为 812 ms。长时间运行和容量上限仍待测量。[原生 OCI 测量](PERFORMANCE.md) · [Pod VM 测量](VM_AGENT_LOOP.md)
 

@@ -110,8 +110,19 @@ pub struct PodResources {
     pub overhead: Option<LinuxContainerResources>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeIpc {
+    #[default]
+    Legacy,
+    Pod,
+    Container,
+    Node,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PodState {
+    #[serde(default)]
+    pub ipc: NativeIpc,
     #[serde(default)]
     pub userns: Option<crate::core::config::IdRange>,
     #[serde(default)]
@@ -166,8 +177,7 @@ pub struct PodState {
     /// Holder process keeping the netns alive.
     #[serde(default)]
     pub netns_holder_pid: Option<i32>,
-    /// Holder process of the pod's dedicated IPC namespace (when pod sysctls
-    /// require one); containers join it by the deterministic handle path.
+    /// Holder process for the Pod IPC namespace.
     #[serde(default)]
     pub ipc_holder_pid: Option<i32>,
     /// Parked init (pid 1) of the pod's shared PID namespace; containers with
@@ -792,6 +802,7 @@ mod event_tests {
             netns_holder_pid: None,
             pidns_holder_pid: None,
             ipc_holder_pid: None,
+            ipc: Default::default(),
             cgroup_parent: String::new(),
             sandbox_resources: None,
             hostname: String::new(),

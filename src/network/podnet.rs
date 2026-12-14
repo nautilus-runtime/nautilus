@@ -851,15 +851,27 @@ fn fork_ipcns_holder(
                         "namespace holder failed before ready".into(),
                     ));
                 }
-                std::fs::File::create(&dst)
-                    .map_err(|e| Error::Network(format!("touch {}: {e}", dst.display())))?;
-                mount_bind(
-                    &PathBuf::from(format!("/proc/{}/ns/ipc", child.as_raw())),
-                    &dst,
-                )?;
-                write(go_w, &[1]).map_err(|e| Error::Network(format!("release: {e}")))?;
-                close(go_w).ok();
                 close(rdy_r).ok();
+                // Close the release pipe on every error. Otherwise the child
+                // waits forever and the caller never learns its PID.
+                let result = (|| -> Result<()> {
+                    std::fs::File::create_new(&dst)?;
+                    let source = PathBuf::from(format!("/proc/{}/ns/ipc", child.as_raw()));
+                    if let Err(e) = mount_bind(&source, &dst) {
+                        let _ = std::fs::remove_file(&dst);
+                        return Err(e);
+                    }
+                    if write(go_w, &[1]) != Ok(1) {
+                        release_namespace_blocking(&dst, "ipc", None)?;
+                        return Err(Error::Network("IPC holder exited before release".into()));
+                    }
+                    Ok(())
+                })();
+                close(go_w).ok();
+                if let Err(e) = result {
+                    let _ = nix::sys::wait::waitpid(child, None);
+                    return Err(e);
+                }
                 Ok(child.as_raw())
             }
             ForkResult::Child => {
@@ -891,7 +903,7 @@ fn fork_ipcns_holder(
     }
 }
 
-/// Create the pod's IPC namespace when any IPC-scoped sysctl is requested.
+/// Create the Pod IPC namespace and apply any IPC-scoped sysctls.
 /// Returns the holder pid; the handle lives at `/run/nautilus/ipcns/<pod_id>`
 /// so container specs can join it by path with no extra state.
 pub async fn create_pod_ipcns(

@@ -95,6 +95,8 @@ pub struct ContainerSecurity {
     pub host_network: bool,
     pub host_pid: bool,
     pub host_ipc: bool,
+    #[serde(default)]
+    pub private_ipc: bool,
     /// CRI pid namespace mode == POD (the default): join the pod's shared
     /// PID namespace instead of creating a fresh one per container.
     #[serde(default)]
@@ -181,8 +183,7 @@ pub struct WorkloadSpec {
     pub security: Option<ContainerSecurity>,
     /// Pod network namespace path (containers join it); None = host network.
     pub network_ns: Option<String>,
-    /// Pod IPC namespace path when pod sysctls required a dedicated one;
-    /// None = container gets its own fresh IPC namespace.
+    /// Pod IPC namespace path for members using Pod IPC.
     pub ipc_ns: Option<String>,
     /// Relative path (inside the log-capture mount) where stdout/stderr are
     /// appended; "out.log" is the legacy default.

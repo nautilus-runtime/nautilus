@@ -54,7 +54,10 @@ fn isolated(config: &PodSandboxConfig) -> bool {
                                     && u.uids.is_empty()
                                     && u.gids.is_empty()
                             }) && ns.network == NamespaceMode::Pod as i32
-                                && ns.ipc == NamespaceMode::Pod as i32
+                                && matches!(
+                                    NamespaceMode::try_from(ns.ipc),
+                                    Ok(NamespaceMode::Pod | NamespaceMode::Container)
+                                )
                                 && matches!(
                                     NamespaceMode::try_from(ns.pid),
                                     Ok(NamespaceMode::Container | NamespaceMode::Pod)
@@ -122,6 +125,23 @@ impl NautilusRuntimeService {
             }
             selected.push(c);
         }
+        let shared =
+            |c: &crate::core::ContainerState| !c.security.as_ref().is_some_and(|s| s.private_ipc);
+        let shared_pod = (sandbox.ipc == crate::core::state::NativeIpc::Pod
+            && selected.iter().any(shared))
+        .then_some(sandbox.id);
+        if let Some(id) = &shared_pod {
+            let members = self.container_manager.list_containers_in_pod(id).await?;
+            if members.iter().any(|c| {
+                c.status == ContainerStatus::Running
+                    && shared(c)
+                    && !selected.iter().any(|member| member.id == c.id)
+            }) {
+                return Err(Status::failed_precondition(
+                    "checkpoint requires all running Pod IPC members",
+                ));
+            }
+        }
         let backend = RuncBackend::new(self._config.clone());
         let deadline = Deadline::new(end);
         let token = deadline.cancel.clone();
@@ -129,7 +149,7 @@ impl NautilusRuntimeService {
         let target = output.clone();
         let staged = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            backend.capture_group(selected, &target, &token)
+            backend.capture_group(selected, shared_pod.as_deref(), &target, &token)
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?;

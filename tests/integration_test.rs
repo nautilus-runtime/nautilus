@@ -318,6 +318,7 @@ async fn test_state_persistence() {
             dns_options: vec![],
             netns_holder_pid: None,
             ipc_holder_pid: None,
+            ipc: Default::default(),
             runtime_handler: "runc".to_string(),
             privileged: false,
             host_network: false,
