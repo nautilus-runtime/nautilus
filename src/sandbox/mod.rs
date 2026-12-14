@@ -9,6 +9,7 @@
 pub(crate) mod init_io;
 pub mod runc_backend;
 pub mod spec;
+pub(crate) mod userns;
 pub(crate) mod vm_backend;
 pub mod wasm_backend;
 
@@ -149,6 +150,7 @@ impl ResourceLimits {
 /// Everything a backend needs to materialize one workload.
 #[derive(Debug, Clone)]
 pub struct WorkloadSpec {
+    pub user_ns: Option<(std::path::PathBuf, crate::core::config::IdRange)>,
     /// Unique workload id (nautilus container id).
     pub id: String,
     /// OCI image reference or local WASI module path.
@@ -220,6 +222,8 @@ pub struct ImageVolume {
 /// For image mounts, host_path stays empty in persisted state and CRI status.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VolumeMount {
+    #[serde(default)]
+    pub idmap: Option<crate::core::config::IdRange>,
     pub host_path: std::path::PathBuf,
     pub container_path: String,
     pub readonly: bool,

@@ -93,6 +93,9 @@ pub struct RuntimeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuncConfig {
+    /// Exclusive pool of host UIDs and GIDs allocated to this daemon.
+    #[serde(default)]
+    pub userns_range: Option<IdRange>,
     pub path: PathBuf,
     pub root: PathBuf,
     pub systemd_cgroup: bool,
@@ -100,6 +103,27 @@ pub struct RuncConfig {
     /// "exec" (shell out to the runc binary, kept as fallback).
     #[serde(default = "default_runc_driver")]
     pub driver: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IdRange {
+    pub start: u32,
+    pub length: u32,
+}
+
+impl IdRange {
+    fn end(self) -> Option<u32> {
+        (self.start != 0 && self.length > 0).then_some(())?;
+        self.start.checked_add(self.length)
+    }
+
+    pub(crate) fn contains(self, other: Self) -> bool {
+        matches!((self.end(), other.end()), (Some(a), Some(b)) if self.start <= other.start && b <= a)
+    }
+
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.start < other.end().unwrap_or(u32::MAX) && other.start < self.end().unwrap_or(u32::MAX)
+    }
 }
 
 fn default_runc_path() -> PathBuf {
@@ -117,6 +141,7 @@ impl Default for RuncConfig {
             root: "/run/nautilus/runc".into(),
             systemd_cgroup: true,
             driver: default_runc_driver(),
+            userns_range: None,
         }
     }
 }
@@ -473,6 +498,7 @@ impl Default for Config {
                     root: "/run/nautilus/runc".into(),
                     systemd_cgroup: true,
                     driver: default_runc_driver(),
+                    userns_range: None,
                 },
                 sandboxes: SandboxesConfig::default(),
             },

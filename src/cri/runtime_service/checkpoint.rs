@@ -49,7 +49,11 @@ fn isolated(config: &PodSandboxConfig) -> bool {
                 && linux.security_context.as_ref().is_none_or(|sc| {
                     !sc.privileged
                         && sc.namespace_options.as_ref().is_none_or(|ns| {
-                            ns.network == NamespaceMode::Pod as i32
+                            ns.userns_options.as_ref().is_none_or(|u| {
+                                u.mode == NamespaceMode::Node as i32
+                                    && u.uids.is_empty()
+                                    && u.gids.is_empty()
+                            }) && ns.network == NamespaceMode::Pod as i32
                                 && ns.ipc == NamespaceMode::Pod as i32
                                 && matches!(
                                     NamespaceMode::try_from(ns.pid),
@@ -89,6 +93,7 @@ impl NautilusRuntimeService {
             .ok_or_else(|| Status::not_found("Pod not found"))?;
         if sandbox.status != PodStatus::Running
             || sandbox.runtime_handler != "runc"
+            || sandbox.userns.is_some()
             || sandbox.privileged
             || sandbox.host_network
             || sandbox.host_pid

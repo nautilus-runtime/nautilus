@@ -14,4 +14,6 @@ In `src/notify_socket.rs`, bind and connect through a pinned directory descripto
 
 In `src/process/fork.rs`, use libc fork for the intermediate child so glibc resets allocator locks after a multithreaded fork. The single-threaded intermediate still creates the final process with `CLONE_PARENT`.
 
+In `src/container/tenant_builder.rs`, join the init user namespace for mapped workloads. Fail exec if the requested namespace is missing. Check with `tests/native_userns_acceptance.py`.
+
 Recheck these changes when updating libcontainer.

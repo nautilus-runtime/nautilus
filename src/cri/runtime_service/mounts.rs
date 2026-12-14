@@ -10,8 +10,22 @@ pub(super) async fn from_cri(
     handler: &str,
     images: &ImageManager,
     recursive_supported: bool,
+    idmap: Option<crate::core::config::IdRange>,
 ) -> Result<VolumeMount, Status> {
-    if !mount.uid_mappings.is_empty() || !mount.gid_mappings.is_empty() {
+    if let Some(ids) = idmap {
+        if mount.uid_mappings != [super::mapping(ids)]
+            || mount.gid_mappings != mount.uid_mappings
+            || mount.propagation != 0
+            || mount.image.is_some()
+            || !Path::new(&mount.host_path).is_absolute()
+            || !mount.mount_options.is_empty()
+            || mount.selinux_relabel
+        {
+            return Err(Status::invalid_argument(
+                "mapped Pod requires private host mounts with matching UID and GID maps",
+            ));
+        }
+    } else if !mount.uid_mappings.is_empty() || !mount.gid_mappings.is_empty() {
         return Err(Status::unimplemented("idmapped mounts are unavailable"));
     }
     if mount.recursive_read_only {
@@ -89,6 +103,7 @@ pub(super) async fn from_cri(
         None
     };
     Ok(VolumeMount {
+        idmap,
         host_path: mount.host_path.into(),
         container_path: mount.container_path,
         readonly: mount.readonly,
@@ -106,6 +121,10 @@ pub(super) fn status(volume: &VolumeMount) -> Mount {
         propagation: oci_propagation_to_cri(&volume.propagation),
         ..Default::default()
     };
+    if let Some(ids) = volume.idmap {
+        mount.uid_mappings.push(super::mapping(ids));
+        mount.gid_mappings.push(super::mapping(ids));
+    }
     if let Some(image) = &volume.image {
         mount.image = Some(ImageSpec {
             image: image.requested.clone(),

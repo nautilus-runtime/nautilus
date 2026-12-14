@@ -167,6 +167,7 @@ mod tests {
             config.runtime.state_dir = temp.path().join("state");
             let backend = WasmBackend::new(Arc::new(config)).unwrap();
             let mut spec = WorkloadSpec {
+                user_ns: None,
                 id: "pipe".into(),
                 image_ref: module.to_string_lossy().into_owned(),
                 image_id: String::new(),
