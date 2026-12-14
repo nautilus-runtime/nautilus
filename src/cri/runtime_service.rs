@@ -1,5 +1,6 @@
 mod auto_remove;
 mod metrics;
+mod mounts;
 mod stats;
 
 use super::list_stream::{batches, ListStream};
@@ -166,23 +167,7 @@ fn container_status(c: StoredContainer, image_id: String) -> runtime::v1::Contai
         message: String::new(),
         labels: c.labels.clone(),
         annotations: c.annotations,
-        mounts: c
-            .volumes
-            .iter()
-            .map(|v| runtime::v1::Mount {
-                container_path: v.container_path.clone(),
-                host_path: v.host_path.to_string_lossy().into_owned(),
-                readonly: v.readonly,
-                selinux_relabel: false,
-                propagation: oci_propagation_to_cri(&v.propagation),
-                uid_mappings: Vec::new(),
-                gid_mappings: Vec::new(),
-                recursive_read_only: false,
-                image: None,
-                image_sub_path: String::new(),
-                mount_options: Vec::new(),
-            })
-            .collect(),
+        mounts: c.volumes.iter().map(mounts::status).collect(),
         log_path: c.log_path.unwrap_or_default(),
         resources: c
             .resources
@@ -1089,6 +1074,10 @@ impl NautilusRuntimeService {
             }
         }
 
+        let mut volumes = Vec::with_capacity(config.mounts.len());
+        for mount in config.mounts {
+            volumes.push(mounts::from_cri(mount, &pod.runtime_handler, &self.images).await?);
+        }
         let image_ref = self
             .images
             .workload_reference(&image.image)
@@ -1111,16 +1100,7 @@ impl NautilusRuntimeService {
                         command: config.command,
                         args: config.args,
                         log_path: &config.log_path,
-                        volumes: config
-                            .mounts
-                            .iter()
-                            .map(|m| crate::sandbox::VolumeMount {
-                                host_path: std::path::PathBuf::from(&m.host_path),
-                                container_path: m.container_path.clone(),
-                                readonly: m.readonly,
-                                propagation: cri_propagation_to_oci(m.propagation),
-                            })
-                            .collect(),
+                        volumes,
                         env,
                         resources,
                         security,

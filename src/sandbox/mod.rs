@@ -204,13 +204,29 @@ pub struct WorkloadSpec {
     pub open_stdin: bool,
 }
 
-/// A CRI host-path volume mount.
+/// The CRI request and immutable identity of a pulled image volume.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ImageVolume {
+    pub requested: String,
+    pub user_specified_image: String,
+    pub runtime_handler: String,
+    pub annotations: HashMap<String, String>,
+    pub image_id: String,
+    pub manifest: String,
+    pub sub_path: String,
+    pub options: Vec<String>,
+    pub recursive_read_only: bool,
+}
+
+/// For image mounts, host_path stays empty in persisted state and CRI status.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VolumeMount {
     pub host_path: std::path::PathBuf,
     pub container_path: String,
     pub readonly: bool,
     pub propagation: String,
+    #[serde(default)]
+    pub image: Option<ImageVolume>,
 }
 
 /// Result of starting a workload.

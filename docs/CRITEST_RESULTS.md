@@ -4,6 +4,44 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 原生 OCI 只读 Image Volume
+
+在 pro6000 隔离 Ubuntu 22.04 x86_64 虚机上使用 Linux `6.8.0-149-generic`、systemd、cgroup v2、libcontainer 和 critest v1.37.0。
+测试 daemon 通过 `storage.registry_mirror = "127.0.0.1:5151"` 从本机只读镜像库拉取上游测试镜像，
+沿用套件默认引用。镜像清单文件 SHA-256 为 `f65d2fce58b8dffaebd6c8368f154666d7ac92b8a892dc50c16e974fa35e5e7e`。
+本轮验证离线镜像源，未验证公网直连。每轮使用独立数据目录，Runtime 和 Image 指向同一个 CRI socket。
+
+| 全量 critest v1.37.0 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| 6.8 基线，缺少公共镜像 | 84 | 28 | 30 |
+| 补齐镜像后的基线 | 107 | 0 | 35 |
+| 补齐镜像并支持 Image Volume | 112 | 0 | 30 |
+
+旧二进制 SHA-256 为 `16969956dea32f107e9015c6242f64bb4bf462a74f00c63c1e099dbdec4f430f`，
+新二进制为 `59536f2058b6353ad655e7ca02f5443caeab29726c0a134885ecb90f48b624d6`。
+定向运行 `--ginkgo.focus='Image Volume'`，旧版选中 5 项并全部跳过，新版 5 项全部通过。
+全量运行未加 focus 或 skip，耗时 119.395 秒。按 Ginkgo 层级、用例名和行号比对 142 项，
+原有 107 项通过和 30 项跳过不变。新增通过的 5 项涵盖状态摘要、可执行的只读挂载、拒绝可写请求、
+挂载有效子目录和拒绝缺失子路径。对照最初的 6.8 基线，28 项拉取失败均转为通过。
+
+```sh
+critest --runtime-endpoint="unix://$SOCKET" --image-endpoint="unix://$SOCKET" \
+  --ginkgo.seed=41 --ginkgo.json-report=volfull.json
+python3 tests/native_image_volume_acceptance.py --socket "$SOCKET"
+```
+
+另用 crictl v1.37.0 和[专项脚本](../tests/native_image_volume_acceptance.py)验证 8 种非法挂载，
+用不同镜像作为工作负载和卷，核对卷 ID、文件挂载、目录内容、显式 `noexec` 和内核只读标志。
+在一次性节点上另行删除已创建容器的卷镜像并重启 daemon。使用临时 systemd 单元默认的
+`KillMode=control-group` 时，重启杀死 Pod 辅助进程，创建 init 时 clone 返回 `ENOMEM`。
+单独改为[发布单元](../packaging/nautilusd.service.in)的 `KillMode=process` 后通过，
+同时启用 `Delegate=yes` 也通过。两次都核对了重启前后的挂载状态、启动后的文件内容和删除后的 bundle 清理。
+
+Linux 上 `cargo test --locked -- --test-threads=1` 共 152 项通过、0 项失败、8 项忽略，
+包括旧挂载记录反序列化、镜像内符号链接解析与特殊文件拒绝。仓库级 `cargo fmt --check`
+仍有 31 个文件存在差异，`cargo clippy --locked -- -D warnings` 仍报 29 项错误。
+与基线比较，格式检查涉及的文件集合及 Clippy 按文件和消息统计的诊断一致。
+
 ## 2026-12-14 隔离节点的 CRI 镜像拉取
 
 在 pro6000 的 Ubuntu 22.04.5 x86_64 虚机上运行 Linux `6.8.0-149-generic`、systemd、cgroup v2、libcontainer 和 critest v1.37.0。沿用下节的 `nautilusd` 二进制，`2e58114` 只增加测试及文档。runtime 和 image 均指向当轮新建 daemon 的同一 socket，使用独立空数据目录和 `--ginkgo.seed=41`。未修改宿主内核或生产配置。

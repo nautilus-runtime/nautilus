@@ -6,6 +6,8 @@
 //! This is the foundation of the single-binary edge story: no container CLI
 //! anywhere on the host.
 
+pub(crate) mod volume;
+
 use crate::core::{Config, Error, Result};
 use oci_distribution::client::{current_platform_resolver, ClientConfig, ClientProtocol};
 use oci_distribution::manifest::{

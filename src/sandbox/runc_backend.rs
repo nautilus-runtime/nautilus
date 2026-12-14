@@ -1019,7 +1019,7 @@ impl RuncBackend {
         if volumes.iter().any(|v| v.propagation == "rshared") {
             spec["linux"]["rootfsPropagation"] = serde_json::json!("rshared");
         }
-        // CRI host-path volumes.
+        // CRI host paths and private image volumes.
         for v in volumes {
             // Propagation requires the HOST side of a bind to carry the shared
             // flag, otherwise mounts made inside the container never reach
@@ -1031,13 +1031,17 @@ impl RuncBackend {
                     .args(["--make-rshared", &v.host_path.to_string_lossy()])
                     .output();
             }
-            // rbind (not plain bind): submounts of the host path (e.g. a tmpfs
-            // the kubelet mounted inside the volume) must appear in the
-            // container — critest readonly-mounts relies on it.
-            let mut options = vec![
-                "rbind".to_string(),
-                if v.readonly { "ro" } else { "rw" }.to_string(),
-            ];
+            let mut options = if let Some(image) = &v.image {
+                // Never import submounts from the private unpacked tree.
+                let mut flags = vec!["bind".into(), "ro".into(), "nosuid".into(), "nodev".into()];
+                if image.options.iter().any(|o| o == "noexec") {
+                    flags.push("noexec".into());
+                }
+                flags
+            } else {
+                // Host paths need rbind to include kubelet-created submounts.
+                vec!["rbind".into(), if v.readonly { "ro" } else { "rw" }.into()]
+            };
             // Propagation per the CRI request (rprivate/rslave/rshared);
             // anything else the OCI layer may not parse falls back to
             // rprivate, the CRI default.
@@ -1240,7 +1244,8 @@ impl RuncBackend {
         // Scratch-style images ship no shell; detect once for both the exec
         // strategy and the log-capture mount.
         let backend = self.clone();
-        let spec = spec.clone();
+        let mut spec = spec.clone();
+        crate::storage::pull::volume::prepare(&self.config, bundle, &mut spec.volumes).await?;
         let bundle = bundle.to_owned();
         let id = spec.id.clone();
         let image = spec.image_ref.clone();
