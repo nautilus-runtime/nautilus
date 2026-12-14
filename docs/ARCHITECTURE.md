@@ -347,7 +347,11 @@ nri_socket = "/run/nautilus/nri.sock"
 - 使用与 CRI 不同的绝对路径。父目录必须已存在、归 root 所有，且组和其他用户不可写。socket 权限为 0600，检查对端 UID 为 0。插件可以看到 Pod 和容器的标识、标签、注解等元数据，并能拒绝创建或启动，只允许连接受信任的插件。
 - 注册后先 Configure，再发送已发布的 Pod 和容器快照。Synchronize 与状态发布互斥，并发创建的容器会出现在快照或随后的回调中。按两位数字索引顺序调用订阅的插件。注册与配置各有 5 秒时限，单次插件调用时限 10 秒。单条消息上限 4 MiB，大于上限的同步快照会导致注册失败。
 - RunPodSandbox 和 CreateContainer 回调成功后才发布对象。StartContainer 在执行前调用。已连接的插件拒绝准入会使该次 CRI 操作失败。PostCreateContainer、PostStartContainer、StopContainer 和 RemoveContainer 跟随状态提交。自然退出也会发出停止通知。StopPodSandbox 发生在工作负载停止后、拆除网络前。RemovePodSandbox 跟随持久状态删除。通知失败记录警告，继续清理。
-- 本版支持外部插件的生命周期观察与准入。没有必需插件清单，断开连接的插件不会阻止后续请求。不得依赖可断开的插件实施强制安全策略。创建时请求调整、更新或驱逐会导致创建失败。同步时请求更新会导致注册失败。主动 UpdateContainers 返回 Unimplemented，停止时的更新请求只记录警告。资源更新回调、插件自动发现、VM 和 WASI 事件暂未实现。
+- 插件可以影响节点上其他工作负载的资源和可用性。仅接入受信任的管理员插件。断开的插件不会阻止后续请求，不可用作强制安全策略。Agent 会话的固定限额禁止插件调整，也不接受插件驱逐。
+- 按 [NRI v0.12.2 协议](https://github.com/containerd/nri/blob/v0.12.2/pkg/api/api.proto)区分创建调整、CRI 更新回调和主动请求。与 [containerd v2.4.2 的 NRI 接入](https://github.com/containerd/containerd/blob/v2.4.2/internal/nri/nri.go)相比，当前仅接受内存上限、CPU 份额、配额和周期。显式零、无效范围、同一次回调链内重复声明同一字段或混入其他已知字段会拒绝整个调整。快照和通知提供这四项已设限额。
+- CreateContainer 允许调整当前容器。后续插件看到之前的调整，准入后才持久化，启动前刷新 OCI 配置。CRI 更新先调用 UpdateContainer，可改写本次目标的资源。成功提交后 PostUpdateContainer 报告最终值。两种驱动都复用持久化回滚记录和 cgroup v2 写入及回读，外部 runc 先核对 bundle 的 init PID 和对应 cgroup。
+- 回调外调用 Runtime.UpdateContainers 时，每连接一次只接受一项请求。每批最多 64 个不同 ID，逐容器独立提交，失败项按 ignore_failure 返回。单独请求一次驱逐一个运行中容器，停止后保留 CRI 退出记录，可重试。主动更新不递归触发更新回调。驱逐可收到 StopContainer 通知。
+- 暂不支持回调中嵌套主动请求、创建或更新时附带其他容器操作、插件自动发现、VM 和 WASI 事件。同步时请求更新会导致注册失败，停止时的更新请求只记录警告。
 
 ### 4.9 状态与配置
 

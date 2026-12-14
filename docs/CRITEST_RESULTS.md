@@ -4,6 +4,23 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-21 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `a8213a4`。Linux 格式与严格 Clippy 通过，串行测试 210 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与 NT-20 逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+使用 [Go 测试插件](../tests/fixtures/nri-plugin/main.go) 的 NRI v0.12.2 与 ttrpc v1.2.7，在两个节点运行 [NRI 专项](../tests/native_nri.py)。旧版拒绝创建后残留内部输出目录，首轮实现还发现外部 runc 在启动时未刷新准备好的 OCI 配置，且原有热更新路径仅接受 libcontainer。修复后验证如下。
+
+- 拒绝、掉线、非法周期、重复字段声明均不发布容器，不遗留输出目录。两插件按顺序组合 96 MiB 与半核，启动前 CRI 状态和启动后实际 cgroup 均一致。
+- 非法参数、4 KiB 内存并改 CPU、重复 ID 均被拒绝且 CPU 与内存不变。主动扩至 128 MiB，重连同步相同。拒绝一次 64 MiB CRI 请求，再将 113 MiB 请求调整为 112 MiB，核对提交后回调、CRI 状态及实际 cgroup。主动调回 128 MiB，驱逐触发停止回调，状态退出且重复驱逐成功。停止或删除后更新失败。
+- [Agent 专项](../tests/native_agent.py) 增加 `--plugin`，验证固定限额不可改写及不可驱逐。重启后两轮按期限清场，分别耗时 12.12 秒和 12.18 秒。两节点完整回归后均通过挂载、进程和命名空间清场检查。
+
+在隔离节点执行，可从 `tests/fixtures/nri-plugin` 运行 `go build -o /root/nt/nri-plugin .`，两个专项使用同一插件路径。按[节点回归脚本](../scripts/verify_cri_node.py)准备 daemon、镜像缓存及样例配置。测试范围和未支持的回调见[架构说明](ARCHITECTURE.md#可选-nri-生命周期插件)。
+
 ## NT-20 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `31f78b9`。Linux 格式与严格 Clippy 通过，串行测试 208 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与NT-19逐项一致，跳过 5 项可选基准。
