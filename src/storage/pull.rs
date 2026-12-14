@@ -6,6 +6,7 @@
 //! This is the foundation of the single-binary edge story: no container CLI
 //! anywhere on the host.
 
+pub(super) mod archive;
 pub(crate) mod gc;
 pub(crate) mod hosts;
 use hosts::Transport;
@@ -167,6 +168,25 @@ async fn load_cached(config: &Config, reference: &Reference) -> Option<CachedIma
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+struct Originals {
+    manifest: String,
+    config: String,
+}
+
+impl Originals {
+    fn new(manifest: Vec<u8>, config: Vec<u8>) -> Result<Self> {
+        let json = |bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| Error::Image("invalid UTF-8 in OCI metadata".into()))
+        };
+        Ok(Self {
+            manifest: json(manifest)?,
+            config: json(config)?,
+        })
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct CachedManifestFile {
     manifest: OciImageManifest,
     config: oci_distribution::config::ConfigFile,
@@ -174,6 +194,9 @@ struct CachedManifestFile {
     image_id: String,
     #[serde(default)]
     manifest_digest: String,
+    // Re-serializing OCI types can lose extensions and changes content digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    originals: Option<Originals>,
 }
 
 /// AsyncWriter that hashes what it forwards, for on-the-fly digest checks.
@@ -267,7 +290,7 @@ async fn pull_manifest(
     client: &Transport<'_>,
     reference: &Reference,
     size: Option<i64>,
-) -> Result<(OciManifest, String)> {
+) -> Result<(OciManifest, String, Vec<u8>)> {
     let (body, reported_digest) = client.manifest(reference).await?;
     if let Some(size) = size {
         verify_size(&body, size)?;
@@ -293,16 +316,17 @@ async fn pull_manifest(
     Ok((
         manifest,
         reference.digest().map_or(reported_digest, str::to_owned),
+        body,
     ))
 }
 
 async fn pull_image_manifest(
     client: &Transport<'_>,
     reference: &Reference,
-) -> Result<(OciImageManifest, String)> {
-    let (manifest, digest) = pull_manifest(client, reference, None).await?;
+) -> Result<(OciImageManifest, String, Vec<u8>)> {
+    let (manifest, digest, body) = pull_manifest(client, reference, None).await?;
     match manifest {
-        OciManifest::Image(image) => Ok((image, digest)),
+        OciManifest::Image(image) => Ok((image, digest, body)),
         OciManifest::ImageIndex(index) => {
             let entry = current_platform_resolver(&index.manifests)
                 .and_then(|digest| index.manifests.iter().find(|entry| entry.digest == digest))
@@ -316,7 +340,7 @@ async fn pull_image_manifest(
                 entry.digest.clone(),
             );
             match pull_manifest(client, &pinned, Some(entry.size)).await? {
-                (OciManifest::Image(image), digest) => Ok((image, digest)),
+                (OciManifest::Image(image), digest, body) => Ok((image, digest, body)),
                 _ => Err(Error::Image(format!(
                     "expected an image manifest at {pinned}"
                 ))),
@@ -366,7 +390,7 @@ impl CachedImage {
         publish_ref: bool,
     ) -> Result<Self> {
         let client = Transport::new(config, requested, reference, auth)?;
-        let (manifest, manifest_digest) = pull_image_manifest(&client, reference).await?;
+        let (manifest, manifest_digest, body) = pull_image_manifest(&client, reference).await?;
 
         check_size(config, &manifest)?;
         for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
@@ -439,6 +463,7 @@ impl CachedImage {
             config: config_file.clone(),
             image_id: image_id.clone(),
             manifest_digest: manifest_digest.clone(),
+            originals: Some(Originals::new(body, cfg_bytes)?),
         };
         let json = serde_json::to_vec(&cache_file)?;
         let immutable = Reference::with_digest(
@@ -511,6 +536,15 @@ pub(super) async fn stage_pull(
     auth: RegistryAuth,
 ) -> Result<(String, Option<super::snapshot::StagedTree>)> {
     let (pinned, cached) = fetch_for_pull(config, image_ref, auth).await?;
+    stage_cached(lease, config, pinned, cached).await
+}
+
+async fn stage_cached(
+    lease: super::image::ContentLease,
+    config: &Config,
+    pinned: String,
+    cached: CachedImage,
+) -> Result<(String, Option<super::snapshot::StagedTree>)> {
     if !config.storage.overlay.enabled {
         return Ok((pinned, None));
     }
@@ -916,6 +950,7 @@ mod tests {
             config: Default::default(),
             image_id: String::new(),
             manifest_digest: manifest_digest.clone(),
+            originals: None,
         };
         std::fs::write(
             manifest_cache_path(&cfg, &tag),

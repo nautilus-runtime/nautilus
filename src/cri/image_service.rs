@@ -7,9 +7,9 @@ use oci_distribution::secrets::RegistryAuth;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NautilusImageService {
-    _config: Arc<Config>,
+    pub(super) config: Arc<Config>,
     _state_manager: Arc<StateManager>,
     image_manager: Arc<ImageManager>,
 }
@@ -19,7 +19,7 @@ impl NautilusImageService {
         let image_manager = Arc::new(ImageManager::new(config.clone()));
 
         Self {
-            _config: config,
+            config,
             _state_manager: state_manager,
             image_manager,
         }

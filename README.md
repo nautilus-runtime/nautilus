@@ -114,6 +114,19 @@ sudo nautilus stop demo
 sudo nautilus rm demo
 ```
 
+### Transfer a Linux image offline
+
+Use matching CLI and daemon builds on each node. Transfer the resulting tar to a node with the same CPU architecture, then run the last two commands there.
+
+```sh
+sudo nautilus pull busybox:1.36
+sudo nautilus save -o busybox.tar busybox:1.36
+sudo nautilus load -i busybox.tar --tag offline.example/busybox:1.36
+sudo nautilus run --rm offline.example/busybox:1.36 echo offline
+```
+
+The archive uses the [OCI image layout](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-layout.md) with one resolved platform manifest and SHA-256 layers. The daemon supports Linux amd64 and arm64 for this operation. Re-pull legacy images by tag to retain the original manifest and config bytes. Save refuses to overwrite an existing file. Load requires a local name and can update an existing tag. It verifies content before publishing and reuses matching layers. The temporary tar needs space in the daemon image directory. The image size limit still applies, with up to 40 MiB of additional archive overhead. Use trusted sources. Digest checks alone do not identify the publisher.
+
 ### Run a WebAssembly command
 
 If you have a WASI Preview 1 command compiled as `hello.wasm`, run it from the directory containing the module.
