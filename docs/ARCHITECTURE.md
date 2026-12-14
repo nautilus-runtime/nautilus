@@ -138,8 +138,8 @@ pub trait Sandbox: Send + Sync {
 - CRI LinuxContainerResources → `ResourceLimits` → OCI `linux.resources`
   (cpu shares/quota/period/cpuset/memory,仅写非零约束)。
 - **init stdio** 使用可经 `/proc/self/fd` 重开的 pipe，TTY 容器使用独立 devpts 内的 PTY。阻塞读写线程将输出写入 CRI 日志，并通过有界队列送给 Attach 客户端。
-- OOM 归因:start 时记录 system.slice oom_kill 基线 + 30ms 轮询 scope
-  memory.events + `oom_killed()` 兜底;exit 137 → reason=OOMKilled。
+- 两个驱动都在 create 后、start 前记录 init 的 cgroup 和父级 `oom_kill` 基线。结合自身 `memory.events` 采样和父级回读判断退出码 137 是否为 OOMKilled。外部驱动按 bundle 的 init PID、OCI cgroupsPath 和实际成员关系定位 cgroup v2，拒绝采集其他容器的 scope。
+- 外部驱动在 daemon 启动时启用 Linux child subreaper。runc 分离出的 init 和 exec 进程由 daemon 按 PID 回收。删除 HostPID 工作负载时，其他进程组的子进程也可能被收养。删除后用 pidfd 和所属 cgroup 核对身份，只回收该容器的已退出子进程。
 - 日志:CRI LogPath 标准落盘(RFC3339 行格式、append、rotate 后 reopen)。
 
 #### 单容器检查点
@@ -257,11 +257,10 @@ VM 和 WASI 不接受镜像卷。
 - Go 客户端 SPDY 请求流不带 `:path` 伪头 → 用 parse_upgrade_request +
   Connection::serve 自行拼装解析路径
 - 退出码走 error 流 metav1.Status JSON(空 EOF = 成功);v1 portforward 纯字节中继
-- 后端 `SandboxBackend::exec_stream`:libcontainer tenant + socketpair stdio,
-  WNOHANG reap;断连 SIGKILL 防泄漏
+- 两个原生驱动的 `SandboxBackend::exec_stream` 使用独立管道传递 stdin、stdout 和 stderr。外部驱动通过 `runc exec --detach --pid-file` 取得容器内命令对应的宿主 PID。断连时关闭退出结果接收端，负责 waitpid 的工作线程只向仍未回收的子进程发出 SIGKILL。外部 ExecSync 同样在超时后终止并回收该命令。
 
 - 原生 OCI Attach 的 token 绑定现有 init 实例。首个输出客户端最多回读每个通道最早的 16 KiB，随后接收实时输出。stdin 同时由一个客户端使用。断开连接释放其写入权，`stdinOnce` 同时关闭 pipe 写端或向 canonical PTY 发送 EOF 字符。
-- 原生 OCI Attach 要求默认的 libcontainer 驱动，且 init 由当前 daemon 启动。原生 Exec 单独使用 tenant 进程，仍使用非终端 stdio。
+- 原生 OCI Attach 要求 init 由当前 daemon 启动。两个驱动均支持非终端 Attach，init PTY 仍要求 libcontainer。原生 Exec 单独使用 tenant 进程，仍使用非终端 stdio。
 - WASI Preview 1 Attach 连接当前执行实例的异步管道。启用 stdin 后，模块可在连接前等待输入，`stdinOnce` 在客户端结束输入时交付 EOF。Attach 分开转发 stdout 和 stderr，并保留本地模块的原始日志及 OCI 打包模块的 CRI 日志格式。Stop 可以取消正在等待输入的任务。
 
 ### 4.7 安全

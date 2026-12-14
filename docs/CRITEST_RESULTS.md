@@ -4,6 +4,39 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 外部 runc 的退出码、流式交互和 Pod 指标
+
+在 pro6000 的两个隔离 x86_64 节点上使用 Linux `6.8.0-149-generic`、systemd、cgroup v2 和 runc v1.5.3。
+代码 `d162378`，daemon SHA-256 为 `b93d4fd19d0329bac21f51610bf43438716af618e603378c23c996306cd0ed66`。
+沿用 #42 的镜像摘要和镜像源。critest v1.37.0 使用 seed 41，runtime 和 image 指向各自节点的同一个测试 socket，全量运行，无过滤。
+
+| 驱动 | 版本 | 通过 | 失败 | 跳过 |
+| --- | --- | ---: | ---: | ---: |
+| 外部 runc | 主线 `e6db249` | 105 | 9 | 28 |
+| 外部 runc | `d162378` | 114 | 0 | 28 |
+| libcontainer | `d162378` | 118 | 0 | 24 |
+
+按层级、名称和源位置比对全部 142 项。外部驱动原有的 105 项通过和 28 项跳过保持不变，以下 9 项由失败转为通过。
+
+- 退出码和 OOM 归因共 4 项。daemon 收养分离的 init，返回实际退出码，内存耗尽时报告 137 和 OOMKilled。三项 AppArmor 用例恢复正确退出码，未修改策略。
+- ExecSync 超时、两项流式 Exec 和 Attach 共 4 项。超时和断连会终止并回收 exec 进程。外部驱动支持非终端 init 的 Attach。Exec 的 `tty=true` 用例验证流式交互，未验证真实 PTY 或窗口调整。
+- ListPodSandboxMetrics 共 1 项。校验 init PID、OCI 配置和 cgroup v2 成员关系后，读取该容器 scope 的实际计数。
+
+默认驱动的 142 项状态与 #42 完全一致。两套均无镜像拉取失败，结束时 daemon 均无残留子进程。外部驱动仍比默认驱动多跳过 4 项递归只读挂载。
+
+### 专项复验
+
+在独占的外部 runc 测试节点预拉包含 `setsid` 的 BusyBox 镜像，使用 root、crictl 和 runc 运行以下测试。
+
+```sh
+python3 tests/external_runc_acceptance.py --socket "$SOCKET" --daemon-pid "$DAEMON_PID" --image "$IMAGE"
+```
+
+连续三轮验证 init 返回 37、两类 exec 断连、超时后重试和 HostPID 下跨进程组的子进程回收。
+另验证命令启动失败、64 KiB 二进制流往返，以及 8 轮客户端断连与停止 Pod 并发、随后删除 Pod 的清理结果。
+使用 CRIU 4.3.1 和普通根目录复验同节点 Pod 恢复与回滚，
+并由 kubelet v1.37.2 验证单容器检查点导出、拒绝覆盖以及源进程继续运行。
+
 ## 2026-12-14 外部 runc 检查点与同节点 Pod 恢复（#42）
 
 pro6000 两个隔离的 x86_64 节点均运行 Linux `6.8.0-149-generic`、systemd、cgroup v2 和 runc v1.5.3。
