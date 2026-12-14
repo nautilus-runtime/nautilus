@@ -341,7 +341,13 @@ impl PodVmStore {
                 }
             }
         });
-        let result = match lease.launch(&mut owner, &assets, resources, network).await {
+        let result = match crate::metrics::observe(
+            "vm",
+            "launch",
+            lease.launch(&mut owner, &assets, resources, network),
+        )
+        .await
+        {
             Err(cause) => match lease.remove(&mut owner).await {
                 Ok(()) => Err(cause),
                 Err(cleanup) => Err(io::Error::new(
@@ -457,7 +463,7 @@ impl PodVmStore {
     }
 
     pub async fn remove(&self, id: &str) -> io::Result<()> {
-        self.remove_if(id, None).await
+        crate::metrics::observe("vm", "remove", self.remove_if(id, None)).await
     }
 
     async fn remove_if(&self, id: &str, nonce: Option<&str>) -> io::Result<()> {

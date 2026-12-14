@@ -130,6 +130,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .to_owned()
         });
 
+    let _metrics = nautilus::metrics::serve(config.metrics.listen).await?;
     // Initialize state manager
     let state_dir = &config.runtime.state_dir;
     fs::create_dir_all(state_dir)?;
@@ -196,6 +197,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // Start gRPC server
     let server = Server::builder()
+        .layer(
+            tower::ServiceBuilder::new().option_layer(
+                config_arc
+                    .metrics
+                    .listen
+                    .map(|_| nautilus::metrics::RpcLayer),
+            ),
+        )
         .add_service(RuntimeServiceServer::new(runtime_service))
         .add_service(
             nautilus::proto::transfer::image_transfer_server::ImageTransferServer::new(

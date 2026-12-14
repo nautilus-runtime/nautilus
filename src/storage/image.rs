@@ -222,7 +222,12 @@ impl ImageManager {
         let _ = progress_callback; // Suppress unused warning until implementation is complete
         log::info!("Pulling image: {}", image_ref);
 
-        self.install(image_ref, Source::Remote(auth)).await
+        crate::metrics::observe(
+            "storage",
+            "pull",
+            self.install(image_ref, Source::Remote(auth)),
+        )
+        .await
     }
 
     pub(crate) async fn import(&self, tag: &str, file: std::fs::File) -> Result<String> {
@@ -231,7 +236,12 @@ impl ImageManager {
                 "expected an image name with an optional tag".into(),
             ));
         }
-        self.install(tag, Source::Archive(file)).await
+        crate::metrics::observe(
+            "storage",
+            "import",
+            self.install(tag, Source::Archive(file)),
+        )
+        .await
     }
 
     pub(crate) async fn export(&self, image: &str) -> Result<std::fs::File> {
@@ -755,7 +765,13 @@ impl ImageManager {
                     let (Some(images), Some(state)) = (images.upgrade(), state.upgrade()) else {
                         break;
                     };
-                    match images.collect_retired(&state).await {
+                    match crate::metrics::observe(
+                        "storage",
+                        "collect",
+                        images.collect_retired(&state),
+                    )
+                    .await
+                    {
                         Ok(true) => interval,
                         Ok(false) => Duration::from_secs(1),
                         Err(error) => {
