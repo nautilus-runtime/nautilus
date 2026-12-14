@@ -319,16 +319,15 @@ pub trait SandboxBackend: Send + Sync {
         ))
     }
 
-    /// Run a command inside a RUNNING workload with live stdio pipes, for the
-    /// CRI streaming exec/attach interfaces. The process keeps running after
-    /// this call returns; the caller drives it through `ExecStreams` and must
-    /// kill `pid` when the client disconnects.
+    /// Request live exec. A terminal receiver carries (width, height) changes.
+    /// Drop the exit receiver on disconnect so the backend can reap the child.
     async fn exec_stream(
         &self,
         _id: &str,
         _args: &[String],
         _env: &[(String, String)],
         _cwd: Option<&str>,
+        _terminal: Option<tokio::sync::mpsc::Receiver<(u16, u16)>>,
     ) -> Result<ExecStreams> {
         Err(Error::Runtime(
             "exec_stream is not supported by this sandbox backend".to_string(),

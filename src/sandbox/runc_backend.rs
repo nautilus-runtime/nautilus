@@ -19,6 +19,7 @@ use super::init_io::InitIo;
 use super::ResourceLimits;
 
 pub(crate) mod checkpoint;
+mod console;
 mod external;
 pub(crate) mod recursive;
 mod resize;
@@ -1313,9 +1314,6 @@ impl SandboxBackend for RuncBackend {
     }
 
     async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<PreparedImage> {
-        if spec.tty && self.driver() == Driver::Exec {
-            return Err(Error::Runtime("native init TTY requires the libcontainer driver".into()));
-        }
         let bundle = self.bundle_dir(&spec.id);
         if self.check_pod_checkpoint().is_ok() {
             self.ensure_checkpoint_key().await?;
@@ -1398,7 +1396,11 @@ impl SandboxBackend for RuncBackend {
         args: &[String],
         env: &[(String, String)],
         cwd: Option<&str>,
+        terminal: Option<tokio::sync::mpsc::Receiver<(u16, u16)>>,
     ) -> Result<crate::sandbox::ExecStreams> {
+        if let (Driver::Exec, Some(sizes)) = (self.driver(), terminal) {
+            return Ok(self.external_terminal(id, args, env, cwd, sizes));
+        }
         self.exec_stream_native(id, args, env, cwd).await
     }
 }
@@ -1749,7 +1751,7 @@ impl RuncBackend {
                 if backend.driver() == Driver::Exec {
                     return backend.launch_external_exec(
                         &id, &cmd_args, &env, cwd_p.as_deref(),
-                        [c_in_fd.into(), c_out_fd.into(), c_err_fd.into()],
+                        [c_in_fd.into(), c_out_fd.into(), c_err_fd.into()], None,
                     );
                 }
                 let root = backend.lc_root();
@@ -1813,12 +1815,19 @@ impl RuncBackend {
     async fn start_exec(&self, spec: &WorkloadSpec) -> Result<StartOutcome> {
         let bundle = self.bundle_dir(&spec.id);
 
+        // A prepared bundle can outlive the daemon or a runtime upgrade.
+        // Never allow a replacement runc to silently ignore rro.
+        if spec.volumes.iter().any(|v| v.recursive_read_only && v.image.is_none())
+            && !recursive::external_supported(&self.config.runtime.runc.path).await
+        {
+            return Err(Error::Precondition("runc does not support recursive read-only mounts".into()));
+        }
         // Inherit pipes, not host log files. CRIU reconnects external pipe
         // descriptors to the new CRI logger on restore.
         let (out, stdout) = std::io::pipe()?;
         let (err, stderr) = std::io::pipe()?;
         use std::process::Stdio;
-        let (stdin, input) = if spec.open_stdin {
+        let (stdin, input) = if spec.open_stdin && !spec.tty {
             let (reader, writer) = std::io::pipe()?;
             let fd = std::os::fd::OwnedFd::from(writer);
             (Stdio::from(reader), Some(Arc::new(std::fs::File::from(fd))))
@@ -1827,16 +1836,27 @@ impl RuncBackend {
         };
         let backend = self.clone();
         let id = spec.id.clone();
-        let (pid, scope, baseline) = tokio::task::spawn_blocking(move || {
+        let tty = spec.tty;
+        let (pid, scope, baseline, terminal) = tokio::task::spawn_blocking(move || {
             crate::storage::snapshot::with_view(&bundle, || {
                 let pidfile = bundle.join("init.pid");
                 let restore = bundle.join("restore-required").try_exists()?;
+                let console = tty.then(console::Console::bind).transpose()?;
                 if restore {
                     backend.restore_process(&bundle, &id, stdout.into(), stderr.into())?;
                 } else {
+                    let pid_path = pidfile.to_string_lossy();
+                    let bundle_path = bundle.to_string_lossy();
+                    let mut args = vec!["create", "--pid-file", &pid_path, "-b", &bundle_path];
+                    let socket;
+                    if let Some(listener) = &console {
+                        socket = listener.path.to_string_lossy();
+                        args.extend(["--console-socket", socket.as_ref()]);
+                    }
+                    args.push(&id);
                     backend.run_runc_lifecycle(
                         &bundle,
-                        &["create", "--pid-file", &pidfile.to_string_lossy(), "-b", &bundle.to_string_lossy(), &id],
+                        &args,
                         "runc create",
                         stdin,
                         stdout.into(),
@@ -1844,6 +1864,17 @@ impl RuncBackend {
                     )?;
                 }
                 let pid = external::read_pid(&pidfile)?;
+                let terminal = match console.map(console::Console::receive).transpose() {
+                    Ok(master) => master.map(Arc::new),
+                    Err(e) => {
+                        backend.run_runc_lifecycle(
+                            &bundle, &["delete", "--force", &id], "runc delete",
+                            Stdio::null(), Stdio::null(), Stdio::null(),
+                        )?;
+                        let _ = external::wait_tenant(pid, || true);
+                        return Err(e);
+                    }
+                };
                 let (scope, baseline) = oom_sources(pid);
                 if !restore {
                     backend.run_runc_lifecycle(
@@ -1851,18 +1882,24 @@ impl RuncBackend {
                         Stdio::null(), Stdio::null(), Stdio::null(),
                     )?;
                 }
-                Ok((pid, scope, baseline))
+                Ok((pid, scope, baseline, terminal))
             })
         })
         .await
         .map_err(|e| Error::Runtime(format!("runc view worker: {e}")))??;
 
         watch_oom(&spec.id, scope, baseline);
-        let io = Arc::new(InitIo::new(pid, input, None, spec.stdin_once));
+        let input = if spec.open_stdin && tty { terminal.clone() } else { input };
+        let io = Arc::new(InitIo::new(pid, input, terminal.clone(), spec.stdin_once));
         let log = spec.output_dir.join(&spec.log_relpath);
-        for (stream, reader) in [("stdout", out), ("stderr", err)] {
-            let fd = std::os::fd::OwnedFd::from(reader);
-            Self::spawn_output_logger(Arc::new(fd.into()), &log, stream, io.clone());
+        if let Some(master) = terminal {
+            Self::spawn_output_logger(master, &log, "stdout", io.clone());
+            io.stderr.finish();
+        } else {
+            for (stream, reader) in [("stdout", out), ("stderr", err)] {
+                let fd = std::os::fd::OwnedFd::from(reader);
+                Self::spawn_output_logger(Arc::new(fd.into()), &log, stream, io.clone());
+            }
         }
         init_ios().lock().unwrap().insert(spec.id.clone(), io);
 
