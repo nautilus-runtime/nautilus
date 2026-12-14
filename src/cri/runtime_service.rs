@@ -373,6 +373,26 @@ fn validate_vm_pod(
     Ok(())
 }
 
+/// The readiness worker owns a temporary VM attempt. On shutdown, prevent
+/// retries and allow its in-flight rollback to finish before Tokio exits.
+pub struct VmProbe {
+    stop: tokio_util::sync::CancellationToken,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl VmProbe {
+    pub async fn shutdown(self) {
+        self.stop.cancel();
+        match tokio::time::timeout(std::time::Duration::from_secs(8), self.worker).await {
+            Ok(Ok(())) => (),
+            Ok(Err(error)) => tracing::warn!(%error, "VM readiness worker failed during shutdown"),
+            Err(_) => {
+                tracing::warn!("VM readiness cleanup still pending, retaining journal for restart")
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct VmReadiness {
     ready: std::sync::atomic::AtomicBool,
@@ -624,36 +644,47 @@ impl NautilusRuntimeService {
         self.container_manager.recover_guest_containers().await
     }
 
-    pub fn start_vm_readiness_probe(&self) {
+    pub fn start_vm_readiness_probe(&self) -> Option<VmProbe> {
         if !self._config.runtime.sandboxes.vm_workloads_enabled
             || !self._config.runtime.runc.systemd_cgroup
         {
-            return;
+            return None;
         }
         let manager = self.pod_manager.clone();
         let health = self.vm_ready.clone();
-        tokio::spawn(async move {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let shutdown = stop.clone();
+        let worker = tokio::spawn(async move {
             let mut delay = 5;
-            loop {
+            while !shutdown.is_cancelled() {
+                // Cancel only the wait between probes. Dropping the attempt
+                // mid-ADD may leave a mounted netns until startup recovery.
                 match manager.probe_workloads().await {
                     Ok(()) => {
                         health
                             .ready
                             .store(true, std::sync::atomic::Ordering::Release);
                         delay = 5;
-                        health.recheck.notified().await;
+                        tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            _ = health.recheck.notified() => (),
+                        }
                     }
                     Err(error) => {
                         health
                             .ready
                             .store(false, std::sync::atomic::Ordering::Release);
                         tracing::warn!(%error, delay, "VM handler readiness probe failed");
-                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                        tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => (),
+                        }
                         delay = (delay * 2).min(60);
                     }
                 }
             }
         });
+        Some(VmProbe { stop, worker })
     }
 
     async fn release_pod_resources(
