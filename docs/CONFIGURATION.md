@@ -137,3 +137,24 @@ python3 tests/native_cdi.py --daemon /path/nautilusd --cache /path/cache --drive
 ```
 
 切换到 `--driver exec` 重复两种测试。插件只发布一个测试资源，实际 GPU 调度和推理需要独立硬件验收。
+
+## 节点工作区
+
+`nautilus workspace` 通过 daemon 的 Unix socket 管理 `storage.root_dir/.workspaces-v1` 下的独立目录。使用绝对、无符号链接的存储路径，留足克隆和归档的临时空间。工作区独立于容器、Pod 和镜像生命周期，需显式删除。
+
+```sh
+nautilus workspace create source
+nautilus run --rm --workspace source busybox:latest sh -c 'echo hello >/workspace/message'
+nautilus workspace clone source experiment
+nautilus workspace snapshot source -o source.tar
+nautilus workspace restore recovered -i source.tar
+nautilus workspace ls
+nautilus workspace rm experiment
+nautilus workspace rm recovered
+nautilus workspace rm source
+```
+
+- 名称限 1 至 64 个 ASCII 字符，首位为字母或数字，其余可加点、下划线和短横线。一个容器至多挂载一个工作区，固定在 `/workspace`。支持原生 OCI 和已启用的 Pod VM。原生挂载使用私有 bind、nosuid、nodev。VM 还受 virtio-fs 卷的 noexec 限制。用户映射和 WASM 暂不支持。
+- 一个容器从创建到移除独占工作区，包括停止后仍可启动的容器。执行快照、克隆或删除前，先移除占用者。daemon 在准备容器时串行检查工作区代次和已持久化的挂载记录，重启后仍生效。名称复用会分配新的目录标识。管理员须独占管理存储根，直接修改目录或另行绑定宿主路径不在一致性保证内。
+- 克隆执行完整复制，原件和副本独立写入。快照使用 POSIX ustar，末尾追加 512 字节校验块（NTWS0001、前面全部数据的 SHA-256、补零）。可用 tar 查看，恢复要求保留原文件。校验只能发现损坏，来源仍须可信。恢复采用独立临时目录，成功后一次重命名发布。输出文件和同名工作区均禁止覆盖。删除可重试。
+- 当前单份快照最多 4 GiB、10 万条记录，路径须能以 ustar 表示。保留普通目录、单链接普通文件、数字 UID/GID、普通权限和秒级修改时间。拒绝符号链接、硬链接、特殊文件和嵌套挂载。扩展属性、ACL 和特殊权限位不随快照复制。快照限制不限制运行中的工作区磁盘用量。节点串行处理涉及工作区的操作，大型快照会使其他工作区操作排队。

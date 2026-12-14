@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-19 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，测试 `4129d3b`。Linux 格式与严格 Clippy 通过，串行测试 207 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与NT-17逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[工作区专项](../tests/native_workspace.py) 在旧版确认无 workspace 命令。新版本在两台节点用同一套 CLI 和真实 CRI 验证。两个并发申请只有一个成功。持续写入时快照、克隆和删除均失败，daemon 重启后仍能读取并阻止第二次分配。移除容器后执行离线克隆和导出，损坏归档不发布，同名文件和工作区不覆盖。真实 Pod VM 修改克隆，原件与恢复件在独立 OCI 容器中保持原值。VM 移除后另一 OCI 容器读到克隆的新值。重复删除后目录为空，挂载、命名空间、运行时实例和日志托管进程清场通过。两台节点也重跑了[离线镜像专项](../tests/native_image_transfer.py)，覆盖两类传输共用的分块读写。
+
 ## NT-17 原生 CDI 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `e2e7be8`。Linux 格式与严格 Clippy 通过，串行测试 205 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与NT-16逐项一致，跳过 5 项可选基准。
