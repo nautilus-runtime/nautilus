@@ -1998,6 +1998,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "futures",
+ "hmac",
  "http",
  "humantime",
  "hyper-util",

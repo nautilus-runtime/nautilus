@@ -142,6 +142,23 @@ pub trait Sandbox: Send + Sync {
   memory.events + `oom_killed()` 兜底;exit 137 → reason=OOMKilled。
 - 日志:CRI LogPath 标准落盘(RFC3339 行格式、append、rotate 后 reopen)。
 
+#### 单容器检查点
+
+`CheckpointContainer` 支持 systemd 与 cgroup v2 下由 `runtime.runc.driver = "exec"` 启动的原生 OCI 容器。runc 挂载私有 cgroup 命名空间，init 的 stdout 和 stderr 经独立管道进入 CRI 日志，runc 自身的诊断写入 bundle 的 runc.log，避免 CRIU 解析容器外的宿主日志挂载。daemon 通过 `criu check` 探测节点能力，再核对 runc 报告的运行状态、容器 ID、PID、bundle 和专属 scope。无法捕获的工作负载会返回错误。默认 libcontainer、VM 和 WASI 尚不支持该操作。
+
+调用方给出受信任目录中的绝对归档路径。超时为正数时按秒计，为零时沿用 `cri.request_timeout`，包含等待 Pod 操作锁的时间。daemon 在持锁的工作线程内调用 `runc checkpoint --leave-running`，核对 cgroup 已解冻以及源实例仍在运行。超时或断连后工作线程终止其工具进程组，通过已打开的 cgroup.freeze 检查并清除残留的冻结请求，清理临时文件后释放锁。仅仍在等待的 RPC 能将同目录的临时文件发布到目标，已存在的文件不会被覆盖。RPC 超时后清理可能仍在进行。
+
+归档是权限为 `0600` 的 tar，含 `checkpoint/` 下的 CRIU 镜像、OCI `spec.dump` 和 `manifest.json`（格式 `nautilus.process.v1`、镜像身份、架构、内核和工具版本）。进程内存和环境变量可能含凭据，文件应仅供节点管理员取证，使用后及时删除。归档不包含可写根文件系统或外部卷，不能用来调用 `RestorePod`。详见[设计取舍](CRI_FOLLOW_UP.md#p2-checkpoint--restore)。
+
+#### 同节点 Pod 检查点与恢复
+
+`CheckpointPod` 和 `RestorePod` 额外要求 `storage.overlay.enabled = false`、CRIU 4 或以上和 GNU tar。仅接受受信任的节点管理员提供的本机目录。调用方需设置 gRPC deadline，options 留空。首版仅支持有独立 PID 和 IPC 命名空间、使用 Pod 网络的非特权 OCI 容器。外部卷、设备、交互输入、TTY、宿主命名空间和跨节点迁移不在支持范围内。CRIU 无法捕获的内核对象（如某些连接）会使操作失败。
+
+1. 调用方提供现有的空目录和非空、无重复的容器 ID 列表。daemon 持有 Pod 操作锁，检查所有成员，再设置各自的 `cgroup.freeze`。所有 `cgroup.events` 确认冻结后才开始第一次 dump。每个容器的 CRIU 镜像与完整根目录一起打包。整个窗口内保持冻结，耗时与镜像和可写数据量有关。成功、工具失败和取消均尝试解冻所有成员。客户端断连后工作线程继续清理。
+2. 完成解冻后计算各包的 SHA-256，用节点 `runtime.state_dir/checkpoint-v1.key` 签署清单（HMAC-SHA256），最终通过一次目录重命名发布。密钥在符合条件的容器准备时生成，权限为 0600。删除密钥将使历史归档不可恢复。归档包含明文内存、进程配置和文件，请保护目录和密钥，使用后清理归档。
+3. `RestorePod` 验证清单、平台和工具版本，按名称匹配目标配置。镜像身份、命令、环境、凭据及隔离设置必须匹配。新建的沙箱提供网络、cgroup 和日志路径。各包复制到独立位置并验证摘要后才解包，原目录保持不变。失败时回收本次创建的容器、网络和沙箱。
+4. 返回的新容器均为 CREATED，直到各自的 `StartContainer` 才执行 `runc restore`。缺失进程镜像时拒绝启动。此接口供受信任的 CRI 客户端使用，不能用单容器的取证 tar 代替 Pod 检查点。
+
 ### 4.3 pod 级命名空间持有者
 
 RunPodSandbox 时创建常驻 holder 子进程(均 fork → unshare → fork 孙进程,

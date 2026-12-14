@@ -4,6 +4,51 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 外部 runc 检查点与同节点 Pod 恢复（#42）
+
+pro6000 两个隔离的 x86_64 节点均运行 Linux `6.8.0-149-generic`、systemd、cgroup v2 和 runc v1.5.3。
+被测代码 `92f30a9`，daemon SHA-256 为 `bddfbef5cca1154533c11db0f6c6316200de272cf78e394b54643d3cb8e8d594`。
+沿用下节的摘要固定镜像，critest v1.37.0，seed 41，同一测试 socket 用于 runtime 与 image，完整运行，未指定过滤条件。
+
+| 驱动 | 版本 | 通过 | 失败 | 跳过 |
+| --- | --- | ---: | ---: | ---: |
+| libcontainer | 主线 `fcf3976` | 118 | 0 | 24 |
+| libcontainer | #42 | 118 | 0 | 24 |
+| 外部 runc | 主线 `fcf3976` | 36 | 78 | 28 |
+| 外部 runc | #42 | 105 | 9 | 28 |
+
+默认驱动 142 项状态相同。外部 runc 主线的 78 项失败均在挂载 cgroup 时出现 `no such device`。
+改由 runc 在私有命名空间挂载后，69 项转为通过，无原通过项回退。另 9 项进入后续断言仍失败，涉及 OOMKilled、
+流式 exec 两项、Attach、Pod 指标、AppArmor 用例的退出码三项及 ExecSync 超时。外部驱动额外跳过递归只读挂载四项。
+两个驱动均无镜像拉取失败。外部驱动仍有兼容性缺口，默认驱动未切换。
+
+### 专项验收
+
+- 真实 kubelet v1.37.2 通过节点代理调用 `CheckpointContainer`。运行下文的单容器脚本，验证 0600 归档、
+  重试不覆盖、PID 不变及计数继续。另模拟工具失败、1 秒超时和断连，三次均已解冻，未留下部分文件。
+  删除测试 Pod 并回收已停止的 sandbox 后，CRI Pod 和容器均为零。
+- Pod 级验收直接调用 CRI。使用外部 runc、关闭 OverlayFS、GNU tar 和 CRIU 4.3.1。
+  该构建不含 libnftables，未验证已有网络连接迁移。节点上的 CRIU 3.16.1 虽通过 `criu check`，
+  实际恢复发生崩溃，因此 Pod 路径拒绝 4 以前的版本。
+- 准备两个持续写计数的容器。注入第二次 dump 失败、2 秒 deadline 和客户端断连，
+  分别观察到第二次捕获时两个 cgroup 均处于冻结状态，之后计数恢复且输出目录为空。清单和包篡改、
+  提权、缺少成员及第二个容器命令不符均被拒绝，失败后库存与原值一致。
+- 反序传入两个目标配置，新 ID 均为 CREATED，启动前无 runc 实例，计数静止。
+  移走恢复镜像时启动失败，放回后两个容器独立从 12 和 13 继续到 15 和 16，启动标记各一次。
+  输入文件摘要不变，清理后无残余容器目录或网络命名空间。
+- Linux 隔离环境串行运行 `cargo test --locked -- --test-threads=1`，164 通过、0 失败、8 忽略。
+  `cargo fmt --check` 与严格 Clippy 仍报告基线的 31 个文件和 29 条错误。
+
+在一次性测试节点上准备已拉取的 BusyBox、Python protobuf、支持 HTTP/2 的 curl 及 protoc。
+故障测试需将 `tests/checkpoint_runc_fault.sh` 放入仅 root 可写的私有目录，并用其绝对路径作为
+`runtime.runc.path`，真实 runc 位于 `/usr/sbin/runc`。直接使用真实 runc 时省略 `--fault-dir`。
+
+```sh
+protoc -I proto --descriptor_set_out=cri.desc proto/cri-api/runtime/v1/api.proto
+python3 tests/native_pod_checkpoint_acceptance.py --socket "$SOCKET" \
+  --descriptor cri.desc --image "$IMAGE" --containers "$CONTAINER_DIR" --fault-dir "$SHIM_DIR"
+```
+
 ## 2026-12-14 原生 OCI 附加组与递归只读挂载
 
 沿用下节的 pro6000 隔离节点配置、Linux `6.8.0-149-generic`、libcontainer 和按摘要固定的镜像。
@@ -151,6 +196,38 @@ python3 tests/native_security_acceptance.py --socket "$SOCKET" --image "$IMAGE"
 外部 runc 使用原离线镜像时，MaskedPaths 在启动阶段找不到 sh。对比 #42，移除单项权限和一项 AppArmor 写入限制测试转为通过，后者无法归因于本次修改。换用上游镜像后，本轮 5 项目标用例在全量套件中也全部通过。相较同一版本的原离线镜像，MaskedPaths 恢复通过，两项 AppArmor 写入限制测试转为超时。45 项失败中有 28 项拉取镜像失败，另 17 项涉及 AppArmor、日志、流式连接、指标等，仍需单独排查。
 
 在 pro6000 上串行执行 `cargo test --locked -- --test-threads=1`，149 通过、0 失败、8 忽略。新增的两个回归测试修复前均失败，修复后 `security_spec_test` 的 15 项全部通过。`cargo fmt --check` 仍报告基线的 31 个文件，`cargo clippy --locked -- -D warnings` 仍报告基线的 29 项错误。
+
+## 2026-12-13 单容器进程检查点（#42）
+
+在 #41 本地提交 `b14b1a4` 上验证。pro6000 隔离的 x86_64 节点运行 Linux `5.15.0-208-generic`、systemd、cgroup v2、runc v1.5.3、CRIU 3.16.1 和 kubelet v1.37.2。节点的精简 KVM 内核即使 `criu check` 通过，实际采集套接字仍会失败。换用完整内核后验证了真实归档。
+
+启用外部 runc 驱动后，在测试节点使用有权访问节点代理的 kubectl、crictl 和本地 BusyBox 镜像。脚本创建持续写入计数的 Pod，通过 Kubernetes 节点代理调用 [kubelet checkpoint 接口](https://kubernetes.io/docs/reference/node/kubelet-checkpoint-api/)，核对容器身份、计数进展、文件模式、镜像配置摘要、进程树、内存页和 OCI 配置，最后删除该次归档和测试 Pod。
+
+```sh
+python3 tests/kubelet_checkpoint_acceptance.py --node "$NODE" --socket "$SOCKET" --image "$IMAGE"
+```
+
+| 检查项 | 实测结果 |
+| --- | --- |
+| 标准 kubelet POST 与同名重试 | tar 为 0600。重试返回 `AlreadyExists`，SHA-256 保持不变。 |
+| 进程与容器身份 | 归档前后容器 ID、init PID 相同，计数增加。 |
+| 外部工具失败、1 秒 RPC 超时、客户端断连 | 专用测试包装器在真实容器的 cgroup 中置位冻结并写入部分文件，再报错或阻塞。分别观察到 `FailedPrecondition`、`DeadlineExceeded` 和客户端中断。三次检查均已解冻，相同 PID 继续计数，暂存目录和目标文件均不存在。 |
+| 故障后重试 | 恢复调用真实 runc，kubelet 再次导出成功。测试节点 CRI Stop/Remove 后容器和 Pod 列表为空。 |
+
+以上验证覆盖进程取证，未验证可写层、外部卷、Pod 整体捕获或恢复。Rust 套件在独立网络及挂载命名空间中串行执行，152 通过、0 失败、8 忽略。严格 clippy 仍报基线的 29 项错误，fmt 仍涉及基线的 31 个文件。
+
+cri-tools v1.37.0 使用相同的测试 daemon socket 作为运行时和镜像端点，固定 seed 41，替换默认和 Web 镜像为节点离线 BusyBox、Nginx，未筛选用例。每组 142 项。与 #41 比较时按测试层级、用例名和源代码行号对齐。
+
+| 驱动与环境 | 通过 | 失败 | 跳过 | 耗时 |
+| --- | ---: | ---: | ---: | ---: |
+| 默认 libcontainer | 81 | 31 | 30 | 82.865 s |
+| 外部 runc，启用单容器检查点 | 66 | 46 | 30 | 292.019 s |
+| 默认驱动，额外网络命名空间，与外部驱动测试并行 | 72 | 40 | 30 | 56.031 s |
+| 默认驱动，节点重启后串行复测 | 81 | 31 | 30 | 83.456 s |
+
+默认驱动第一轮和最终串行复测的 142 项状态均与 #41 逐一相同。并行运行时多出的 9 项均在 AppArmor 加载测试配置的 BeforeEach 阶段失败，干净节点串行复测时这 9 项全部通过。
+
+外部 runc 与默认驱动共有 31 项失败，其中 28 项为硬编码的外部镜像拉取失败，其余为 capability、MaskedPaths 和 Pod 内存指标。外部驱动另有 15 项失败，涉及 OOM 退出码、流式 Exec 与 Attach、HostNetwork、RunAsGroup 与只读根文件系统的日志断言、AppArmor 退出状态、ExecSync 超时和日志重开。外部驱动此前在该节点无法用原 cgroup 挂载启动，缺少可等价比较的外部驱动通过基线。取证用例通过不代表外部驱动达到默认驱动的一致性水平。
 
 ## 2026-12-13 固定容量 VM 中的原地调整（#41）
 

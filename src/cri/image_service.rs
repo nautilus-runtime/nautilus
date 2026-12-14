@@ -111,9 +111,9 @@ fn split_image_user(user: &str) -> (Option<Int64Value>, String) {
 
 /// Parse the gRPC `grpc-timeout` header (value+unit: H/M/S/m/u/n), the
 /// caller's budget for the whole RPC.
-fn grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<std::time::Duration> {
+pub(super) fn grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<std::time::Duration> {
     let v = metadata.get("grpc-timeout")?.to_str().ok()?;
-    if v.len() < 2 || !v.is_ascii() {
+    if !(2..=9).contains(&v.len()) || !v.is_ascii() {
         return None;
     }
     let (num, unit) = v.split_at(v.len() - 1);

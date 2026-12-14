@@ -7,7 +7,7 @@
 | 1 · P0 | 交互式启动与 Attach | 开发、人工排障和 Agent 工具环境的交互入口。先修复原生 OCI Attach，再让 CLI 复用 OCI 和 VM 的同一调用路径。[#45](https://github.com/nautilus-runtime/nautilus/issues/45) |
 | 2 · P0 | CRI 扩展指标 | 原生 OCI 和 Pod VM 提供 cAdvisor 兼容指标。VM 的设备 I/O 样本取决于 guest 是否有可归属的块设备。[#40](https://github.com/nautilus-runtime/nautilus/issues/40) · [PR #47](https://github.com/nautilus-runtime/nautilus/pull/47) |
 | 3 · P1 | 原地更新 CPU 和内存 | 在容量调整和部分自动扩缩容流程中触发。已通过原生 OCI 和固定容量 VM 的 kubelet 验收。后续评估虚拟设备容量调整与 WASI。[#41](https://github.com/nautilus-runtime/nautilus/issues/41) |
-| 4 · P2 | Checkpoint / Restore | 取证、长任务恢复和迁移时使用。优先交付原生 OCI 的单容器检查点。Kubernetes v1.37 的 Pod 级检查点与恢复是独立的 Alpha 路径。[#42](https://github.com/nautilus-runtime/nautilus/issues/42) · [Kubernetes 发布记录](https://kubernetes.io/blog/2026/08/26/kubernetes-v1-37-release/) |
+| 4 · P2 | Checkpoint / Restore | 取证、长任务恢复和迁移时使用。外部 runc 驱动已支持单容器进程取证和同节点 Pod 恢复。Kubernetes v1.37 的 Pod 级检查点与恢复是独立的 Alpha 路径。[#42](https://github.com/nautilus-runtime/nautilus/issues/42) · [Kubernetes 发布记录](https://kubernetes.io/blog/2026/08/26/kubernetes-v1-37-release/) |
 
 ## P0 交互式启动与 Attach
 
@@ -33,8 +33,9 @@
 
 ## P2 Checkpoint / Restore
 
-- **先交付原生单容器**。在通过节点能力检查的 runc／CRIU 组合上接入 `CheckpointContainer`。通过标准 kubelet checkpoint 接口产生可检验的归档，记录镜像身份、平台、运行时格式和兼容性信息。限制归档访问权限，并在失败或超时后恢复执行和清理部分输出。[kubelet Checkpoint API](https://kubernetes.io/docs/reference/node/kubelet-checkpoint-api/)
-- **再交付原生 Pod**。在验证所选容器、调用截止时间和目录归属后，暂停全部所选容器，再捕获同一冻结窗口。操作由 daemon 持有，成功、失败和取消路径均恢复源工作负载。`RestorePod` 预备沙箱和新容器 ID，所有目标保持 CREATED，原进程等到各自的 `StartContainer` 再运行。恢复失败回收新建资源。首版选择同主机、同架构、经过能力核验的场景，跨节点及外部卷恢复单独验收。[CRI v0.37.2](https://github.com/kubernetes/cri-api/blob/v0.37.2/pkg/apis/runtime/v1/api.proto)
+- **原生单容器进程取证已接入**。仅为已由外部 runc 启动的容器提供 `CheckpointContainer`。使用 `runtime.runc.driver = "exec"`、systemd、cgroup v2 和节点 PATH 中的 CRIU。默认的进程内 libcontainer、VM 和 WASI 继续返回 `Unimplemented`。启动驱动一旦改变，原容器不能交给新驱动接管。节点选择和归档范围见[架构说明](ARCHITECTURE.md#单容器检查点)与[验收记录](CRITEST_RESULTS.md)。
+- [CRI-O v1.37.5](https://github.com/cri-o/cri-o/blob/v1.37.5/server/container_checkpoint.go) 为取证保留源工作负载运行。[containerd v2.4.3](https://github.com/containerd/containerd/blob/v2.4.3/internal/cri/server/container_checkpoint_linux.go) 检查 CRIU 和运行状态，单独暂存再打包进程镜像、可写层差异和配置。Nautilus 通过 [runc v1.5.3](https://github.com/opencontainers/runc/blob/v1.5.3/libcontainer/criu_linux.go) 的 `--leave-running` 捕获进程。该命令返回后源容器已恢复写入，此时遍历 upper 不能保证文件与内存同一时点，故单容器格式只支持进程取证。Pod 路径另用 cgroup v2 保持整个组冻结，在同一窗口捕获普通根目录和进程镜像。
+- **原生 Pod 已接入**。在验证所选容器、调用截止时间和目录归属后，暂停全部所选容器，再捕获同一冻结窗口。操作由 daemon 持有，成功、失败和取消路径均恢复源工作负载。`RestorePod` 预备沙箱和新容器 ID，所有目标保持 CREATED，原进程等到各自的 `StartContainer` 再运行。恢复失败回收新建资源。首版选择同主机、同架构、经过能力核验的场景，跨节点及外部卷恢复单独验收。[CRI v0.37.2](https://github.com/kubernetes/cri-api/blob/v0.37.2/pkg/apis/runtime/v1/api.proto)
 - **VM 要先确认一致性**。Kata 4.4.0 的 guest 协议提供容器级 Pause / Resume，可作为工作负载协作冻结的参考。Firecracker v1.18.0 把 VM 内存、设备状态和由调用方管理的磁盘分开处理。Nautilus VM 优先试验 guest 内容器检查点，在通过隔离验收后接入 CRI。整机快照需另外证明 Cloud Hypervisor、virtiofsd、可写根文件系统、挂载卷与网络恢复一致，再决定开放范围。WASI 先验证可恢复执行状态的能力再承诺支持。[Kata agent](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/libs/protocols/protos/agent.proto) · [Firecracker 快照](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md) · [Cloud Hypervisor v55 快照](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/docs/snapshot_restore.md)
 - **验收**。用两个容器内可观察的进度核对冻结窗口和恢复顺序。Pod UID、日志目录和 cgroup 都使用目标请求的语义。模拟 deadline、无效检查点、挂载不兼容和中途失败，核对源 Pod 可继续、目标未提前执行、失败资源归零。
 
