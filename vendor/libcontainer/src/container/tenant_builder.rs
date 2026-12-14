@@ -31,7 +31,7 @@ use crate::user_ns::UserNamespaceConfig;
 use crate::validator::Validator;
 use crate::{tty, utils};
 
-const NAMESPACE_TYPES: &[&str] = &["ipc", "uts", "net", "pid", "mnt", "cgroup", "time"];
+const NAMESPACE_TYPES: &[&str] = &["user", "ipc", "uts", "net", "pid", "mnt", "cgroup", "time"];
 const TENANT_NOTIFY: &str = "tenant-notify-";
 const TENANT_TTY: &str = "tenant-tty-";
 
@@ -597,6 +597,11 @@ impl TenantContainerBuilder {
                         .path(init_ns.path.clone())
                         .build()?,
                 )
+            } else if tenant_ns == LinuxNamespaceType::User {
+                return Err(LibcontainerError::OtherIO(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "cannot join init user namespace",
+                )));
             }
         }
 

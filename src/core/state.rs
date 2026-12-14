@@ -113,6 +113,8 @@ pub struct PodResources {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PodState {
     #[serde(default)]
+    pub userns: Option<crate::core::config::IdRange>,
+    #[serde(default)]
     pub attempt: u32,
     pub id: String,
     pub namespace: String,
@@ -775,6 +777,7 @@ mod event_tests {
         let manager = StateManager::new(tmp.path().join("state")).unwrap();
         let mut rx = manager.subscribe_container_events();
         let probe_pod = PodState {
+            userns: None,
             id: "probe-pod".into(),
             standalone: false,
             name: "probe".into(),

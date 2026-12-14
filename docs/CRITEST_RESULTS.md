@@ -4,6 +4,30 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 原生 OCI 的 Pod 用户命名空间与 ID 映射挂载
+
+运行时代码 `a49394b`，daemon SHA-256 为 `197becb81709f05cf9599d1bdff9040f5e88418250ddca6023c692f6adc7cdbe`。
+pro6000 上两台隔离 x86_64 VM 均运行 `6.8.0-149-generic`，使用 systemd、cgroup v2、runc v1.5.3 和 #114 的摘要固定镜像。critest 与 crictl 均为 v1.37.0。
+沿用下节 NRI 命令、seed 41 和每台节点共用的 CRI socket，另外启用 [Pod 用户命名空间](ARCHITECTURE.md#pod-用户命名空间)。上游测试固定要求节点 ID 1000 起的 100000 个 ID。仅在一次性隔离节点上设置 `userns_range = { start = 1000, length = 1048576 }`，普通节点应使用专门预留的 ID 池。
+
+| 驱动 | 未过滤通过 | 失败 | 跳过 | 单独基准通过 | 基准失败 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 默认 libcontainer | 137 | 0 | 5 | 5 | 0 |
+| 外部 runc | 137 | 0 | 5 | 5 | 0 |
+
+按组名、用例名和源码位置对比两轮 JSON。相对 #114，仅 6 项 UserNamespaces 从跳过变为通过。使用 #113 所列参数在新 daemon 上单独运行 `--benchmark`，通过项与未过滤套件跳过的 5 项完全对应。两个驱动各覆盖 142 个不同用例。四次套件结束后 daemon 均无残留子进程。
+
+另用 [双容器验收脚本](../tests/native_userns_acceptance.py) 检查真实挂载与进程。以 root 在独立节点上运行，指定的临时 systemd 单元须在重启时保留工作负载。此脚本主动重启该单元。
+
+```sh
+python3 tests/native_userns_acceptance.py --socket "$EP" --start 524288 \
+  --image registry.k8s.io/e2e-test-images/busybox:1.29-2 --restart-unit "$UNIT"
+```
+
+两个驱动都验证了命名空间 inode、容器 UID/GID 0 与节点 524288 的对应关系，拒绝 ID 段重叠、容器请求冲突和卷映射不一致。Exec 与 ExecSync 均加入原命名空间。两个根文件系统隔离，共享卷可读写或只读，节点文件原有属主 42:53 不变。重启后再次 ExecSync，重复 Stop 后 Remove，确认进程与用户命名空间句柄均消失。
+
+Linux 上 fmt、严格 Clippy 和串行 `cargo test --locked -- --test-threads=1` 通过，178 通过、0 失败、8 忽略。在 6.8 节点上以 root 另跑这 8 项，全部通过。覆盖存储 2 项和 VM 6 项，使用 Cloud Hypervisor v54.1、virtiofsd 1.11.1 及 #113 的 guest 测试镜像。
+
 ## 2026-12-14 原生 OCI 的 NRI 生命周期与准入
 
 运行时代码 `e2bc252`，daemon SHA-256 为 `4acd1d42a7cd58fa06c1c2a68b824ffc4b6061dbbbd9c63aa10419d8b099bbd3`。

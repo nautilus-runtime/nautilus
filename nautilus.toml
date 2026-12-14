@@ -11,6 +11,8 @@ runc_path = "/usr/bin/runc"
 worker_threads = 4                          # 工作线程数量
 
 [runtime.runc]
+# 可选。仅使用管理员预留给本节点的独占 UID/GID 范围。
+# userns_range = { start = 524288, length = 1048576 }
 # runc 运行时配置
 path = "/usr/bin/runc"                      # runc 二进制路径(仅 driver="exec" 时使用)
 root = "/run/nautilus/runc"                 # 容器状态根目录

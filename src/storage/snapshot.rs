@@ -327,7 +327,7 @@ fn mount_view(bundle: &Path, tree: &Path, flags: MsFlags) -> nix::Result<()> {
 
 // Never change the namespace of a reusable Tokio worker. A dedicated thread
 // owns this namespace; no pod holder or unrelated workload inherits its mount.
-fn private_namespace() -> nix::Result<()> {
+pub(crate) fn private_namespace() -> nix::Result<()> {
     use nix::sched::{unshare, CloneFlags};
     unshare(CloneFlags::CLONE_NEWNS)?;
     mount(

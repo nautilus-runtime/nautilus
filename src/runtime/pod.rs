@@ -14,6 +14,7 @@ pub struct PodManager {
     container_manager: Arc<ContainerManager>,
     pods: Arc<RwLock<HashMap<String, PodState>>>,
     operations: crate::runtime::OperationLocks,
+    id_reservations: tokio::sync::Mutex<()>,
 }
 
 impl PodManager {
@@ -28,6 +29,7 @@ impl PodManager {
             container_manager,
             pods: Arc::new(RwLock::new(HashMap::new())),
             operations: Default::default(),
+            id_reservations: Default::default(),
         }
     }
 
@@ -144,7 +146,25 @@ impl PodManager {
         pod_state.created_at = chrono::Utc::now();
         tracing::info!(%pod_id, namespace = %pod_state.namespace, name = %pod_state.name, "Creating Pod");
 
-        // Save to state manager
+        // Include pending and stopped records. Only removal releases the range.
+        let _reservation = if let Some(range) = pod_state.userns {
+            let guard = self.id_reservations.lock().await;
+            if self
+                .state_manager
+                .list_pods()
+                .await?
+                .iter()
+                .filter_map(|p| p.userns)
+                .any(|other| range.overlaps(other))
+            {
+                return Err(Error::Precondition(
+                    "Pod user namespace range already reserved".into(),
+                ));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         self.state_manager.save_pod_state(&pod_state).await?;
 
         // Cache in memory

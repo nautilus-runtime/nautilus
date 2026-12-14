@@ -427,11 +427,15 @@ impl RuncBackend {
         }
 
         let log_file = spec.output_dir.join(&spec.log_relpath);
+        let launch = spec
+            .user_ns
+            .as_ref()
+            .map(|(path, ids)| (path.clone(), *ids, spec.volumes.clone()));
 
         let (pid, scope_mem_events, oom_baseline, terminal) = {
             let id = id.clone();
             tokio::task::spawn_blocking(move || {
-                crate::storage::snapshot::with_view(&bundle, || -> Result<_> {
+                super::userns::launch(&bundle, launch, || -> Result<_> {
                     let lc = |e: libcontainer::error::LibcontainerError| {
                         Error::Runtime(format!("libcontainer {id}: {e}"))
                     };
@@ -803,6 +807,7 @@ impl RuncBackend {
         dns_searches: &[String],
         dns_options: &[String],
         resources: Option<&crate::sandbox::ResourceLimits>,
+        user_ns: Option<&(PathBuf, crate::core::config::IdRange)>,
         network_ns: Option<&str>,
         ipc_ns: Option<&str>,
         pid_ns: Option<&str>,
@@ -837,6 +842,9 @@ impl RuncBackend {
         // Join the pod's network namespace when one is published; otherwise the
         // container runs on the host network (CNI-less fallback).
         let mut namespaces: Vec<serde_json::Value> = Vec::new();
+        if let Some((path, _)) = user_ns {
+            namespaces.push(serde_json::json!({"type":"user","path":path}));
+        }
         let host_net = security.is_some_and(|s| s.host_network);
         let host_pid = security.is_some_and(|s| s.host_pid);
         let host_ipc = security.is_some_and(|s| s.host_ipc);
@@ -958,7 +966,7 @@ impl RuncBackend {
                 },
             },
             "root": {
-                "path": "rootfs"
+                "path": if user_ns.is_some() { super::userns::root_path() } else { PathBuf::from("rootfs") }
             },
             "hostname": "nautilus",
             "mounts": [
@@ -1036,7 +1044,7 @@ impl RuncBackend {
             spec["linux"]["rootfsPropagation"] = serde_json::json!("rshared");
         }
         // CRI host paths and private image volumes.
-        for v in volumes {
+        for (index, v) in volumes.iter().enumerate() {
             // Propagation requires the HOST side of a bind to carry the shared
             // flag, otherwise mounts made inside the container never reach
             // back. Docker/containerd do exactly this upfront.
@@ -1058,6 +1066,12 @@ impl RuncBackend {
                 // Host paths need rbind to include kubelet-created submounts.
                 vec!["rbind".into(), if v.readonly { "ro" } else { "rw" }.into()]
             };
+            let source = if user_ns.is_some() {
+                options.extend(["nosuid".to_owned(), "nodev".to_owned()]);
+                super::userns::volume_path(index)
+            } else {
+                v.host_path.clone()
+            };
             if v.recursive_read_only && v.image.is_none() {
                 options.push("rro".into());
             }
@@ -1074,7 +1088,7 @@ impl RuncBackend {
                 .push(serde_json::json!({
                     "destination": v.container_path,
                     "type": "bind",
-                    "source": v.host_path.to_string_lossy(),
+                    "source": source,
                     "options": options
                 }));
         }
@@ -1103,6 +1117,13 @@ impl RuncBackend {
             security.map_or(&[][..], |s| s.supplemental_groups.as_slice()),
             strict_groups,
         )?;
+        if let Some((_, ids)) = user_ns {
+            if uid >= ids.length || gid >= ids.length || groups.iter().any(|g| *g >= ids.length) {
+                return Err(Error::Precondition(
+                    "process identity outside Pod mapping".into(),
+                ));
+            }
+        }
         spec["process"]["user"]["additionalGids"] = serde_json::json!(groups);
 
         // CRI resource constraints → cgroups (cpu shares/quota/period, cpusets,
@@ -1279,7 +1300,8 @@ impl RuncBackend {
     async fn prepare_inner(&self, bundle: &Path, spec: &WorkloadSpec) -> Result<PreparedImage> {
         // A bidirectional host mount needs the daemon's original shared
         // propagation topology. Preserve it with the ordinary OCI bundle.
-        let overlay = !spec.volumes.iter().any(|v| v.propagation == "rshared");
+        let overlay =
+            spec.user_ns.is_none() && !spec.volumes.iter().any(|v| v.propagation == "rshared");
         let w =
             crate::storage::pull::prepare_bundle(&self.config, &spec.image_ref, bundle, overlay)
                 .await?;
@@ -1341,6 +1363,7 @@ impl RuncBackend {
                     &spec.dns_searches,
                     &spec.dns_options,
                     spec.resources.as_ref(),
+                    spec.user_ns.as_ref(),
                     spec.network_ns.as_deref(),
                     spec.ipc_ns.as_deref(),
                     spec.pid_ns.as_deref(),
@@ -1767,8 +1790,12 @@ impl RuncBackend {
         let backend = self.clone();
         let id = spec.id.clone();
         let tty = spec.tty;
+        let launch = spec
+            .user_ns
+            .as_ref()
+            .map(|(path, ids)| (path.clone(), *ids, spec.volumes.clone()));
         let (pid, scope, baseline, terminal) = tokio::task::spawn_blocking(move || {
-            crate::storage::snapshot::with_view(&bundle, || {
+            super::userns::launch(&bundle, launch, || {
                 let pidfile = bundle.join("init.pid");
                 let restore = bundle.join("restore-required").try_exists()?;
                 let console = tty.then(console::Console::bind).transpose()?;

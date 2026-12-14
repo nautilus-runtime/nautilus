@@ -386,6 +386,7 @@ impl ContainerManager {
 
     fn workload_spec(&self, state: &ContainerState) -> Result<WorkloadSpec> {
         Ok(WorkloadSpec {
+            user_ns: None,
             id: state.id.clone(),
             image_ref: state.image.clone(),
             image_id: state.image_id.clone(),
@@ -443,6 +444,20 @@ impl ContainerManager {
         let mut spec = self.workload_spec(state)?;
         if state.sandbox_kind == "runc" {
             if let Some(pod) = self.state_manager.get_pod_state(&state.pod_id).await? {
+                if let Some(range) = pod.userns {
+                    if !self
+                        ._config
+                        .runtime
+                        .runc
+                        .userns_range
+                        .is_some_and(|pool| pool.contains(range))
+                    {
+                        return Err(Error::Precondition(
+                            "Pod ID range is no longer enabled".into(),
+                        ));
+                    }
+                    spec.user_ns = Some((crate::sandbox::userns::path(&pod.id), range));
+                }
                 spec.network_ns = pod.network_namespace;
                 spec.cgroup_parent = pod.cgroup_parent;
                 // Dedicated pod IPC ns exists only when its sysctls needed one.

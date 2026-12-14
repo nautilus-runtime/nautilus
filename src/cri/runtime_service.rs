@@ -96,6 +96,11 @@ fn pod_status(pod: PodState, state: PodSandboxState) -> PodSandboxStatus {
             network: mode(pod.host_network),
             pid: mode(pod.host_pid),
             ipc: mode(pod.host_ipc),
+            userns_options: pod.userns.map(|ids| UserNamespace {
+                mode: NamespaceMode::Pod as i32,
+                uids: vec![mapping(ids)],
+                gids: vec![mapping(ids)],
+            }),
             ..Default::default()
         })
     } else {
@@ -231,22 +236,56 @@ fn matches_sandbox_state(filter: Option<&PodSandboxStateValue>, status: &PodStat
 }
 
 // Never silently substitute host credentials for an explicit user namespace.
+use crate::core::config::IdRange;
+
+fn mapping(ids: IdRange) -> IdMapping {
+    IdMapping {
+        container_id: 0,
+        host_id: ids.start,
+        length: ids.length,
+    }
+}
+
+fn isolated_namespaces(ns: &NamespaceOption) -> bool {
+    ns.network == NamespaceMode::Pod as i32
+        && ns.ipc == NamespaceMode::Pod as i32
+        && matches!(
+            NamespaceMode::try_from(ns.pid),
+            Ok(NamespaceMode::Pod | NamespaceMode::Container)
+        )
+}
+
 fn validate_user_namespace(
     options: Option<&NamespaceOption>,
-) -> Result<(), (tonic::Code, &'static str)> {
-    let Some(user) = options.and_then(|ns| ns.userns_options.as_ref()) else {
-        return Ok(());
+) -> Result<Option<IdRange>, (tonic::Code, &'static str)> {
+    let Some(ns) = options else { return Ok(None) };
+    let Some(user) = ns.userns_options.as_ref() else {
+        return Ok(None);
     };
+    let invalid = (
+        tonic::Code::InvalidArgument,
+        "invalid user namespace mode or mappings",
+    );
     match NamespaceMode::try_from(user.mode) {
-        Ok(NamespaceMode::Node) if user.uids.is_empty() && user.gids.is_empty() => Ok(()),
-        Ok(NamespaceMode::Pod) => Err((
-            tonic::Code::Unimplemented,
-            "Pod user namespaces require shared ID mappings and idmapped mounts",
-        )),
-        _ => Err((
-            tonic::Code::InvalidArgument,
-            "invalid user namespace mode or mappings",
-        )),
+        Ok(NamespaceMode::Node) if user.uids.is_empty() && user.gids.is_empty() => Ok(None),
+        Ok(NamespaceMode::Pod) => {
+            let [uid] = user.uids.as_slice() else {
+                return Err(invalid);
+            };
+            let ids = IdRange {
+                start: uid.host_id,
+                length: uid.length,
+            };
+            if !ids.contains(ids)
+                || uid.container_id != 0
+                || user.gids != user.uids
+                || !isolated_namespaces(ns)
+            {
+                return Err(invalid);
+            }
+            Ok(Some(ids))
+        }
+        _ => Err(invalid),
     }
 }
 
@@ -342,6 +381,7 @@ pub struct NautilusRuntimeService {
     _state_manager: Arc<StateManager>,
     vm_ready: Arc<VmReadiness>,
     external_rro: Arc<tokio::sync::OnceCell<bool>>,
+    idmap_support: Arc<tokio::sync::OnceCell<bool>>,
     images: Arc<crate::storage::ImageManager>,
     pod_manager: Arc<PodManager>,
     container_manager: Arc<ContainerManager>,
@@ -467,6 +507,34 @@ fn validate_vm_container(config: &ContainerConfig) -> Result<(), (tonic::Code, &
 }
 
 impl NautilusRuntimeService {
+    async fn userns_pool(&self) -> Option<IdRange> {
+        let pool = self._config.runtime.runc.userns_range?;
+        if !pool.contains(pool)
+            || !self.pod_net.available()
+            || self._config.storage.overlay.writable_layer_limit_bytes != 0
+        {
+            return None;
+        }
+        let supported = self
+            .idmap_support
+            .get_or_init(|| async {
+                let storage = self._config.storage.container_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::sandbox::userns::probe(&storage, pool)
+                })
+                .await
+                {
+                    Ok(Ok(())) => true,
+                    error => {
+                        tracing::warn!(?error, "Pod user namespace probe failed");
+                        false
+                    }
+                }
+            })
+            .await;
+        supported.then_some(pool)
+    }
+
     async fn native_recursive_read_only(&self) -> bool {
         use crate::sandbox::runc_backend::recursive;
         let runc = &self._config.runtime.runc;
@@ -529,6 +597,7 @@ impl NautilusRuntimeService {
             images,
             vm_ready: Default::default(),
             external_rro: Default::default(),
+            idmap_support: Default::default(),
             pod_manager,
             container_manager,
             sandbox_registry,
@@ -588,6 +657,7 @@ impl NautilusRuntimeService {
         network: Option<&crate::network::PodNetInfo>,
         pause_pid: Option<i32>,
         ipc_pid: Option<i32>,
+        mapped: bool,
     ) -> crate::core::Result<()> {
         crate::network::publish::remove(pod_id).await;
         if let Some(info) = network {
@@ -601,6 +671,9 @@ impl NautilusRuntimeService {
         if ipc_pid.is_some() {
             crate::network::podnet::destroy_pod_ipcns(pod_id, ipc_pid).await?;
             self.pod_manager.set_pod_ipc(pod_id, None).await?;
+        }
+        if mapped {
+            crate::network::podnet::destroy_userns(pod_id).await?;
         }
         Ok(())
     }
@@ -627,6 +700,7 @@ impl NautilusRuntimeService {
                 network.as_ref(),
                 pod.pidns_holder_pid,
                 pod.ipc_holder_pid,
+                pod.userns.is_some(),
             )
             .await?;
         }
@@ -750,7 +824,7 @@ impl NautilusRuntimeService {
             .config
             .ok_or_else(|| Status::invalid_argument("Pod sandbox config is required"))?;
 
-        validate_user_namespace(
+        let userns = validate_user_namespace(
             config
                 .linux
                 .as_ref()
@@ -782,6 +856,31 @@ impl NautilusRuntimeService {
         // front and reject unknown ones, per the CRI spec contract.
         let handler = self.sandbox_registry.canonical(&req.runtime_handler);
 
+        if let Some(ids) = userns {
+            if handler != "runc"
+                || !self
+                    .userns_pool()
+                    .await
+                    .is_some_and(|pool| pool.contains(ids))
+            {
+                return Err(Status::failed_precondition(
+                    "Pod ID range unavailable on this handler",
+                ));
+            }
+            if config.linux.as_ref().is_some_and(|l| {
+                l.security_context.as_ref().is_some_and(|sc| sc.privileged)
+                    || l.sysctls.keys().any(|k| {
+                        matches!(
+                            crate::network::sysctl::scope_of(k),
+                            crate::network::sysctl::Scope::Other
+                        )
+                    })
+            }) {
+                return Err(Status::invalid_argument(
+                    "mapped Pod cannot use privileged or host settings",
+                ));
+            }
+        }
         let vm_resources = if handler == "vm" {
             Some(
                 crate::vm::resources::VmResources::from_cri(config.linux.as_ref()).map_err(
@@ -875,6 +974,7 @@ impl NautilusRuntimeService {
                     .as_ref()
                     .and_then(|l| l.security_context.as_ref())
                     .is_some_and(|sc| sc.privileged),
+                userns,
                 host_network: pod_host_network,
                 host_pid: pod_host_pid,
                 host_ipc: pod_host_ipc,
@@ -886,7 +986,7 @@ impl NautilusRuntimeService {
                 ..Default::default()
             })
             .await
-            .map_err(|e| Status::internal(format!("Failed to create pod: {}", e)))?;
+            .map_err(Status::from)?;
 
         let _guard = self.pod_manager.operation_guard(&pod_id).await;
         // A concurrent removal can observe the initial Pending record first.
@@ -969,11 +1069,20 @@ impl NautilusRuntimeService {
                         }
                     }
                 }
-                if !ipc_scoped.is_empty() {
+                if let Some(ids) = userns {
+                    crate::sandbox::userns::pin(&pod_id, ids)
+                        .await
+                        .map_err(Status::from)?;
+                }
+                if userns.is_some() || !ipc_scoped.is_empty() {
                     ipc_pid = Some(
-                        crate::network::podnet::create_pod_ipcns(&pod_id, &ipc_scoped)
-                            .await
-                            .map_err(Status::from)?,
+                        crate::network::podnet::create_pod_ipcns(
+                            &pod_id,
+                            &ipc_scoped,
+                            userns.is_some(),
+                        )
+                        .await
+                        .map_err(Status::from)?,
                     );
                     self.pod_manager
                         .set_pod_ipc(&pod_id, ipc_pid)
@@ -982,7 +1091,7 @@ impl NautilusRuntimeService {
                 }
                 if !pod_host_pid {
                     pause_pid = Some(
-                        crate::network::podnet::create_pod_pidns(&pod_id)
+                        crate::network::podnet::create_pod_pidns(&pod_id, userns.is_some())
                             .await
                             .map_err(Status::from)?,
                     );
@@ -994,7 +1103,7 @@ impl NautilusRuntimeService {
                 if !pod_host_network {
                     network = self
                         .pod_net
-                        .reserve(&pod_id, &net_scoped)
+                        .reserve(&pod_id, &net_scoped, userns.is_some())
                         .await
                         .map_err(Status::from)?;
                 }
@@ -1041,13 +1150,19 @@ impl NautilusRuntimeService {
         }
         .await;
         if let Err(error) = setup {
-            self.release_pod_resources(&pod_id, network.as_ref(), pause_pid, ipc_pid)
-                .await
-                .map_err(|cleanup| {
-                    Status::internal(format!(
-                        "{error}; sandbox {pod_id} retained for cleanup: {cleanup}"
-                    ))
-                })?;
+            self.release_pod_resources(
+                &pod_id,
+                network.as_ref(),
+                pause_pid,
+                ipc_pid,
+                userns.is_some(),
+            )
+            .await
+            .map_err(|cleanup| {
+                Status::internal(format!(
+                    "{error}; sandbox {pod_id} retained for cleanup: {cleanup}"
+                ))
+            })?;
             self.pod_manager
                 .remove_pod_locked(&pod_id)
                 .await
@@ -1134,13 +1249,34 @@ impl NautilusRuntimeService {
         if pod.runtime_handler == "vm" {
             validate_vm_container(&config).map_err(|(code, msg)| Status::new(code, msg))?;
         }
+        if pod.userns.is_some() && !config.devices.is_empty() {
+            return Err(Status::unimplemented(
+                "mapped Pods do not support host devices",
+            ));
+        }
         let strict_groups = if let Some(sc) = config
             .linux
             .as_ref()
             .and_then(|l| l.security_context.as_ref())
         {
-            validate_user_namespace(sc.namespace_options.as_ref())
+            let requested = validate_user_namespace(sc.namespace_options.as_ref())
                 .map_err(|(code, msg)| Status::new(code, msg))?;
+            if (sc
+                .namespace_options
+                .as_ref()
+                .is_some_and(|ns| ns.userns_options.is_some())
+                && requested != pod.userns)
+                || (pod.userns.is_some()
+                    && (sc.privileged
+                        || sc
+                            .namespace_options
+                            .as_ref()
+                            .is_some_and(|ns| !isolated_namespaces(ns))))
+            {
+                return Err(Status::invalid_argument(
+                    "container conflicts with Pod user namespace",
+                ));
+            }
             if sc
                 .supplemental_groups
                 .iter()
@@ -1442,7 +1578,14 @@ impl NautilusRuntimeService {
                 && self.sandbox_registry.canonical(&pod.runtime_handler) == "runc"
                 && self.native_recursive_read_only().await;
             volumes.push(
-                mounts::from_cri(mount, &pod.runtime_handler, &self.images, recursive).await?,
+                mounts::from_cri(
+                    mount,
+                    &pod.runtime_handler,
+                    &self.images,
+                    recursive,
+                    pod.userns,
+                )
+                .await?,
             );
         }
         let image_ref = self
@@ -1528,7 +1671,7 @@ impl RuntimeService for NautilusRuntimeService {
         let req = request.into_inner();
         let admission = self._state_manager.nri.get().is_some()
             && self.sandbox_registry.canonical(&req.runtime_handler) == "runc";
-        if !standalone && !admission {
+        if !standalone && !admission && self._config.runtime.runc.userns_range.is_none() {
             return self.run_sandbox(req, false).await;
         }
 
@@ -2366,13 +2509,14 @@ impl RuntimeService for NautilusRuntimeService {
             names.push("vm".into());
         }
         let recursive = self.native_recursive_read_only().await;
+        let mapped = self.userns_pool().await.is_some();
         let handlers = names
             .into_iter()
             .map(|name| rt::RuntimeHandler {
                 features: Some(rt::RuntimeHandlerFeatures {
+                    user_namespaces: mapped && self.sandbox_registry.canonical(&name) == "runc",
                     recursive_read_only_mounts: recursive
                         && self.sandbox_registry.canonical(&name) == "runc",
-                    ..Default::default()
                 }),
                 name,
             })
@@ -2435,6 +2579,16 @@ impl RuntimeService for NautilusRuntimeService {
             let before = lookup().await?;
             let guard = self.pod_manager.operation_guard(&before.pod_id).await;
             let container = lookup().await?;
+            if self
+                .pod_manager
+                .get_pod_state(&before.pod_id)
+                .await?
+                .is_some_and(|p| p.userns.is_some())
+            {
+                return Err(Status::unimplemented(
+                    "checkpoint of mapped Pods is unsupported",
+                ));
+            }
             let backend = crate::sandbox::runc_backend::RuncBackend::new(self._config.clone());
             let target = path.clone();
             tokio::task::spawn_blocking(move || {
@@ -2770,6 +2924,74 @@ mod log_reopen_tests {
 #[cfg(test)]
 mod sandbox_status_tests {
     use super::*;
+
+    #[test]
+    fn mapped_identity_requires_matching_ranges_and_private_namespaces() {
+        let ids = IdRange {
+            start: 524288,
+            length: 65536,
+        };
+        let mut ns = NamespaceOption {
+            userns_options: Some(UserNamespace {
+                mode: NamespaceMode::Pod as i32,
+                uids: vec![mapping(ids)],
+                gids: vec![mapping(ids)],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(validate_user_namespace(Some(&ns)), Ok(Some(ids)));
+        ns.pid = NamespaceMode::Container as i32;
+        assert_eq!(validate_user_namespace(Some(&ns)), Ok(Some(ids)));
+        ns.network = NamespaceMode::Node as i32;
+        assert!(validate_user_namespace(Some(&ns)).is_err());
+        ns.network = NamespaceMode::Pod as i32;
+        ns.userns_options.as_mut().unwrap().gids[0].host_id += 1;
+        assert!(validate_user_namespace(Some(&ns)).is_err());
+        let status = pod_status(
+            PodState {
+                userns: Some(ids),
+                ..Default::default()
+            },
+            PodSandboxState::SandboxReady,
+        );
+        let options = status.linux.unwrap().namespaces.unwrap().options.unwrap();
+        assert_eq!(validate_user_namespace(Some(&options)), Ok(Some(ids)));
+    }
+
+    #[test]
+    fn assigned_ranges_must_be_contiguous_nonzero_and_disjoint() {
+        let pool = IdRange {
+            start: 524288,
+            length: 131072,
+        };
+        let a = IdRange {
+            length: 65536,
+            ..pool
+        };
+        let b = IdRange {
+            start: a.start + a.length,
+            ..a
+        };
+        assert!(pool.contains(a) && pool.contains(b) && !a.overlaps(b));
+        assert!(a.overlaps(IdRange {
+            start: b.start - 1,
+            ..b
+        }));
+        for invalid in [
+            IdRange { start: 0, ..a },
+            IdRange { length: 0, ..a },
+            IdRange {
+                start: u32::MAX - 1,
+                ..a
+            },
+        ] {
+            assert!(!invalid.contains(invalid));
+        }
+        assert!(!pool.contains(IdRange {
+            start: b.start + 1,
+            ..b
+        }));
+    }
 
     #[test]
     fn explicit_user_namespace_requests_never_fall_back_to_node_credentials() {
@@ -3308,6 +3530,7 @@ mod implicit_cleanup_tests {
             images: Arc::new(crate::storage::ImageManager::new(config.clone())),
             vm_ready: Default::default(),
             external_rro: Default::default(),
+            idmap_support: Default::default(),
             _config: config,
             _state_manager: state,
         };

@@ -45,7 +45,7 @@ impl PodNet {
         pod_id: &str,
         sysctls: &[(String, String)],
     ) -> Result<Option<PodNetInfo>> {
-        let Some(mut info) = self.reserve(pod_id, sysctls).await? else {
+        let Some(mut info) = self.reserve(pod_id, sysctls, false).await? else {
             return Ok(None);
         };
         if let Err(error) = self.attach(pod_id, &mut info).await {
@@ -65,12 +65,16 @@ impl PodNet {
         &self,
         pod_id: &str,
         sysctls: &[(String, String)],
+        mapped: bool,
     ) -> Result<Option<PodNetInfo>> {
         if !self.available() {
+            if mapped {
+                return Err(Error::Network("mapped Pod requires CNI".into()));
+            }
             tracing::warn!(bin_dir = %self.config.network.cni_bin_dir.display(), "CNI unavailable; using host network");
             return Ok(None);
         }
-        let handle = self.create_netns(pod_id, sysctls).await?;
+        let handle = self.create_netns(pod_id, sysctls, mapped).await?;
         Ok(Some(PodNetInfo {
             netns_path: handle.path.to_string_lossy().into_owned(),
             holder_pid: handle.holder_pid,
@@ -106,6 +110,7 @@ impl PodNet {
         &self,
         pod_id: &str,
         sysctls: &[(String, String)],
+        mapped: bool,
     ) -> Result<NetnsHandle> {
         let base = self.netns_dir();
         tokio::fs::create_dir_all(&base)
@@ -116,7 +121,8 @@ impl PodNet {
         let holder_pid = {
             let dst = dst.clone();
             let sc = sysctls.to_vec();
-            tokio::task::spawn_blocking(move || fork_netns_holder(&dst, &sc))
+            let user = user_handle(pod_id, mapped)?;
+            tokio::task::spawn_blocking(move || fork_netns_holder(&dst, &sc, user.as_ref()))
                 .await
                 .map_err(|e| Error::Network(format!("netns worker join failed: {e}")))??
         };
@@ -360,7 +366,11 @@ struct NetnsHandle {
 /// Fork happens on a dedicated blocking thread; the child never unwinds back
 /// into the runtime (it exits directly on any failure), which keeps the
 /// fork-in-multithreaded-process hazard contained.
-fn fork_netns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
+fn fork_netns_holder(
+    dst: &Path,
+    sysctls: &[(String, String)],
+    user: Option<&std::fs::File>,
+) -> Result<i32> {
     use nix::sched::{unshare, CloneFlags};
     use nix::unistd::{close, fork, pipe, read, write, ForkResult};
     use std::process::exit;
@@ -378,7 +388,14 @@ fn fork_netns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
                 close(go_r).ok();
                 // Wait until the child has actually entered the new netns.
                 let mut buf = [0u8; 1];
-                read(rdy_r, &mut buf).map_err(|e| Error::Network(format!("handshake: {e}")))?;
+                if read(rdy_r, &mut buf) != Ok(1) {
+                    close(rdy_r).ok();
+                    close(go_w).ok();
+                    let _ = nix::sys::wait::waitpid(child, None);
+                    return Err(Error::Network(
+                        "namespace holder failed before ready".into(),
+                    ));
+                }
                 // mount(2) MS_BIND needs the target to exist (ip netns add
                 // touches it too).
                 std::fs::File::create(&dst)
@@ -395,7 +412,9 @@ fn fork_netns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
             ForkResult::Child => {
                 close(go_w).ok();
                 close(rdy_r).ok();
-                if unshare(CloneFlags::CLONE_NEWNET).is_err() {
+                if !crate::sandbox::userns::enter(user)
+                    || unshare(CloneFlags::CLONE_NEWNET).is_err()
+                {
                     exit(1);
                 }
                 // Netns-scoped sysctls must be written from inside the new
@@ -448,13 +467,14 @@ pub fn pidns_dir() -> std::path::PathBuf {
 /// (pid 1 — CRI pause semantics), then exits. The namespace handle is
 /// bind-mounted at `/run/nautilus/pidns/<pod_id>` so container specs can
 /// join it by path. Returns the parked grandchild's pid for teardown.
-pub async fn create_pod_pidns(pod_id: &str) -> Result<i32> {
+pub async fn create_pod_pidns(pod_id: &str, mapped: bool) -> Result<i32> {
+    let user = user_handle(pod_id, mapped)?;
     let dir = pidns_dir();
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| Error::Network(format!("create {}: {e}", dir.display())))?;
     let dst = dir.join(pod_id);
-    tokio::task::spawn_blocking(move || fork_pidns_holder(&dst))
+    tokio::task::spawn_blocking(move || fork_pidns_holder(&dst, user.as_ref()))
         .await
         .map_err(|e| Error::Network(format!("pidns worker join failed: {e}")))?
 }
@@ -495,7 +515,7 @@ fn park_namespace_holder() -> ! {
     }
 }
 
-fn fork_pidns_holder(dst: &Path) -> Result<i32> {
+fn fork_pidns_holder(dst: &Path, user: Option<&std::fs::File>) -> Result<i32> {
     use nix::sched::{unshare, CloneFlags};
     use nix::unistd::{close, fork, pipe, read, write, ForkResult};
     use std::process::exit;
@@ -514,7 +534,9 @@ fn fork_pidns_holder(dst: &Path) -> Result<i32> {
             ForkResult::Child => {
                 close(go_w).ok();
                 close(rdy_r).ok();
-                if unshare(CloneFlags::CLONE_NEWPID).is_err() {
+                if !crate::sandbox::userns::enter(user)
+                    || unshare(CloneFlags::CLONE_NEWPID).is_err()
+                {
                     exit(1);
                 }
                 // Every arm diverges (parks forever or exits), so this
@@ -564,6 +586,16 @@ fn fork_pidns_holder(dst: &Path) -> Result<i32> {
             }
         }
     }
+}
+
+fn user_handle(id: &str, mapped: bool) -> Result<Option<std::fs::File>> {
+    Ok(mapped
+        .then(|| std::fs::File::open(crate::sandbox::userns::path(id)))
+        .transpose()?)
+}
+
+pub(crate) async fn destroy_userns(id: &str) -> Result<()> {
+    release_namespace(&crate::sandbox::userns::path(id), "user", None).await
 }
 
 /// Kill the holder, detach the bind-mount, remove the published path.
@@ -747,7 +779,11 @@ pub fn ipcns_dir() -> std::path::PathBuf {
 /// Fork a child that enters a fresh IPC namespace, applies the IPC-scoped
 /// sysctls there and parks forever holding it alive. Mirrors
 /// `fork_netns_holder` (same handshake/fail-closed contract).
-fn fork_ipcns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
+fn fork_ipcns_holder(
+    dst: &Path,
+    sysctls: &[(String, String)],
+    user: Option<&std::fs::File>,
+) -> Result<i32> {
     use nix::sched::{unshare, CloneFlags};
     use nix::unistd::{close, fork, pipe, read, write, ForkResult};
     use std::process::exit;
@@ -764,7 +800,14 @@ fn fork_ipcns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
                 close(rdy_w).ok();
                 close(go_r).ok();
                 let mut buf = [0u8; 1];
-                read(rdy_r, &mut buf).map_err(|e| Error::Network(format!("handshake: {e}")))?;
+                if read(rdy_r, &mut buf) != Ok(1) {
+                    close(rdy_r).ok();
+                    close(go_w).ok();
+                    let _ = nix::sys::wait::waitpid(child, None);
+                    return Err(Error::Network(
+                        "namespace holder failed before ready".into(),
+                    ));
+                }
                 std::fs::File::create(&dst)
                     .map_err(|e| Error::Network(format!("touch {}: {e}", dst.display())))?;
                 mount_bind(
@@ -779,7 +822,9 @@ fn fork_ipcns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
             ForkResult::Child => {
                 close(go_w).ok();
                 close(rdy_r).ok();
-                if unshare(CloneFlags::CLONE_NEWIPC).is_err() {
+                if !crate::sandbox::userns::enter(user)
+                    || unshare(CloneFlags::CLONE_NEWIPC).is_err()
+                {
                     exit(1);
                 }
                 if !sysctls.is_empty()
@@ -806,14 +851,19 @@ fn fork_ipcns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
 /// Create the pod's IPC namespace when any IPC-scoped sysctl is requested.
 /// Returns the holder pid; the handle lives at `/run/nautilus/ipcns/<pod_id>`
 /// so container specs can join it by path with no extra state.
-pub async fn create_pod_ipcns(pod_id: &str, sysctls: &[(String, String)]) -> Result<i32> {
+pub async fn create_pod_ipcns(
+    pod_id: &str,
+    sysctls: &[(String, String)],
+    mapped: bool,
+) -> Result<i32> {
     let dir = ipcns_dir();
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| Error::Network(format!("create {}: {e}", dir.display())))?;
     let dst = dir.join(pod_id);
     let sc = sysctls.to_vec();
-    tokio::task::spawn_blocking(move || fork_ipcns_holder(&dst, &sc))
+    let user = user_handle(pod_id, mapped)?;
+    tokio::task::spawn_blocking(move || fork_ipcns_holder(&dst, &sc, user.as_ref()))
         .await
         .map_err(|e| Error::Network(format!("ipcns worker join failed: {e}")))?
 }
