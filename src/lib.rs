@@ -1,5 +1,6 @@
 pub mod core;
 pub mod cri;
+pub mod metrics;
 pub mod network;
 mod nri;
 pub mod policy;

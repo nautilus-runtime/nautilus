@@ -11,6 +11,8 @@ pub struct Config {
     pub cri: CriConfig,
     pub security: SecurityConfig,
     pub debug: DebugConfig,
+    #[serde(default)]
+    pub metrics: MetricsConfig,
     pub environment: EnvironmentConfig,
     pub proxy: ProxyConfig,
     pub registry: RegistryConfig,
@@ -384,6 +386,12 @@ impl Default for SecurityConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    pub listen: Option<std::net::SocketAddr>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugConfig {
     pub enable_pprof: bool,
@@ -600,6 +608,7 @@ impl Default for Config {
                 max_send_message_size: "16MB".to_string(),
             },
             security: SecurityConfig::default(),
+            metrics: MetricsConfig::default(),
             debug: DebugConfig {
                 enable_pprof: false,
                 pprof_address: "localhost:6060".to_string(),
@@ -723,6 +732,15 @@ impl Config {
 
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
+        if self
+            .metrics
+            .listen
+            .is_some_and(|addr| !addr.ip().is_loopback() || addr.port() == 0)
+        {
+            return Err(crate::core::Error::Config(
+                "metrics.listen requires a loopback address and a non-zero port".into(),
+            ));
+        }
         crate::storage::pull::hosts::validate(self)?;
         crate::storage::pull::signature::validate(self)?;
         // Validate runtime configuration

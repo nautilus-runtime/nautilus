@@ -192,63 +192,71 @@ impl PodNet {
         mut prev: Option<serde_json::Value>,
         lease: Option<&std::fs::File>,
     ) -> Result<serde_json::Value> {
-        let mut attempted = Vec::new();
-        let mut delete_error = None;
-        if command == "DEL" {
-            chain.reverse();
-        }
-        for plugin in chain {
-            let ptype = plugin
-                .get("type")
-                .and_then(|t| t.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let mut conf = plugin.clone();
-            // In a conflist, `name`/`cniVersion` live at the top level; each
-            // plugin invocation still needs them on its own config object.
-            if conf.get("name").is_none() {
-                conf["name"] = serde_json::json!(net_name);
-            }
-            if conf.get("cniVersion").is_none() {
-                conf["cniVersion"] = serde_json::json!(cni_version);
-            }
-            if let Some(p) = &prev {
-                conf["prevResult"] = p.clone();
-            }
-            let result =
-                invoke_plugin(bin_dir, &ptype, command, pod_id, netns_path, &conf, lease).await;
+        let action = match command {
+            "ADD" => "add",
+            "DEL" => "del",
+            _ => "other",
+        };
+        crate::metrics::observe("network", action, async {
+            let mut attempted = Vec::new();
+            let mut delete_error = None;
             if command == "DEL" {
-                if let Err(error) = result {
-                    delete_error = Some(error);
-                }
-                continue;
+                chain.reverse();
             }
-            // Even the failing plugin may already have allocated resources.
-            attempted.push((ptype, conf));
-            match result {
-                Ok(value) => {
-                    if value.as_object().is_some_and(|object| !object.is_empty()) {
-                        prev = Some(value);
-                    }
+            for plugin in chain {
+                let ptype = plugin
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let mut conf = plugin.clone();
+                // In a conflist, `name`/`cniVersion` live at the top level; each
+                // plugin invocation still needs them on its own config object.
+                if conf.get("name").is_none() {
+                    conf["name"] = serde_json::json!(net_name);
                 }
-                Err(error) => {
-                    for (plugin, config) in attempted.into_iter().rev() {
-                        if let Err(cleanup) = invoke_plugin(
-                            bin_dir, &plugin, "DEL", pod_id, netns_path, &config, lease,
-                        )
-                        .await
-                        {
-                            tracing::warn!(%pod_id, %plugin, %cleanup, "CNI rollback failed");
+                if conf.get("cniVersion").is_none() {
+                    conf["cniVersion"] = serde_json::json!(cni_version);
+                }
+                if let Some(p) = &prev {
+                    conf["prevResult"] = p.clone();
+                }
+                let result =
+                    invoke_plugin(bin_dir, &ptype, command, pod_id, netns_path, &conf, lease).await;
+                if command == "DEL" {
+                    if let Err(error) = result {
+                        delete_error = Some(error);
+                    }
+                    continue;
+                }
+                // Even the failing plugin may already have allocated resources.
+                attempted.push((ptype, conf));
+                match result {
+                    Ok(value) => {
+                        if value.as_object().is_some_and(|object| !object.is_empty()) {
+                            prev = Some(value);
                         }
                     }
-                    return Err(error);
+                    Err(error) => {
+                        for (plugin, config) in attempted.into_iter().rev() {
+                            if let Err(cleanup) = invoke_plugin(
+                                bin_dir, &plugin, "DEL", pod_id, netns_path, &config, lease,
+                            )
+                            .await
+                            {
+                                tracing::warn!(%pod_id, %plugin, %cleanup, "CNI rollback failed");
+                            }
+                        }
+                        return Err(error);
+                    }
                 }
             }
-        }
-        match delete_error {
-            Some(error) => Err(error),
-            None => Ok(prev.unwrap_or(serde_json::Value::Null)),
-        }
+            match delete_error {
+                Some(error) => Err(error),
+                None => Ok(prev.unwrap_or(serde_json::Value::Null)),
+            }
+        })
+        .await
     }
 
     /// A static host-local network can acknowledge a kubelet PodCIDR when its

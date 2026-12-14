@@ -4,6 +4,30 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-08 追加验证 VM 探针停机
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，测试 `ac193da`。Linux 格式与严格 Clippy 通过，串行测试 200 通过、0 失败、8 忽略。
+
+[停机试验](../tests/vm_probe_shutdown.py) 在 CNI ADD 中引入 1 秒延迟，确认 CRI Version 可用时向 daemon 发送 SIGTERM。修改前两个驱动均留下一处挂载，重启会回收。修改后每个驱动重复两次，重启前挂载均已释放，重启后 CRI Status 的 VM handler 再次就绪，清场通过。另复跑 NT-14 指标和真实 VM 专项。8 秒上限之外仍依赖重启恢复，未注入永久卡死的插件。
+
+systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与 NT-14 逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+## NT-14 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `3f031ba`，Linux 格式与严格 Clippy 通过，串行测试 200 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket。完整未过滤回归与 NT-13 逐项一致，跳过 5 个可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[指标专项](../tests/native_metrics.py) 在回环地址抓取。两台节点均使用 Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，分别通过 CRI 创建、查询、停止并删除真实 OCI 和 VM 沙箱。确认 2 次 RunPodSandbox 成功，12 个随机不存在的私有标签对应同一组失败计数，网络、存储、VM 操作统计存在。20 组直方图标签中不含 Pod ID、镜像名、私有标签或临时目录。资源清场通过。旧构建未提供监听端点，测试中提前停止 daemon 时发现 VM 就绪探针尚未结束，另做停机回归。
+
 ## NT-13 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `6098a2f`，Linux 格式与严格 Clippy 通过，串行测试 198 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket。完整未过滤回归与 NT-12 逐项一致，跳过 5 个可选基准。

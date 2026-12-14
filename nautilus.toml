@@ -131,6 +131,10 @@ disabled_syscalls = [
     "swapoff"
 ]
 
+[metrics]
+# 省略 listen 时禁用。仅允许回环地址，GET /metrics 返回 Prometheus 指标。
+# listen = "127.0.0.1:9323"
+
 [debug]
 # 调试配置
 enable_pprof = false                       # 启用性能分析

@@ -130,6 +130,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .to_owned()
         });
 
+    let _metrics = nautilus::metrics::serve(config.metrics.listen).await?;
     // Initialize state manager
     let state_dir = &config.runtime.state_dir;
     fs::create_dir_all(state_dir)?;
@@ -170,7 +171,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|e| std::io::Error::other(format!("Failed to initialize image service: {}", e)))?;
 
-    runtime_service.start_vm_readiness_probe();
     runtime_service.start_auto_removal().await;
 
     // Setup socket
@@ -194,8 +194,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+    let probe = runtime_service.start_vm_readiness_probe();
+
     // Start gRPC server
     let server = Server::builder()
+        .layer(
+            tower::ServiceBuilder::new().option_layer(
+                config_arc
+                    .metrics
+                    .listen
+                    .map(|_| nautilus::metrics::RpcLayer),
+            ),
+        )
         .add_service(RuntimeServiceServer::new(runtime_service))
         .add_service(
             nautilus::proto::transfer::image_transfer_server::ImageTransferServer::new(
@@ -209,7 +220,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // Handle shutdown gracefully: SIGINT (interactive Ctrl+C) and SIGTERM
     // (systemd stop / k8s node drain) both take the cleanup path below.
-    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     tokio::select! {
         result = server => {
             if let Err(e) = result {
@@ -224,6 +234,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Some(probe) = probe {
+        probe.shutdown().await;
+    }
     // Cleanup
     if path.exists() {
         info!("Cleaning up socket file");
