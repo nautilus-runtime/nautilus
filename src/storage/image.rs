@@ -331,7 +331,7 @@ impl ImageManager {
                     img.size = sz;
                 }
                 if let Some(c) = v["created"].as_str() {
-                    if let Some(created) = chrono::DateTime::parse_from_rfc3339(c).ok() {
+                    if let Ok(created) = chrono::DateTime::parse_from_rfc3339(c) {
                         img.created_at = created.with_timezone(&Utc);
                     }
                 }
@@ -577,7 +577,7 @@ impl ImageManager {
         // Get disk usage of image store
         if let Ok(metadata) = fs::metadata(&self.image_store_path).await {
             if metadata.is_dir() {
-                used_size = self.calculate_directory_size(&self.image_store_path).await?;
+                used_size = Self::calculate_directory_size(&self.image_store_path).await?;
             }
         }
         
@@ -646,7 +646,7 @@ impl ImageManager {
     }
 
     /// Calculate directory size recursively
-    fn calculate_directory_size<'a>(&'a self, dir: &'a Path) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+    fn calculate_directory_size<'a>(dir: &'a Path) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
         Box::pin(async move {
             let mut total_size = 0u64;
             let mut dir_reader = fs::read_dir(dir).await
@@ -661,7 +661,7 @@ impl ImageManager {
                 if metadata.is_file() {
                     total_size += metadata.len();
                 } else if metadata.is_dir() {
-                    total_size += self.calculate_directory_size(&entry.path()).await?;
+                    total_size += Self::calculate_directory_size(&entry.path()).await?;
                 }
             }
             

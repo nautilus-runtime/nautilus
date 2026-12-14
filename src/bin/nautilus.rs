@@ -81,10 +81,8 @@ enum VmCommand {
     },
 }
 
-#[derive(Subcommand)]
-enum Commands {
-    /// Run a command in a new container
-    Run {
+#[derive(clap::Args)]
+struct RunArgs {
         /// Container name (generated when omitted)
         #[arg(long)]
         name: Option<String>,
@@ -132,7 +130,12 @@ enum Commands {
         /// Command + arguments (overrides the image CMD; entrypoint kept unless --entrypoint)
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
-    },
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run a command in a new container
+    Run(Box<RunArgs>),
     /// List containers (-a to include exited ones)
     Ps {
         #[arg(short = 'a', long = "all")]
@@ -199,7 +202,7 @@ enum Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let foreground = matches!(&cli.command, CliCommand::Cri(command)
-        if matches!(**command, Commands::Run { detach: false, .. }));
+        if matches!(&**command, Commands::Run(args) if !args.detach));
     if !foreground {
         // Foreground run must still reach container cleanup when stdout closes.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
@@ -279,7 +282,8 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
 
     match command {
         Commands::Exec { target, command } => return cmd_exec(&mut r, target, command).await,
-        Commands::Run {
+        Commands::Run(args) => {
+            let RunArgs {
             name,
             env,
             label,
@@ -296,7 +300,7 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
             rm,
             image,
             command,
-        } => {
+        } = *args;
             return cmd_run(
                 &mut r, &mut i, name, env, label, publish, memory, cpus, cpuset_cpus,
                 runtime, entrypoint, workdir, detach, attach::Options { stdin: interactive, tty },
@@ -657,9 +661,7 @@ async fn cmd_run(
         pid: NamespaceMode::Container as i32,
         ..Default::default()
     };
-    let auto_remove_annotations: std::collections::HashMap<String, String> = auto_remove
-        .then(|| [(nautilus::cri::AUTO_REMOVE_ANNOTATION.to_string(), "true".to_string())].into_iter().collect())
-        .unwrap_or_default();
+    let auto_remove_annotations: std::collections::HashMap<String, String> = if auto_remove { [(nautilus::cri::AUTO_REMOVE_ANNOTATION.to_string(), "true".to_string())].into_iter().collect() } else { Default::default() };
     // For VM workloads the sandbox receives the CPU and RAM limits at boot.
     let pod = PodSandboxConfig {
         metadata: Some(PodSandboxMetadata {
@@ -731,7 +733,6 @@ async fn cmd_run(
                 namespace_options: Some(private_pid_namespace),
                 ..Default::default()
             }),
-            ..Default::default()
         }),
         ..Default::default()
     };
@@ -958,8 +959,8 @@ async fn cmd_ps(r: &mut RClient, all: bool, last: usize) -> Result<(), String> {
     }
 
     println!(
-        "{:<14} {:<30} {:<16} {:<26} {}",
-        "CONTAINER ID", "IMAGE", "STATUS", "PORTS", "NAMES"
+        "{:<14} {:<30} {:<16} {:<26} NAMES",
+        "CONTAINER ID", "IMAGE", "STATUS", "PORTS"
     );
     for row in rows {
         println!(
@@ -979,8 +980,8 @@ async fn cmd_images(i: &mut IClient, repo: Option<String>) -> Result<(), String>
 
     // docker layout: REPOSITORY TAG IMAGE ID CREATED SIZE
     println!(
-        "{:<32} {:<12} {:<20} {:<16} {}",
-        "REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"
+        "{:<32} {:<12} {:<20} {:<16} SIZE",
+        "REPOSITORY", "TAG", "IMAGE ID", "CREATED"
     );
     let mut shown = 0usize;
     for img in &resp.images {
@@ -1132,7 +1133,7 @@ async fn remove_implicit_workload(
         Err(error) => return Err(status(error)),
     };
     let Some(pod) = pod else { return Err(format!("missing status for sandbox {pod_id}")); };
-    if !pod.metadata.as_ref().is_some_and(|m| m.namespace == "ctl")
+    if pod.metadata.as_ref().is_none_or(|m| m.namespace != "ctl")
         || pod.labels.get(CTL_LABEL).map(String::as_str) != Some("true")
     {
         return Ok(true);
@@ -1156,14 +1157,13 @@ async fn cmd_rm(r: &mut RClient, targets: Vec<String>, force: bool) -> Result<()
     }
     for t in &targets {
         let c = resolve_container(r, t).await?;
-        if c.state == ContainerState::ContainerRunning as i32 {
-            if !force {
+        if c.state == ContainerState::ContainerRunning as i32
+            && !force {
                 return Err(format!(
                     "cannot remove container {}: container is running; use -f",
                     short(&c.id)
                 ));
             }
-        }
         let condition = if force { None } else { Some("not-running") };
         remove_implicit_workload(r, Some(&c.id), &c.pod_sandbox_id, condition).await?;
         println!("{}", c.id);
@@ -1408,13 +1408,13 @@ async fn cmd_stats(r: &mut RClient, target: Option<String>) -> Result<(), String
                 let mem = s
                     .memory
                     .as_ref()
-                    .and_then(|m| m.working_set_bytes.clone())
+                    .and_then(|m| m.working_set_bytes)
                     .map(|v| v.value)
                     .unwrap_or(0);
                 let cpu = s
                     .cpu
                     .as_ref()
-                    .and_then(|c| c.usage_core_nano_seconds.clone())
+                    .and_then(|c| c.usage_core_nano_seconds)
                     .map(|v| v.value)
                     .unwrap_or(0);
                 let name = s
@@ -1436,13 +1436,13 @@ async fn cmd_stats(r: &mut RClient, target: Option<String>) -> Result<(), String
                 let mem = s
                     .memory
                     .as_ref()
-                    .and_then(|m| m.working_set_bytes.clone())
+                    .and_then(|m| m.working_set_bytes)
                     .map(|v| v.value)
                     .unwrap_or(0);
                 let cpu = s
                     .cpu
                     .as_ref()
-                    .and_then(|c| c.usage_core_nano_seconds.clone())
+                    .and_then(|c| c.usage_core_nano_seconds)
                     .map(|v| v.value)
                     .unwrap_or(0);
                 let (id, name) = s

@@ -133,7 +133,7 @@ impl PolicyEngine {
                 .map_err(|e| Error::Cri(format!("policy evaluate error (trap or fuel exhausted): {e}")))?;
 
             if deny_code == 0 {
-                return Ok(Verdict::Allow);
+                Ok(Verdict::Allow)
             } else {
                 let mut reason: Option<String> = None;
                 if let (Ok(rp), Ok(rl)) = (

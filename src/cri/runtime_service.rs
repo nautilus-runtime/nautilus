@@ -810,8 +810,8 @@ impl NautilusRuntimeService {
                             host_ip: m.host_ip.clone(),
                             host_port: m.host_port as u16,
                             ctr_port: m.container_port as u16,
-                            proto: match crate::proto::runtime::v1::Protocol::try_from(m.protocol()) {
-                                Ok(crate::proto::runtime::v1::Protocol::Udp) => "udp".to_string(),
+                            proto: match m.protocol() {
+                                crate::proto::runtime::v1::Protocol::Udp => "udp".to_string(),
                                 _ => "tcp".to_string(),
                             },
                         })

@@ -57,7 +57,7 @@ pub fn apply_security(
     }
     if let Some(root) = spec.get_mut("root").and_then(|r| r.as_object_mut()) {
         let ro_final = security.map_or(defaults.read_only_root_filesystem, |s| s.readonly_rootfs)
-            && !security.map_or(false, |s| s.privileged);
+            && !security.is_some_and(|s| s.privileged);
         root.insert("readonly".to_string(), json!(ro_final));
     }
 
@@ -65,13 +65,12 @@ pub fn apply_security(
     // spec; always create it so uid/gid overrides land even when the image
     // config omitted them.
     if let Some(process) = spec.get_mut("process").and_then(|p| p.as_object_mut()) {
-        if security.is_some() {
+        if let Some(sec) = security {
             let user = process
                 .entry("user".to_string())
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
                 .expect("user object");
-            let sec = security.unwrap();
             if let Some(uid) = sec.run_as_uid {
                 user.insert("uid".to_string(), json!(uid));
             }
@@ -93,7 +92,7 @@ pub fn apply_security(
     }
 
     // Privileged containers: every capability, unrestricted.
-    let privileged = security.map_or(false, |s| s.privileged);
+    let privileged = security.is_some_and(|s| s.privileged);
     if privileged {        if let Some(process) = spec.get_mut("process").and_then(|p| p.as_object_mut()) {
             process.insert("noNewPrivileges".to_string(), json!(false));
             process.remove("apparmorProfile");

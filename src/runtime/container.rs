@@ -164,6 +164,7 @@ impl ContainerManager {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "preserve the public positional constructor for existing callers")]
     pub async fn create_container(
         &self,
         pod_id: &str,

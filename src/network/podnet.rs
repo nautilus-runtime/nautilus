@@ -145,8 +145,6 @@ impl PodNet {
                 .and_then(|t| t.as_str())
                 .unwrap_or_default()
                 .to_string();
-            // loopback configures `lo`; everything else attaches as `eth0`.
-            let ifname = if ptype == "loopback" { "lo" } else { "eth0" };
             let mut conf = plugin.clone();
             // In a conflist, `name`/`cniVersion` live at the top level; each
             // plugin invocation still needs them on its own config object.
@@ -160,13 +158,11 @@ impl PodNet {
                 conf["prevResult"] = p.clone();
             }
             let result = invoke_plugin(
-                &bin_dir.join(&ptype),
+                bin_dir,
                 &ptype,
                 command,
                 pod_id,
                 netns_path,
-                ifname,
-                &bin_dir.to_string_lossy(),
                 &conf, lease,
             ).await;
             if command == "DEL" {
@@ -176,7 +172,7 @@ impl PodNet {
                 continue;
             }
             // Even the failing plugin may already have allocated resources.
-            attempted.push((ptype, ifname, conf));
+            attempted.push((ptype, conf));
             match result {
                 Ok(value) => {
                     if value.as_object().is_some_and(|object| !object.is_empty()) {
@@ -184,10 +180,9 @@ impl PodNet {
                     }
                 }
                 Err(error) => {
-                    for (plugin, interface, config) in attempted.into_iter().rev() {
+                    for (plugin, config) in attempted.into_iter().rev() {
                         if let Err(cleanup) = invoke_plugin(
-                            &bin_dir.join(&plugin), &plugin, "DEL", pod_id, netns_path,
-                            interface, &bin_dir.to_string_lossy(), &config, lease,
+                            bin_dir, &plugin, "DEL", pod_id, netns_path, &config, lease,
                         ).await {
                             tracing::warn!(%pod_id, %plugin, %cleanup, "CNI rollback failed");
                         }
@@ -599,18 +594,18 @@ fn release_namespace_blocking(path: &Path, kind: &str, holder: Option<i32>) -> R
 
 /// Run one CNI plugin with the standard environment/config contract.
 async fn invoke_plugin(
-    bin: &Path,
+    bin_dir: &Path,
     ptype: &str,
     command: &str,
     pod_id: &str,
     netns_path: &str,
-    ifname: &str,
-    cni_path: &str,
     conf: &serde_json::Value,
     lease: Option<&std::fs::File>,
 ) -> Result<serde_json::Value> {
     use tokio::io::AsyncWriteExt;
 
+    let bin = bin_dir.join(ptype);
+    let ifname = if ptype == "loopback" { "lo" } else { "eth0" };
     if !bin.exists() {
         return Err(Error::Network(format!(
             "CNI plugin {} missing in bin dir",
@@ -628,7 +623,7 @@ async fn invoke_plugin(
         .env("CNI_CONTAINERID", pod_id)
         .env("CNI_NETNS", netns_path)
         .env("CNI_IFNAME", ifname)
-        .env("CNI_PATH", cni_path)
+        .env("CNI_PATH", bin_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -723,12 +718,8 @@ fn fork_ipcns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
                 if unshare(CloneFlags::CLONE_NEWIPC).is_err() {
                     exit(1);
                 }
-                if !sysctls.is_empty() {
-                    if crate::network::sysctl::apply_sysctls(Path::new("/proc/sys"), &sysctls)
-                        .is_err()
-                    {
-                        exit(1);
-                    }
+                if !sysctls.is_empty() && crate::network::sysctl::apply_sysctls(Path::new("/proc/sys"), &sysctls).is_err() {
+                    exit(1);
                 }
                 if write(rdy_w, &[1]).is_err() {
                     exit(1);

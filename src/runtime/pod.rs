@@ -81,6 +81,7 @@ impl PodManager {
     }
 
     /// Create a new pod
+    #[expect(clippy::too_many_arguments, reason = "preserve the public positional constructor for existing callers")]
     pub async fn create_pod(
         &self,
         namespace: &str,

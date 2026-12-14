@@ -139,11 +139,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize network manager
     let network_manager = NetworkManager::new(config_arc.clone());
     network_manager.initialize().await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("Failed to initialize network manager: {}", e)))?;
+        .map_err(|e| std::io::Error::other(format!("Failed to initialize network manager: {}", e)))?;
 
     // Initialize image service
     image_service.initialize().await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("Failed to initialize image service: {}", e)))?;
+        .map_err(|e| std::io::Error::other(format!("Failed to initialize image service: {}", e)))?;
 
     runtime_service.start_vm_readiness_probe();
     runtime_service.start_auto_removal().await;
