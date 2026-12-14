@@ -1,6 +1,8 @@
 //! Run on an isolated root/systemd/KVM Linux host with a workload initramfs:
 //! NAUTILUS_VM_{VMM,KERNEL,INITRAMFS,VIRTIOFSD}, NAUTILUS_CNI_BIN_DIR and
 //! NAUTILUS_TEST_BUSYBOX (static). NAUTILUS_TEST_DAEMON selects a copied daemon.
+//! Set NAUTILUS_TEST_POD_LIMITS=1 with a podResize-capable agent to check
+//! aggregate cgroup controls and stale host state after a lost update reply.
 //! Set NAUTILUS_TEST_CRICTL to an upstream crictl binary (verified with v1.37.0)
 //! for live SPDY checks. The fixture uses host python3 and iproute2 in its private network namespace.
 //! cargo test --locked --test vm_cri_workloads_test -- --ignored --nocapture
@@ -462,6 +464,41 @@ async fn check_guest_limits(cli: &mut Runtime, id: &str, quota: i64, memory: i64
     Ok(())
 }
 
+fn pod_budget(quota: i64, mib: i64) -> LinuxContainerResources {
+    LinuxContainerResources {
+        cpu_period: 100_000,
+        cpu_quota: quota,
+        memory_limit_in_bytes: mib << 20,
+        ..Default::default()
+    }
+}
+
+async fn check_budget(cli: &mut Runtime, id: &str, quota: i64, mib: i64) -> Result<()> {
+    let info = cli
+        .pod_sandbox_status(PodSandboxStatusRequest {
+            pod_sandbox_id: id.into(),
+            verbose: true,
+        })
+        .await?
+        .into_inner()
+        .info;
+    let stored: nautilus::core::state::PodResources =
+        serde_json::from_str(&info["nautilus.podResources"])?;
+    ensure!(
+        stored.resources == Some(pod_budget(quota, mib)),
+        "stored Pod limits: {stored:?}"
+    );
+    let vm: serde_json::Value = serde_json::from_str(&info["nautilus.vm"])?;
+    let actual = &vm["guestPodLimits"];
+    ensure!(
+        actual["cpuPeriod"] == 100_000
+            && actual["cpuQuota"] == quota
+            && actual["memoryLimitInBytes"] == (mib << 20),
+        "actual Pod cgroup: {actual}"
+    );
+    Ok(())
+}
+
 async fn guest_resize(cli: &mut Runtime, id: &str, sibling: &str) -> Result<()> {
     let before = state(cli, id).await?;
     let peer = state(cli, sibling).await?;
@@ -754,7 +791,18 @@ async fn scenario(
         .image_ref;
     ensure!(image_id.starts_with("sha256:"), "bad image ID {image_id}");
 
-    let pod = pod_config(root, "primary");
+    let mut pod = pod_config(root, "primary");
+    let test_budget = std::env::var_os("NAUTILUS_TEST_POD_LIMITS").is_some();
+    if test_budget {
+        pod.annotations
+            .insert("nautilus.io/vm-pod-limits".into(), "true".into());
+        let linux = pod.linux.as_mut().unwrap();
+        linux.resources = Some(pod_budget(100_000, 384));
+        linux.overhead = Some(LinuxContainerResources {
+            memory_limit_in_bytes: 128 << 20,
+            ..Default::default()
+        });
+    }
     let id = boot(cli, &pod).await.context("CRI RunPodSandbox primary")?;
     let boot_a = boot_id(cli, &id).await?;
     let other = boot(cli, &pod_config(root, "other")).await?;
@@ -933,6 +981,33 @@ async fn scenario(
     guest_stats(cli, &id, &other, &a, &b).await?;
     guest_resize(cli, &a, &b).await?;
     guest_cgroup_metrics(cli, &id, &a, &b).await?;
+    if test_budget {
+        let update = |quota, memory| UpdatePodSandboxResourcesRequest {
+            pod_sandbox_id: id.clone(),
+            overhead: pod.linux.as_ref().unwrap().overhead.clone(),
+            resources: Some(pod_budget(quota, memory)),
+        };
+        let peer = state(cli, &b).await?;
+        check_budget(cli, &id, 100_000, 384).await?;
+        for (quota, memory) in [(50_000, 192), (50_000, 192), (75_000, 256)] {
+            cli.update_pod_sandbox_resources(update(quota, memory))
+                .await?;
+            check_budget(cli, &id, quota, memory).await?;
+        }
+        // The 16 MiB tmpfs charge makes the final request fail in the guest,
+        // after writing the new quota. The retry must see the old quota.
+        for (quota, memory) in [(110_000, 256), (50_000, 512), (25_000, 8)] {
+            let error = cli
+                .update_pod_sandbox_resources(update(quota, memory))
+                .await
+                .unwrap_err();
+            ensure!(error.code() == tonic::Code::FailedPrecondition, "{error}");
+            check_budget(cli, &id, 75_000, 256).await?;
+        }
+        ensure!(state(cli, &b).await?.resources == peer.resources);
+        check_guest_limits(cli, &a, 25_000, 96 << 20).await?;
+        eprintln!("guest Pod budget and rollback passed");
+    }
     ensure!(
         exec(cli, &a, "/bin/busybox readlink /proc/self/ns/pid").await?
             != exec(cli, &b, "/bin/busybox readlink /proc/self/ns/pid").await?
@@ -1158,6 +1233,18 @@ async fn scenario(
     exec(cli, &b, "test ! -e count").await?;
 
     daemon_process.kill().await?;
+    if test_budget {
+        // Simulate a guest commit followed by host death before sled publication.
+        // Only edit the test daemon's private database while it is offline.
+        let db = nautilus::core::StateManager::new(root.join("state/state.db"))?;
+        let mut stale = db.get_pod_state(&id).await?.context("missing VM Pod")?;
+        stale
+            .sandbox_resources
+            .as_mut()
+            .context("missing VM budget")?
+            .resources = Some(pod_budget(50_000, 192));
+        db.save_pod_state(&stale).await?;
+    }
     let (staging, foreign, foreign_ino) = interrupted_volume(root, &id, &a)?;
     if expect_snapshot {
         unpublished_rootfs_removal(root, &id).await?;
@@ -1165,6 +1252,10 @@ async fn scenario(
     let (new_daemon, new_client) = daemon(root).await?;
     *daemon_process = new_daemon;
     *cli = new_client;
+    if test_budget {
+        check_budget(cli, &id, 75_000, 256).await?;
+        eprintln!("guest Pod limits recovered");
+    }
     check_guest_limits(cli, &a, 25_000, 96 << 20).await?;
     ensure!(boot_id(cli, &id).await? == boot_a && boot_id(cli, &other).await? == boot_b);
     ensure!(exec(cli, &a, "/bin/busybox cat image-file").await? == b"copied-up\n");

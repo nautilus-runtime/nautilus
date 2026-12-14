@@ -81,6 +81,7 @@ type server struct {
 	containers   map[string]*container
 	execSlots    chan struct{}
 	statsMu      sync.Mutex
+	podControls  controlTransaction
 	filesystemMu sync.Mutex
 	cpu          cpuHistory
 }
@@ -145,10 +146,10 @@ func (s *server) serve(f *os.File) {
 	var req request
 	var res response
 	err := strictJSON(b, &req)
-	podOp := req.Op == "podStats" || req.Op == "podMetrics"
+	podOp := req.Op == "podStats" || req.Op == "podMetrics" || req.Op == "podResize" || req.Op == "podLimits"
 	if err != nil {
 		res = fail("invalid", err)
-	} else if (req.Op == "resize") != (req.Limits != nil) {
+	} else if (req.Op == "resize" || req.Op == "podResize") != (req.Limits != nil) {
 		res = fail("invalid", "limits are required only for resize")
 	} else if req.Version != 1 || !validID(req.ID) || (podOp && req.Container != "") || (!podOp && !validID(req.Container)) {
 		res = fail("invalid", "invalid version or ID")

@@ -969,6 +969,19 @@ impl NautilusRuntimeService {
                 ));
             }
         }
+        if let Some(value) = config.annotations.get(crate::runtime::pod::POD_BUDGET) {
+            if handler != "vm" || value != "true" {
+                return Err(Status::invalid_argument(
+                    "nautilus.io/vm-pod-limits requires true and the vm handler",
+                ));
+            }
+            let resources = config
+                .linux
+                .as_ref()
+                .and_then(|l| l.resources.as_ref())
+                .ok_or_else(|| Status::invalid_argument("missing VM Pod resources"))?;
+            PodResources::budget(resources)?;
+        }
         let vm_resources = if handler == "vm" {
             Some(
                 crate::vm::resources::VmResources::from_cri(config.linux.as_ref()).map_err(
@@ -1937,7 +1950,7 @@ impl RuntimeService for NautilusRuntimeService {
             if !matches!(health, Ok(Some(_))) {
                 state = PodSandboxState::SandboxNotready;
             }
-            let details = match health {
+            let mut details = match health {
                 Ok(Some(id)) => serde_json::json!({ "guestReachable": true, "bootId": id }),
                 Ok(None) => serde_json::json!({ "guestReachable": false }),
                 Err(error) => {
@@ -1945,6 +1958,12 @@ impl RuntimeService for NautilusRuntimeService {
                 }
             };
             if req.verbose {
+                if state == PodSandboxState::SandboxReady
+                    && pod.vm_attempt.as_ref().is_some_and(|a| a.guest_pod_limits)
+                {
+                    let actual = self.pod_manager.guest_budget(&pod, None).await?;
+                    details["guestPodLimits"] = serde_json::json!(actual);
+                }
                 info.insert("nautilus.vm".into(), details.to_string());
             }
         }

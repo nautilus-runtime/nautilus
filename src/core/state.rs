@@ -102,6 +102,9 @@ pub struct VmPodAttempt {
     /// Immutable launch limits. Kubelet's current notification can be smaller.
     #[serde(default)]
     pub boot_resources: Option<PodResources>,
+    /// This specific launch installed a guest subtree limit before Ready.
+    #[serde(default)]
+    pub guest_pod_limits: bool,
     #[serde(default)]
     pub ready_network: Option<crate::network::vm::VmNetwork>,
 }

@@ -94,3 +94,25 @@ func TestRetryPartialResizeRollback(t *testing.T) {
 	}
 	checkControls(t, dir, "50000 100000", "20", "134217728")
 }
+
+func TestPodBudget(t *testing.T) {
+	dir := controls(t)
+	tx := new(controlTransaction)
+	before := resizeLimits{Period: 100000, Quota: 50000, Memory: 128 << 20}
+	for _, invalid := range []resizeLimits{{}, {Period: 100000, Quota: 50000, Memory: 12345}, {Period: 100000, Quota: 25000, Memory: 8 << 20}} {
+		if tx.podLimits(dir, &invalid).OK {
+			t.Fatal("accepted invalid Pod budget")
+		}
+		if result := tx.podLimits(dir, nil); !result.OK || *result.Limits != before {
+			t.Fatalf("rollback: %+v", result)
+		}
+		checkControls(t, dir, "50000 100000", "20", "134217728")
+	}
+	after := resizeLimits{Period: 100000, Quota: 75000, Memory: 192 << 20}
+	for _, target := range []*resizeLimits{&after, &after, nil} {
+		if result := tx.podLimits(dir, target); !result.OK || *result.Limits != after {
+			t.Fatalf("readback: %+v", result)
+		}
+		checkControls(t, dir, "75000 100000", "20", "201326592")
+	}
+}

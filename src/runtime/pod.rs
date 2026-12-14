@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 mod vm;
+pub(crate) use vm::POD_BUDGET;
 
 pub struct PodManager {
     config: Arc<Config>,
@@ -54,25 +55,7 @@ impl PodManager {
                     .ok_or_else(|| {
                         Error::Experimental("VM Pod has no recorded boot capacity".into())
                     })?;
-                if next.overhead != boot.overhead {
-                    return Err(Error::Precondition(
-                        "cannot change running VM overhead".into(),
-                    ));
-                }
-                if let Some(r) = &next.resources {
-                    // A rollback may repeat the original unaligned Pod limit.
-                    // Guest RAM itself was rounded down at boot.
-                    let memory = if boot
-                        .resources
-                        .as_ref()
-                        .is_some_and(|old| old.memory_limit_in_bytes == r.memory_limit_in_bytes)
-                    {
-                        0
-                    } else {
-                        r.memory_limit_in_bytes
-                    };
-                    boot.check_vm_capacity(r.cpu_quota, r.cpu_period, memory)?;
-                }
+                boot.check_vm_notification(&next)?;
             }
             "" | "runc" => {}
             _ => {
@@ -85,6 +68,9 @@ impl PodManager {
             return Err(Error::Precondition(format!(
                 "pod sandbox {id} is not running"
             )));
+        }
+        if pod.vm_attempt.as_ref().is_some_and(|a| a.guest_pod_limits) {
+            self.guest_budget(&pod, Some(&next)).await?;
         }
         if pod.sandbox_resources.as_ref() != Some(&next) {
             pod.sandbox_resources = Some(next);
