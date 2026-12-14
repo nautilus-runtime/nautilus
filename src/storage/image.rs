@@ -3,10 +3,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::fs;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageInfo {
@@ -64,6 +64,7 @@ pub(super) type IndexGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
 pub struct ImageManager {
     config: Arc<Config>,
     image_store_path: PathBuf,
+    usage_lock: Arc<tokio::sync::Mutex<()>>,
     images: tokio::sync::RwLock<HashMap<String, ImageInfo>>,
     pull_locks: [tokio::sync::Mutex<()>; 32],
     index_update: Arc<tokio::sync::Mutex<()>>,
@@ -89,6 +90,7 @@ impl ImageManager {
         Self {
             config,
             image_store_path,
+            usage_lock: Arc::default(),
             images: tokio::sync::RwLock::new(HashMap::new()),
             pull_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             index_update: Arc::default(),
@@ -684,38 +686,30 @@ impl ImageManager {
         Ok(())
     }
 
-    /// Get filesystem information
+    pub(crate) async fn filesystem_usage(&self) -> Result<super::usage::Report> {
+        let guard = self.usage_lock.clone().lock_owned().await;
+        let images = self.image_store_path.clone();
+        let containers = self.config.storage.container_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            super::usage::measure(images, containers, Instant::now() + Duration::from_secs(5))
+        })
+        .await
+        .map_err(|e| Error::Storage(format!("image usage worker: {e}")))
+    }
+
+    /// Capacity and physical image usage on the primary device.
     pub async fn get_fs_info(&self) -> Result<(u64, u64)> {
-        let mut total_size = 0u64;
-        let mut used_size = 0u64;
-
-        // Get disk usage of image store
-        if let Ok(metadata) = fs::metadata(&self.image_store_path).await {
-            if metadata.is_dir() {
-                used_size = Self::calculate_directory_size(&self.image_store_path).await?;
-            }
-        }
-
-        // Get total disk space (simplified - using available space)
-        let output = Command::new("df")
-            .args(["-B1", self.image_store_path.to_str().unwrap_or("/")])
-            .output()
-            .await
-            .map_err(|e| Error::Runtime(format!("Failed to get disk info: {}", e)))?;
-
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(line) = stdout.lines().nth(1) {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let Ok(size) = parts[1].parse::<u64>() {
-                        total_size = size;
-                    }
-                }
-            }
-        }
-
-        Ok((total_size, used_size))
+        let stats =
+            nix::sys::statvfs::statvfs(&self.image_store_path).map_err(std::io::Error::from)?;
+        let capacity = stats
+            .blocks()
+            .checked_mul(stats.fragment_size())
+            .ok_or_else(|| Error::Storage("filesystem capacity overflow".into()))?;
+        let usage = self.filesystem_usage().await?.images[0]
+            .usage
+            .ok_or_else(|| Error::Storage("image filesystem usage unavailable".into()))?;
+        Ok((capacity, usage.bytes))
     }
 
     /// Load images from disk
@@ -761,37 +755,6 @@ impl ImageManager {
             .map_err(|e| Error::Image(format!("Failed to write image info: {}", e)))?;
 
         Ok(())
-    }
-
-    /// Calculate directory size recursively
-    fn calculate_directory_size<'a>(
-        dir: &'a Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut total_size = 0u64;
-            let mut dir_reader = fs::read_dir(dir)
-                .await
-                .map_err(|e| Error::Image(format!("Failed to read directory: {}", e)))?;
-
-            while let Some(entry) = dir_reader
-                .next_entry()
-                .await
-                .map_err(|e| Error::Image(format!("Failed to read directory entry: {}", e)))?
-            {
-                let metadata = entry
-                    .metadata()
-                    .await
-                    .map_err(|e| Error::Image(format!("Failed to get metadata: {}", e)))?;
-
-                if metadata.is_file() {
-                    total_size += metadata.len();
-                } else if metadata.is_dir() {
-                    total_size += Self::calculate_directory_size(&entry.path()).await?;
-                }
-            }
-
-            Ok(total_size)
-        })
     }
 }
 

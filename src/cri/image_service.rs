@@ -329,29 +329,19 @@ impl ImageService for NautilusImageService {
         &self,
         _request: Request<ImageFsInfoRequest>,
     ) -> Result<Response<ImageFsInfoResponse>, Status> {
-        let (_total_bytes, used_bytes) = self
-            .image_manager
-            .get_fs_info()
-            .await
-            .map_err(|e| Status::internal(format!("Failed to get filesystem info: {}", e)))?;
-
-        let filesystem_usage = FilesystemUsage {
-            timestamp: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        let report = self.image_manager.filesystem_usage().await?;
+        let timestamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let usage = |sample: crate::storage::usage::Sample| FilesystemUsage {
+            timestamp,
             fs_id: Some(FilesystemIdentifier {
-                mountpoint: self
-                    ._config
-                    .storage
-                    .image_dir
-                    .to_string_lossy()
-                    .into_owned(),
+                mountpoint: sample.path.to_string_lossy().into_owned(),
             }),
-            used_bytes: Some(UInt64Value { value: used_bytes }),
-            inodes_used: Some(UInt64Value { value: 0 }),
+            used_bytes: sample.usage.map(|v| UInt64Value { value: v.bytes }),
+            inodes_used: sample.usage.map(|v| UInt64Value { value: v.inodes }),
         };
-
         Ok(Response::new(ImageFsInfoResponse {
-            image_filesystems: vec![filesystem_usage],
-            container_filesystems: vec![],
+            image_filesystems: report.images.into_iter().map(usage).collect(),
+            container_filesystems: report.containers.into_iter().map(usage).collect(),
         }))
     }
 

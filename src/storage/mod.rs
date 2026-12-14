@@ -3,6 +3,7 @@ pub mod pull;
 mod quota;
 pub mod snapshot;
 pub mod unpack;
+pub(crate) mod usage;
 pub(crate) mod user;
 
 pub use image::ImageManager;
