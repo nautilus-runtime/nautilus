@@ -5,6 +5,7 @@ pub mod snapshot;
 pub mod unpack;
 pub(crate) mod usage;
 pub(crate) mod user;
+pub(crate) mod workspace_archive;
 
 pub use image::ImageManager;
 

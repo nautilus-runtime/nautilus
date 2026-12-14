@@ -1071,6 +1071,11 @@ impl RuncBackend {
                     flags.push("noexec".into());
                 }
                 flags
+            } else if v
+                .host_path
+                .starts_with(self.config.storage.workspace_root())
+            {
+                vec!["bind".into(), "rw".into(), "nosuid".into(), "nodev".into()]
             } else {
                 // Host paths need rbind to include kubelet-created submounts.
                 vec!["rbind".into(), if v.readonly { "ro" } else { "rw" }.into()]

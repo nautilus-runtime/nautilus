@@ -240,6 +240,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                     .then_some(nautilus::metrics::RpcLayer),
             ),
         )
+        .add_service(
+            nautilus::proto::transfer::workspace_server::WorkspaceServer::new(
+                runtime_service.clone(),
+            ),
+        )
         .add_service(RuntimeServiceServer::new(runtime_service))
         .add_service(
             nautilus::proto::transfer::image_transfer_server::ImageTransferServer::new(

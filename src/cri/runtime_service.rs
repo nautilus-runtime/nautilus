@@ -3,6 +3,7 @@ mod checkpoint;
 mod metrics;
 mod mounts;
 mod stats;
+mod workspace;
 
 use super::list_stream::{batches, ListStream};
 use crate::core::state::{
@@ -403,6 +404,7 @@ struct VmReadiness {
 pub struct NautilusRuntimeService {
     _config: Arc<Config>,
     _state_manager: Arc<StateManager>,
+    workspace_gate: Arc<tokio::sync::Mutex<()>>,
     vm_ready: Arc<VmReadiness>,
     external_rro: Arc<tokio::sync::OnceCell<bool>>,
     idmap_support: Arc<tokio::sync::OnceCell<bool>>,
@@ -619,6 +621,7 @@ impl NautilusRuntimeService {
             _config: config.clone(),
             _state_manager: state_manager,
             images,
+            workspace_gate: Default::default(),
             vm_ready: Default::default(),
             external_rro: Default::default(),
             idmap_support: Default::default(),
@@ -1677,6 +1680,7 @@ impl NautilusRuntimeService {
                 .await?,
             );
         }
+        let workspace = self.reserve_workspace(&volumes, &pod).await?;
         let image_ref = self
             .images
             .workload_reference(&image.image)
@@ -1689,6 +1693,7 @@ impl NautilusRuntimeService {
         // until the container is linked or an unclaimed result is removed.
         tokio::spawn(crate::telemetry::inherit(async move {
             let _guard = _guard;
+            let _workspace = workspace;
             let _content = content;
             let result = async {
                 let container_id = container_manager
@@ -3643,6 +3648,7 @@ mod implicit_cleanup_tests {
             pod_net: Arc::new(PodNet::new(config.clone())),
             policy: Arc::new(crate::policy::PolicyEngine::new(&config)),
             images: Arc::new(crate::storage::ImageManager::new(config.clone())),
+            workspace_gate: Default::default(),
             vm_ready: Default::default(),
             external_rro: Default::default(),
             idmap_support: Default::default(),

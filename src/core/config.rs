@@ -699,6 +699,10 @@ impl GcConfig {
 }
 
 impl StorageConfig {
+    pub(crate) fn workspace_root(&self) -> PathBuf {
+        self.root_dir.join(".workspaces-v1")
+    }
+
     /// Limit the sum of OCI config and compressed layer descriptor sizes.
     pub(crate) fn image_limit(&self) -> Result<u64> {
         let raw = self.max_image_size.trim();
