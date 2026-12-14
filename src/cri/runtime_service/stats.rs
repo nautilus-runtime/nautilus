@@ -201,7 +201,7 @@ impl NautilusRuntimeService {
         c: &ContainerState,
         sample: impl FnOnce(&Root, &Path, &Path) -> T + Send + 'static,
     ) -> Result<Option<T>, Status> {
-        if c.sandbox_kind != "runc" || self._config.runtime.runc.driver == "exec" {
+        if c.sandbox_kind != "runc" {
             return Ok(None);
         }
         let pid = c

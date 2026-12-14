@@ -19,6 +19,7 @@ use super::init_io::InitIo;
 use super::ResourceLimits;
 
 pub(crate) mod checkpoint;
+mod external;
 pub(crate) mod recursive;
 mod resize;
 
@@ -145,7 +146,7 @@ fn matches_systemd_scope(id: &str, configured: &Path, scope: &Path) -> bool {
         return false;
     }
     let expected_slice = match (slice, prefix) {
-        ("", "youki") => "system.slice",
+        ("", "youki" | "runc") => "system.slice",
         (slice, "nautilus") if !slice.is_empty() => slice,
         _ => return false,
     };
@@ -327,6 +328,9 @@ impl RuncBackend {
     }
 
     pub(crate) fn workload_cgroup_v2(&self, id: &str, pid: u32) -> Option<PathBuf> {
+        if self.driver() == Driver::Exec {
+            return self.external_cgroup(id, pid);
+        }
         self.workload_cgroup_v2_owner(id, pid).map(|(path, _)| path)
     }
 
@@ -476,14 +480,7 @@ impl RuncBackend {
             // The created init is already in its cgroup, but cannot execute user
             // code until start(). Capture its own path and the parent counter now.
             let pid = container.pid().map(|p| p.as_raw() as u32).unwrap_or(0);
-            let scope = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok().and_then(|text| {
-                let rel = text.lines().find_map(|line| line.strip_prefix("0::/"))?;
-                Some(Path::new("/sys/fs/cgroup").join(rel).join("memory.events"))
-            });
-            let baseline = scope.as_deref().and_then(|file| {
-                let events = file.parent()?.parent()?.join("memory.events");
-                Some((events.clone(), read_oom_kill(&events)?))
-            });
+            let (scope, baseline) = oom_sources(pid);
             container.start().map_err(|e| {
                 Error::Runtime(format!("libcontainer {id}: start: {e}"))
             })?;
@@ -523,30 +520,7 @@ impl RuncBackend {
         }
         init_ios().lock().unwrap().insert(id, io);
 
-        // The persistent Pod parent also accounts for OOMs from containers
-        // whose scopes are removed before the watcher can observe their exit.
-        let oom_id = spec.id.clone();
-        if let Some(baseline) = oom_baseline {
-            oom_baselines().lock().unwrap().insert(spec.id.clone(), baseline);
-        }
-        std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-            loop {
-                match scope_mem_events.as_deref().and_then(read_oom_kill) {
-                    Some(n) if n > 0 => {
-                        oom_hits().lock().unwrap().insert(oom_id);
-                        return;
-                    }
-                    Some(_) => {}
-                    None => return, // scope gone (container exited)
-                }
-                if std::time::Instant::now() > deadline {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-        });
-
+        watch_oom(&spec.id, scope_mem_events, oom_baseline);
         tracing::info!(container_id = %spec.id, pid, "libcontainer started");
         Ok(StartOutcome::Detached { pid })
     }
@@ -726,11 +700,10 @@ impl RuncBackend {
         bundle: &Path,
         args: &[&str],
         what: &str,
+        stdin: std::process::Stdio,
         stdout: std::process::Stdio,
         stderr: std::process::Stdio,
     ) -> Result<()> {
-        use std::process::Stdio;
-
         let log_path = bundle.join("runc.log");
         let mut cmd = std::process::Command::new(self.config.runtime.runc.path.clone());
         if self.config.runtime.runc.systemd_cgroup {
@@ -739,7 +712,7 @@ impl RuncBackend {
         cmd.arg("--log")
             .arg(&log_path)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(stdout)
             .stderr(stderr);
 
@@ -1112,6 +1085,46 @@ impl RuncBackend {
     }
 }
 
+type OomBaseline = (PathBuf, u64);
+
+fn oom_sources(pid: u32) -> (Option<PathBuf>, Option<OomBaseline>) {
+    let scope = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
+        .and_then(|text| cgroup_v2_member(&text))
+        .map(|dir| dir.join("memory.events"));
+    let baseline = scope.as_deref().and_then(|file| {
+        let events = file.parent()?.parent()?.join("memory.events");
+        let value = read_oom_kill(&events)?;
+        Some((events, value))
+    });
+    (scope, baseline)
+}
+
+fn watch_oom(id: &str, scope_mem_events: Option<PathBuf>, oom_baseline: Option<OomBaseline>) {
+    // The persistent Pod parent also accounts for OOMs from containers
+    // whose scopes are removed before the watcher can observe their exit.
+    let oom_id = id.to_owned();
+    if let Some(baseline) = oom_baseline {
+        oom_baselines().lock().unwrap().insert(id.to_owned(), baseline);
+    }
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            match scope_mem_events.as_deref().and_then(read_oom_kill) {
+                Some(n) if n > 0 => {
+                    oom_hits().lock().unwrap().insert(oom_id);
+                    return;
+                }
+                Some(_) => {}
+                None => return, // scope gone (container exited)
+            }
+            if std::time::Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    });
+}
+
 /// OOM attribution state for the last-started runc containers:
 /// `OOM_BASELINE` records the system-slice `oom_kill` counter at container
 /// start; `OOM_HIT` is set by the per-container watcher that observes the
@@ -1157,6 +1170,8 @@ pub fn close_container_stdin(container_id: &str) {
 
 pub(crate) fn remove_init_io(container_id: &str) {
     init_ios().lock().unwrap().remove(container_id);
+    oom_baselines().lock().unwrap().remove(container_id);
+    oom_hits().lock().unwrap().remove(container_id);
 }
 
 /// Parse the `oom_kill` counter out of a cgroup v2 `memory.events`.
@@ -1384,12 +1399,7 @@ impl SandboxBackend for RuncBackend {
         env: &[(String, String)],
         cwd: Option<&str>,
     ) -> Result<crate::sandbox::ExecStreams> {
-        match self.driver() {
-            Driver::Libcontainer => self.exec_stream_libcontainer(id, args, env, cwd).await,
-            Driver::Exec => Err(Error::Runtime(
-                "exec_stream is not supported for the exec driver".to_string(),
-            )),
-        }
+        self.exec_stream_native(id, args, env, cwd).await
     }
 }
 
@@ -1624,26 +1634,19 @@ impl RuncBackend {
         .map_err(|e| Error::Runtime(format!("exec worker: {e}")))?
     }
 
-    /// libcontainer-native streaming exec: joins the container namespaces via
-    /// the tenant builder with socketpair stdio so the daemon pumps bytes as
-    /// they are produced (exec_sync captures into files, which cannot serve a
-    /// live session). Reaped on a WNOHANG poll loop — no deadline, the
-    /// session lifetime is bounded by the SPDY connection and the streaming
-    /// server SIGKILLs `pid` when the client goes away.
-    async fn exec_stream_libcontainer(
+    /// Both drivers hand an actual tenant PID and the same pipes to the
+    /// streaming worker. Closing its exit receiver cancels the tenant.
+    async fn exec_stream_native(
         &self,
         container_id: &str,
         args: &[String],
         env: &[(String, String)],
         cwd: Option<&str>,
     ) -> Result<crate::sandbox::ExecStreams> {
-        use libcontainer::container::builder::ContainerBuilder;
-
-        let root = self.lc_root();
+        let backend = self.clone();
         let id = container_id.to_string();
         let cmd_args = args.to_vec();
-        let env_map: std::collections::HashMap<String, String> =
-            env.iter().cloned().collect();
+        let env = env.to_vec();
         let cwd_p = cwd.map(str::to_string);
 
         // Pipes (not socketpairs): pipe fds can be re-opened by the exec'd
@@ -1737,9 +1740,20 @@ impl RuncBackend {
 
         let pid_writer = pid.clone();
         tokio::task::spawn_blocking(move || {
+            if exit_tx.is_closed() {
+                return;
+            }
             // Spawn failure flows through the same channel as the exit code so
             // the client's error stream carries the reason.
             let spawn = (|| -> std::result::Result<u32, Error> {
+                if backend.driver() == Driver::Exec {
+                    return backend.launch_external_exec(
+                        &id, &cmd_args, &env, cwd_p.as_deref(),
+                        [c_in_fd.into(), c_out_fd.into(), c_err_fd.into()],
+                    );
+                }
+                let root = backend.lc_root();
+                let env_map = env.into_iter().collect();
                 let (init_uid, init_gid, init_gids, init_apparmor, init_nnp) =
                     Self::container_identity(&root, &id);
                 let mut tenant = ContainerBuilder::new(id.clone(), SyscallType::Linux)
@@ -1777,41 +1791,12 @@ impl RuncBackend {
                     .map_err(|e| Error::Runtime(format!("libcontainer exec {id}: {e}")))?;
                 Ok(pid.as_raw() as u32)
             })();
-            let raw_pid = match spawn {
-                Ok(p) => {
-                    tracing::info!(container_id = %id, pid = p, "streaming exec tenant started");
-                    pid_writer.store(p, std::sync::atomic::Ordering::Release);
-                    p as i32
-                }
-                Err(e) => {
-                    tracing::info!(container_id = %id, error = %e, "streaming exec tenant spawn failed");
-                    let _ = exit_tx.send(Err(e));
-                    return;
-                }
-            };
-
-            let mut st: i32 = 0;
-            let outcome = loop {
-                let r = unsafe { libc::waitpid(raw_pid, &mut st, libc::WNOHANG) };
-                if r < 0 {
-                    break Err(Error::Runtime(format!(
-                        "exec stream waitpid: {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                if r == raw_pid {
-                    let code = if libc::WIFEXITED(st) {
-                        (libc::WEXITSTATUS(st)) as i32
-                    } else if libc::WIFSIGNALED(st) {
-                        128 + (libc::WTERMSIG(st)) as i32
-                    } else {
-                        -1
-                    };
-                    tracing::info!(container_id = %id, pid = raw_pid, code, "streaming exec tenant exited");
-                    break Ok(code);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            };
+            let outcome = spawn.and_then(|pid| {
+                pid_writer.store(pid, std::sync::atomic::Ordering::Release);
+                let result = external::wait_tenant(pid, || exit_tx.is_closed());
+                pid_writer.store(0, std::sync::atomic::Ordering::Release);
+                result
+            });
             let _ = exit_tx.send(outcome);
         });
 
@@ -1824,45 +1809,7 @@ impl RuncBackend {
         })
     }
 
-    /// runc-CLI exec path (driver = "exec").
-    async fn exec_sync_exec(
-        &self,
-        container_id: &str,
-        args: &[String],
-        env: &[(String, String)],
-        cwd: Option<&str>,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-        let mut cmd = Command::new(self.config.runtime.runc.path.clone());
-        cmd.arg("exec").arg(container_id).args(args);
-        cmd.env_clear();
-        cmd.envs(env.iter().cloned());
-        cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-        if let Some(c) = cwd {
-            cmd.arg("-w").arg(c);
-        }
-        let run = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output();
-        let out = match timeout {
-            Some(t) => tokio::time::timeout(t, run)
-                .await
-                .map_err(|_| Error::Runtime("exec sync timed out".to_string()))?,
-            None => run.await,
-        }
-        .map_err(|e| Error::Runtime(format!("runc exec {container_id}: {e}")))?;
-        Ok((
-            out.status.code().unwrap_or(-1),
-            out.stdout,
-            out.stderr,
-        ))
-    }
-}
-
-impl RuncBackend {
-    /// Exec-driver path: shell out to the runc binary.
+    /// Capture OOM counters after create and before start can run the workload.
     async fn start_exec(&self, spec: &WorkloadSpec) -> Result<StartOutcome> {
         let bundle = self.bundle_dir(&spec.id);
 
@@ -1870,38 +1817,48 @@ impl RuncBackend {
         // descriptors to the new CRI logger on restore.
         let (out, stdout) = std::io::pipe()?;
         let (err, stderr) = std::io::pipe()?;
-        let pidfile = bundle.join("init.pid");
-        let pid_path = pidfile.clone();
+        use std::process::Stdio;
+        let (stdin, input) = if spec.open_stdin {
+            let (reader, writer) = std::io::pipe()?;
+            let fd = std::os::fd::OwnedFd::from(writer);
+            (Stdio::from(reader), Some(Arc::new(std::fs::File::from(fd))))
+        } else {
+            (Stdio::null(), None)
+        };
         let backend = self.clone();
         let id = spec.id.clone();
-        tokio::task::spawn_blocking(move || {
+        let (pid, scope, baseline) = tokio::task::spawn_blocking(move || {
             crate::storage::snapshot::with_view(&bundle, || {
-                if bundle.join("restore-required").try_exists()? {
-                    return backend.restore_process(&bundle, &id, stdout.into(), stderr.into());
+                let pidfile = bundle.join("init.pid");
+                let restore = bundle.join("restore-required").try_exists()?;
+                if restore {
+                    backend.restore_process(&bundle, &id, stdout.into(), stderr.into())?;
+                } else {
+                    backend.run_runc_lifecycle(
+                        &bundle,
+                        &["create", "--pid-file", &pidfile.to_string_lossy(), "-b", &bundle.to_string_lossy(), &id],
+                        "runc create",
+                        stdin,
+                        stdout.into(),
+                        stderr.into(),
+                    )?;
                 }
-                backend.run_runc_lifecycle(
-                    &bundle,
-                    &["create", "--pid-file", &pid_path.to_string_lossy(), "-b", &bundle.to_string_lossy(), &id],
-                    "runc create",
-                    stdout.into(),
-                    stderr.into(),
-                )?;
-                backend.run_runc_lifecycle(
-                    &bundle,
-                    &["start", &id],
-                    "runc start",
-                    std::process::Stdio::null(),
-                    std::process::Stdio::null(),
-                )
+                let pid = external::read_pid(&pidfile)?;
+                let (scope, baseline) = oom_sources(pid);
+                if !restore {
+                    backend.run_runc_lifecycle(
+                        &bundle, &["start", &id], "runc start",
+                        Stdio::null(), Stdio::null(), Stdio::null(),
+                    )?;
+                }
+                Ok((pid, scope, baseline))
             })
         })
         .await
         .map_err(|e| Error::Runtime(format!("runc view worker: {e}")))??;
 
-        let pid = fs::read_to_string(pidfile).await?.trim().parse::<u32>()
-            .ok().filter(|p| *p > 0)
-            .ok_or_else(|| Error::Runtime("invalid runc init PID".into()))?;
-        let io = Arc::new(InitIo::new(pid, None, None, false));
+        watch_oom(&spec.id, scope, baseline);
+        let io = Arc::new(InitIo::new(pid, input, None, spec.stdin_once));
         let log = spec.output_dir.join(&spec.log_relpath);
         for (stream, reader) in [("stdout", out), ("stderr", err)] {
             let fd = std::os::fd::OwnedFd::from(reader);
@@ -1924,7 +1881,10 @@ impl RuncBackend {
         // --force succeeds for an absent container. Preserve the mount and
         // its pin if deleting a real runtime instance failed.
         self.run_capture(del, &format!("runc delete {id}")).await?;
-        Ok(())
+        let backend = self.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || backend.reap_external_orphans(&id))
+            .await.map_err(|e| Error::Runtime(format!("runc cleanup worker: {e}")))?
     }
 }
 
@@ -1933,6 +1893,26 @@ mod stop_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
+
+    #[test]
+    fn external_systemd_stats_select_the_whole_owned_scope_only() {
+        let group = |membership: &str| {
+            owned_cgroup_v2("app", Path::new(":runc:app"), membership, true)
+        };
+        assert_eq!(
+            group("0::/system.slice/runc-app.scope/worker"),
+            Some(PathBuf::from("/sys/fs/cgroup/system.slice/runc-app.scope"))
+        );
+        for other in [
+            "0::/system.slice/runc-other.scope",
+            "0::/other.slice/runc-app.scope",
+            "0::/system.slice/youki-app.scope",
+            "0::/system.slice/nautilus-app.scope",
+            "0::/system.slice/runc-app.scope/../other",
+        ] {
+            assert_eq!(group(other), None);
+        }
+    }
 
     #[test]
     fn mounted_scope_matches_the_configured_container_in_every_slice() {

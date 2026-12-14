@@ -248,9 +248,8 @@ pub enum StartOutcome {
 ///
 /// `stdout`/`stderr` yield the process output as it is produced (unlike
 /// `exec_sync`, which captures into files); `exit` resolves once the process
-/// has been reaped. `pid` lets the streaming server SIGKILL the process when
-/// the SPDY connection goes away (a detached exec with no client would
-/// otherwise leak in the container namespaces).
+/// has been reaped. Drop the exit receiver to cancel a native exec on
+/// disconnect. Only its waiter may signal an unreaped child.
 pub struct ExecStreams {
     /// Send commands here when the session requested stdin; a dedicated
     /// writer thread forwards them to the process. Dropping the sender closes

@@ -97,6 +97,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
+    // Detached runc creates init and exec processes through a short-lived
+    // parent. Adopt them so our per-PID waiters can collect real exit status.
+    if config.runtime.runc.driver == "exec" {
+        nix::sys::prctl::set_child_subreaper(true)?;
+    }
+
     // Override socket path from command line
     let socket_path = matches.get_one::<String>("socket").cloned().unwrap_or_else(|| {
         config.cri.listen_address.trim_start_matches("unix://").to_owned()
