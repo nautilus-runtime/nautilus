@@ -23,6 +23,14 @@
 | 版本、sandbox ID 或 nonce 不匹配，boot ID 格式无效，或应答超长、被截断 | 宿主拒绝把这条连接认作该 sandbox 的 guest。 |
 | 同一 guest 上多次查询 | boot ID 保持一致；宿主据此识别 guest 是否在两次调用之间重新引导。 |
 
+## 就绪探针与优雅停机
+
+VM 探针有独立的沙箱记录。收到 SIGTERM 或 SIGINT 后，daemon 取消下一轮探测和退避等待，允许正在执行的探针走完创建与回滚，最多等待 8 秒。这样给验证节点 10 秒的停止期限留出余量。达到上限或直接被 SIGKILL 时，仍由下一次启动按已有 journal 恢复。业务 VM 不参与这一步清理，继续由 systemd 持有。
+
+[Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/sandbox.go#L2055-L2106) 的沙箱停止路径显式停止 VM，再移除网络并保存状态。[Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/getting-started.md#L305-L312) 描述了由 guest reboot 触发 VMM 退出的路径。Nautilus 探针在 guest 启动前就可能持有 CNI 资源，因此由宿主等待既有回滚路径。等待时间有上限，避免节点停止依赖无期限的插件响应。
+
+[中断回归](../tests/vm_probe_shutdown.py) 在测试节点延迟 CNI ADD，经 CRI Version 确认 daemon 已服务，停止 daemon，检查重启前网络命名空间为空。重启后通过 CRI Status 再次确认 vm handler 就绪，检查沙箱和容器清场。
+
 ## 创建、恢复与删除
 
 1. `RunPodSandbox` 先解析 handler、策略和所请求的 namespace、资源、网络配置。以原子方式登记 Pending attempt，再分配该 attempt 的资源。拒绝无法满足的请求，禁止回退到宿主容器执行。
