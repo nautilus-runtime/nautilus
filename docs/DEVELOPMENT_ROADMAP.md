@@ -2,7 +2,7 @@
 
 ## 当前能力
 
-截至 2026-11-26，kubelet 和 Nautilus CLI 通过同一 CRI v1 socket 管理三类工作负载。节点默认可运行原生 OCI 容器和 WASI Preview 1 命令。按 [Pod VM 节点指南](VM_RUNTIMECLASS.md) 配置 KVM、系统级 systemd、Cloud Hypervisor、virtiofsd、guest 镜像和网络后，kubelet 可以通过 RuntimeClass 为每个 Pod 创建独立的 Linux guest。
+截至 2026-12-14，kubelet 和 Nautilus CLI 通过同一 CRI v1 socket 管理三类工作负载。节点默认可运行原生 OCI 容器和 WASI Preview 1 命令。按 [Pod VM 节点指南](VM_RUNTIMECLASS.md) 配置 KVM、系统级 systemd、Cloud Hypervisor、virtiofsd、guest 镜像和网络后，kubelet 可以通过 RuntimeClass 为每个 Pod 创建独立的 Linux guest。
 
 | 范围 | 已验证的行为 |
 |---|---|
@@ -12,7 +12,7 @@
 | CRI 指标 | 原生 OCI 和 VM 通过 kubelet 暴露 cAdvisor 兼容指标。VM 包含可归属的 guest 文件系统、进程和 Pod 网卡，设备 I/O 取决于 guest 的块设备。 [CRI 验证记录](CRITEST_RESULTS.md) |
 | 网络与安全 | 原生 OCI 支持 CNI、hostPort、seccomp 和 AppArmor。Pod VM 当前使用 IPv4 bridge 和 host-local CNI。Wasm 策略可在创建 Pod、创建容器和启动容器时检查请求。[架构](ARCHITECTURE.md) · [VM 设计](VM_RUNTIME.md) |
 
-完整未过滤的 `critest` v1.37.0 在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，结果为 **107 通过、0 失败、35 跳过**。同轮 Linux 串行 Rust 测试 138 通过、0 失败、8 项忽略。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
+默认 libcontainer 驱动完整未过滤的 `critest` v1.37.0 在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，结果为 **118 通过、0 失败、24 跳过**。同轮 Linux 串行 Rust 测试 164 通过、0 失败、8 项忽略。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
 
 ## 待完成工作
 
@@ -21,7 +21,7 @@
 | 工作 | 剩余范围 |
 |---|---|
 | [资源原地调整 #41](https://github.com/nautilus-runtime/nautilus/issues/41) | 已验证原生 OCI 与固定容量 VM 中的容器限额调整、Pod 通知、回滚和 daemon 重启。VM 的 vCPU 与 RAM 热插拔、WASI 资源更新待评估。 |
-| [Checkpoint 与 Restore #42](https://github.com/nautilus-runtime/nautilus/issues/42) | 已接入外部 runc 的单容器进程检查点。后续验证可写层与进程的一致性、Pod 冻结窗口和延迟至 StartContainer 的恢复，再验证 VM 存储及设备。 |
+| [Checkpoint 与 Restore #42](https://github.com/nautilus-runtime/nautilus/issues/42) | 外部 runc 在同节点通过单容器取证、Pod 一致冻结、普通根目录与进程捕获和延迟启动验收。OverlayFS、外部卷、跨节点、VM 和 WASI 恢复尚未支持。 |
 
 2026-11-24 的 BusyBox OCI 对照中，预热串行创建加启动 P95 为 47.3 ms，四路并发为 92.2 ms。Pod VM 在单节点连续完成 6 波，每波 16 路并发启动与回收，共 96 个 Pod、960 次热 ExecSync，整波回收 P95 为 812 ms。长时间运行和容量上限仍待测量。[原生 OCI 测量](PERFORMANCE.md) · [Pod VM 测量](VM_AGENT_LOOP.md)
 
