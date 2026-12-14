@@ -152,6 +152,38 @@ python3 tests/native_security_acceptance.py --socket "$SOCKET" --image "$IMAGE"
 
 在 pro6000 上串行执行 `cargo test --locked -- --test-threads=1`，149 通过、0 失败、8 忽略。新增的两个回归测试修复前均失败，修复后 `security_spec_test` 的 15 项全部通过。`cargo fmt --check` 仍报告基线的 31 个文件，`cargo clippy --locked -- -D warnings` 仍报告基线的 29 项错误。
 
+## 2026-12-13 单容器进程检查点（#42）
+
+在 #41 本地提交 `b14b1a4` 上验证。pro6000 隔离的 x86_64 节点运行 Linux `5.15.0-208-generic`、systemd、cgroup v2、runc v1.5.3、CRIU 3.16.1 和 kubelet v1.37.2。节点的精简 KVM 内核即使 `criu check` 通过，实际采集套接字仍会失败。换用完整内核后验证了真实归档。
+
+启用外部 runc 驱动后，在测试节点使用有权访问节点代理的 kubectl、crictl 和本地 BusyBox 镜像。脚本创建持续写入计数的 Pod，通过 Kubernetes 节点代理调用 [kubelet checkpoint 接口](https://kubernetes.io/docs/reference/node/kubelet-checkpoint-api/)，核对容器身份、计数进展、文件模式、镜像配置摘要、进程树、内存页和 OCI 配置，最后删除该次归档和测试 Pod。
+
+```sh
+python3 tests/kubelet_checkpoint_acceptance.py --node "$NODE" --socket "$SOCKET" --image "$IMAGE"
+```
+
+| 检查项 | 实测结果 |
+| --- | --- |
+| 标准 kubelet POST 与同名重试 | tar 为 0600。重试返回 `AlreadyExists`，SHA-256 保持不变。 |
+| 进程与容器身份 | 归档前后容器 ID、init PID 相同，计数增加。 |
+| 外部工具失败、1 秒 RPC 超时、客户端断连 | 专用测试包装器在真实容器的 cgroup 中置位冻结并写入部分文件，再报错或阻塞。分别观察到 `FailedPrecondition`、`DeadlineExceeded` 和客户端中断。三次检查均已解冻，相同 PID 继续计数，暂存目录和目标文件均不存在。 |
+| 故障后重试 | 恢复调用真实 runc，kubelet 再次导出成功。测试节点 CRI Stop/Remove 后容器和 Pod 列表为空。 |
+
+以上验证覆盖进程取证，未验证可写层、外部卷、Pod 整体捕获或恢复。Rust 套件在独立网络及挂载命名空间中串行执行，152 通过、0 失败、8 忽略。严格 clippy 仍报基线的 29 项错误，fmt 仍涉及基线的 31 个文件。
+
+cri-tools v1.37.0 使用相同的测试 daemon socket 作为运行时和镜像端点，固定 seed 41，替换默认和 Web 镜像为节点离线 BusyBox、Nginx，未筛选用例。每组 142 项。与 #41 比较时按测试层级、用例名和源代码行号对齐。
+
+| 驱动与环境 | 通过 | 失败 | 跳过 | 耗时 |
+| --- | ---: | ---: | ---: | ---: |
+| 默认 libcontainer | 81 | 31 | 30 | 82.865 s |
+| 外部 runc，启用单容器检查点 | 66 | 46 | 30 | 292.019 s |
+| 默认驱动，额外网络命名空间，与外部驱动测试并行 | 72 | 40 | 30 | 56.031 s |
+| 默认驱动，节点重启后串行复测 | 81 | 31 | 30 | 83.456 s |
+
+默认驱动第一轮和最终串行复测的 142 项状态均与 #41 逐一相同。并行运行时多出的 9 项均在 AppArmor 加载测试配置的 BeforeEach 阶段失败，干净节点串行复测时这 9 项全部通过。
+
+外部 runc 与默认驱动共有 31 项失败，其中 28 项为硬编码的外部镜像拉取失败，其余为 capability、MaskedPaths 和 Pod 内存指标。外部驱动另有 15 项失败，涉及 OOM 退出码、流式 Exec 与 Attach、HostNetwork、RunAsGroup 与只读根文件系统的日志断言、AppArmor 退出状态、ExecSync 超时和日志重开。外部驱动此前在该节点无法用原 cgroup 挂载启动，缺少可等价比较的外部驱动通过基线。取证用例通过不代表外部驱动达到默认驱动的一致性水平。
+
 ## 2026-12-13 固定容量 VM 中的原地调整（#41）
 
 使用 pro6000 的隔离 x86_64 节点，Linux `5.15.0-208-generic`，Cloud Hypervisor v54.1，virtiofsd 1.11.1，guest runc 1.5.3。真实 kubelet v1.37.2 使用 `vm` RuntimeClass（128 MiB 内存开销），通过 Kubernetes `pods/resize` 调整 Guaranteed Pod。每次从独立的 guest 内存统计核对 `workingSetBytes + availableBytes`，并比对 CRI 容器与 Pod 数据、systemd cgroup 和 VMM API。

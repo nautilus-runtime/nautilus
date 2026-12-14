@@ -1872,9 +1872,73 @@ impl RuntimeService for NautilusRuntimeService {
 
     async fn checkpoint_container(
         &self,
-        _request: Request<CheckpointContainerRequest>,
+        request: Request<CheckpointContainerRequest>,
     ) -> Result<Response<CheckpointContainerResponse>, Status> {
-        Err(Status::unimplemented("not implemented yet"))
+        let req = request.into_inner();
+        let path = std::path::PathBuf::from(&req.location);
+        if req.container_id.is_empty()
+            || !path.is_absolute()
+            || path.file_name().is_none()
+            || req.location.ends_with('/')
+            || req.timeout < 0
+        {
+            return Err(Status::invalid_argument(
+                "expected container ID, absolute archive path and nonnegative timeout",
+            ));
+        }
+        let budget = if req.timeout == 0 {
+            self._config.cri.request_timeout()?
+        } else {
+            std::time::Duration::from_secs(req.timeout as u64)
+        };
+        let deadline = tokio::time::Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| Status::invalid_argument("checkpoint timeout too large"))?;
+        let expired = || Status::deadline_exceeded("checkpoint deadline exceeded");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_disconnect = cancel.clone().drop_guard();
+        let capture = async {
+            let lookup = || async {
+                self.container_manager
+                    .get_container_state(&req.container_id)
+                    .await?
+                    .ok_or_else(|| Status::not_found("container not found"))
+            };
+            let before = lookup().await?;
+            let guard = self.pod_manager.operation_guard(&before.pod_id).await;
+            let container = lookup().await?;
+            let backend = crate::sandbox::runc_backend::RuncBackend::new(self._config.clone());
+            let target = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                match target.symlink_metadata() {
+                    Ok(_) => return Err(Status::already_exists("checkpoint destination exists")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Status::invalid_argument(e.to_string())),
+                }
+                backend
+                    .checkpoint(&container, target.parent().unwrap(), &cancel)
+                    .map_err(Status::from)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("checkpoint worker: {e}")))?
+        };
+        let staged = tokio::time::timeout_at(deadline, capture)
+            .await
+            .map_err(|_| expired())??;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(expired());
+        }
+        // Only a live request can publish, and never replace an existing file.
+        staged
+            .persist_noclobber(path)
+            .map_err(|e| match e.error.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    Status::already_exists("checkpoint destination exists")
+                }
+                _ => Status::internal(format!("publish checkpoint: {}", e.error)),
+            })?;
+        Ok(Response::new(CheckpointContainerResponse {}))
     }
 
     async fn get_container_events(
@@ -2319,6 +2383,65 @@ mod container_event_tests {
         )
         .unwrap();
         (tmp, service, module)
+    }
+
+    #[tokio::test]
+    async fn checkpoint_validates_requests_and_never_overwrites_a_destination() {
+        use tonic::Code;
+        let (tmp, service, module) = setup();
+        let pod = wasi_pod(&service).await;
+        let id = create_wasi(&service, &pod, &module, "checkpoint", false).await;
+        let path = tmp.path().join("snapshot.tar");
+        let location = path.to_str().unwrap();
+        let request = |id: &str, target: &str, timeout| {
+            Request::new(CheckpointContainerRequest {
+                container_id: id.into(),
+                location: target.into(),
+                timeout,
+            })
+        };
+        for (req, code) in [
+            (request("", location, 0), Code::InvalidArgument),
+            (request(&id, "relative", 0), Code::InvalidArgument),
+            (request(&id, location, -1), Code::InvalidArgument),
+            (request(&id, location, i64::MAX), Code::InvalidArgument),
+            (request("absent", location, 0), Code::NotFound),
+            (request(&id, location, 0), Code::Unimplemented),
+        ] {
+            assert_eq!(
+                service.checkpoint_container(req).await.unwrap_err().code(),
+                code
+            );
+            assert!(!path.exists());
+        }
+        std::fs::write(&path, b"keep").unwrap();
+        let result = service
+            .checkpoint_container(request(&id, location, 1))
+            .await;
+        assert_eq!(result.unwrap_err().code(), Code::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_timeout_includes_waiting_for_the_pod_guard() {
+        let (tmp, service, module) = setup();
+        let pod = wasi_pod(&service).await;
+        let id = create_wasi(&service, &pod, &module, "checkpoint", false).await;
+        let path = tmp.path().join("snapshot.tar");
+        let _guard = service.pod_manager.operation_guard(&pod).await;
+        let request = Request::new(CheckpointContainerRequest {
+            container_id: id,
+            location: path.to_str().unwrap().into(),
+            timeout: 1,
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            service.checkpoint_container(request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

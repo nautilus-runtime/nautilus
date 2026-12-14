@@ -142,6 +142,14 @@ pub trait Sandbox: Send + Sync {
   memory.events + `oom_killed()` 兜底;exit 137 → reason=OOMKilled。
 - 日志:CRI LogPath 标准落盘(RFC3339 行格式、append、rotate 后 reopen)。
 
+#### 单容器检查点
+
+`CheckpointContainer` 支持 systemd 与 cgroup v2 下由 `runtime.runc.driver = "exec"` 启动的原生 OCI 容器。runc 挂载私有 cgroup 命名空间，init 的 stderr 通过管道转写到 bundle 的 runc.log，避免 CRIU 解析容器外的宿主日志挂载。daemon 通过 `criu check` 探测节点能力，再核对 runc 报告的运行状态、容器 ID、PID、bundle 和专属 scope。无法捕获的工作负载会返回错误。默认 libcontainer、VM 和 WASI 尚不支持该操作。
+
+调用方给出受信任目录中的绝对归档路径。超时为正数时按秒计，为零时沿用 `cri.request_timeout`，包含等待 Pod 操作锁的时间。daemon 在持锁的工作线程内调用 `runc checkpoint --leave-running`，核对 cgroup 已解冻以及源实例仍在运行。超时或断连后工作线程终止其工具进程组，通过已打开的 cgroup.freeze 检查并清除残留的冻结请求，清理临时文件后释放锁。仅仍在等待的 RPC 能将同目录的临时文件发布到目标，已存在的文件不会被覆盖。RPC 超时后清理可能仍在进行。
+
+归档是权限为 `0600` 的 tar，含 `checkpoint/` 下的 CRIU 镜像、OCI `spec.dump` 和 `manifest.json`（格式 `nautilus.process.v1`、镜像身份、架构、内核和工具版本）。进程内存和环境变量可能含凭据，文件应仅供节点管理员取证，使用后及时删除。归档不包含可写根文件系统或外部卷，不能用来调用 `RestorePod`。详见[设计取舍](CRI_FOLLOW_UP.md#p2-checkpoint--restore)。
+
 ### 4.3 pod 级命名空间持有者
 
 RunPodSandbox 时创建常驻 holder 子进程(均 fork → unshare → fork 孙进程,

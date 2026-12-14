@@ -18,6 +18,7 @@ use tokio::process::Command;
 use super::init_io::InitIo;
 use super::ResourceLimits;
 
+mod checkpoint;
 pub(crate) mod recursive;
 mod resize;
 
@@ -720,34 +721,26 @@ impl RuncBackend {
         }).await.map_err(|e| Error::Runtime(format!("libcontainer worker: {e}")))?
     }
 
-    /// Run runc for a lifecycle call that leaves a long-lived `runc init`
-    /// behind (`create`). The init process inherits runc's stdio; if those are
-    /// pipes, `.output()` blocks on EOF until the container dies. Point them at
-    /// files instead and surface failures through the captured log.
     fn run_runc_lifecycle(
         &self,
         bundle: &Path,
         args: &[&str],
         what: &str,
+        stderr: std::process::Stdio,
     ) -> Result<()> {
-        use std::fs::OpenOptions;
         use std::process::Stdio;
 
         let log_path = bundle.join("runc.log");
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| Error::Runtime(format!("open {}: {e}", log_path.display())))?;
-
         let mut cmd = std::process::Command::new(self.config.runtime.runc.path.clone());
         if self.config.runtime.runc.systemd_cgroup {
             cmd.arg("--systemd-cgroup");
         }
-        cmd.args(args)
+        cmd.arg("--log")
+            .arg(&log_path)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(log));
+            .stderr(stderr);
 
         let status = cmd
             .status()
@@ -1007,13 +1000,28 @@ impl RuncBackend {
             if let Some(configured) = configured {
                 spec["linux"]["cgroupsPath"] = serde_json::json!(configured);
             }
-            // Expose only this container's subtree, never the Pod parent.
-            spec["mounts"].as_array_mut().unwrap().push(serde_json::json!({
-                "destination": "/sys/fs/cgroup",
-                "type": "bind",
-                "source": scope,
-                "options": ["nosuid", "noexec", "nodev", "rw"]
-            }));
+            // runc owns a different scope. Have it mount the private cgroup
+            // namespace, never a hard-coded youki path or the Pod parent.
+            let mount = if self.driver() == Driver::Exec {
+                spec["linux"]["namespaces"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"type": "cgroup"}));
+                serde_json::json!({
+                    "destination": "/sys/fs/cgroup",
+                    "type": "cgroup",
+                    "source": "cgroup",
+                    "options": ["nosuid", "noexec", "nodev", "ro"]
+                })
+            } else {
+                serde_json::json!({
+                    "destination": "/sys/fs/cgroup",
+                    "type": "bind",
+                    "source": scope,
+                    "options": ["nosuid", "noexec", "nodev", "rw"]
+                })
+            };
+            spec["mounts"].as_array_mut().unwrap().push(mount);
         }
         // Bidirectional (rshared) volumes only propagate container-made mounts
         // back to the host when the container's mount root is SHARED as well;
@@ -1865,13 +1873,39 @@ impl RuncBackend {
     async fn start_exec(&self, spec: &WorkloadSpec) -> Result<StartOutcome> {
         let bundle = self.bundle_dir(&spec.id);
 
-        // `runc create` forks the long-lived init; use file-backed stdio.
+        // CRIU cannot resolve an inherited host log file in the init's mount
+        // namespace. Drain stderr outside the temporary rootfs view so the
+        // logger never pins the mount. runc writes its own diagnostics via --log.
+        let (mut reader, writer) = std::io::pipe()?;
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(bundle.join("runc.log"))?;
+        std::thread::Builder::new().spawn(move || {
+            if let Err(error) = std::io::copy(&mut reader, &mut log) {
+                tracing::warn!(%error, "runc stderr logger failed");
+            }
+        })?;
         let backend = self.clone();
         let id = spec.id.clone();
-        tokio::task::spawn_blocking(move || crate::storage::snapshot::with_view(&bundle, || {
-            backend.run_runc_lifecycle(&bundle, &["create", "-b", &bundle.to_string_lossy(), &id], "runc create")?;
-            backend.run_runc_lifecycle(&bundle, &["start", &id], "runc start")
-        })).await.map_err(|e| Error::Runtime(format!("runc view worker: {e}")))??;
+        tokio::task::spawn_blocking(move || {
+            crate::storage::snapshot::with_view(&bundle, || {
+                backend.run_runc_lifecycle(
+                    &bundle,
+                    &["create", "-b", &bundle.to_string_lossy(), &id],
+                    "runc create",
+                    writer.into(),
+                )?;
+                backend.run_runc_lifecycle(
+                    &bundle,
+                    &["start", &id],
+                    "runc start",
+                    std::process::Stdio::null(),
+                )
+            })
+        })
+        .await
+        .map_err(|e| Error::Runtime(format!("runc view worker: {e}")))??;
 
         let pid = self
             .state_field(&spec.id, "pid")
