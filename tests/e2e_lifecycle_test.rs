@@ -270,6 +270,7 @@ async fn test_e2e_state_persistence() {
             vm_probe: false,
             standalone: false,
             cgroup_parent: String::new(),
+            sandbox_resources: None,
             id: pod_id.clone(),
             name: "persistent-test-pod".to_string(),
             namespace: "default".to_string(),

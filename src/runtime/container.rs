@@ -475,7 +475,7 @@ impl ContainerManager {
             previous.status, ContainerStatus::Running | ContainerStatus::Paused
         )).ok_or_else(|| Error::Precondition(format!("container {id} is not running")))?;
         let old = previous.resources.clone().unwrap_or_default();
-        let updated = old.with_native_resize(&patch)?;
+        let updated = old.with_resize(&patch)?;
         let backend = crate::sandbox::runc_backend::RuncBackend::new(self._config.clone());
         let container_id = id.to_string();
         let pending = previous.native_resize_pending.clone();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate cAdvisor filesystem, process, descriptor and socket series on the real CRI socket."""
+"""Validate cAdvisor memory, filesystem, process, descriptor and socket series on the real CRI socket."""
 
 import argparse
 import json
@@ -24,6 +24,23 @@ command = [args.crictl, "--runtime-endpoint", endpoint, "--image-endpoint", endp
 
 def cri(*argv):
     return subprocess.check_output([*command, *argv], text=True, timeout=60).strip()
+
+
+def memory_counters(container):
+    state = json.loads((args.runc_root / container / "state.json").read_text())
+    lines = Path(f"/proc/{state['pid']}/cgroup").read_text().splitlines()
+    member = next(line[4:] for line in lines if line.startswith("0::/"))
+    assert member and ".." not in Path(member).parts, member
+    group = Path("/sys/fs/cgroup") / member
+    stat = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+    result = {}
+    if "kernel" in stat:
+        result["container_memory_kernel_usage"] = int(stat["kernel"])
+    peak = group / "memory.peak"
+    if peak.exists():
+        result["container_memory_max_usage_bytes"] = int(peak.read_text())
+    return result
+
 
 with tempfile.TemporaryDirectory(prefix="nt-cgroup-") as tmp:
     tmp = Path(tmp)
@@ -55,8 +72,8 @@ with tempfile.TemporaryDirectory(prefix="nt-cgroup-") as tmp:
             containers.append(container)
             cri("start", container)
 
-
         for _ in range(60):
+            before = [memory_counters(c) for c in containers]
             reply = json.loads(cri("metricsp", "-o", "json"))
             pod_metrics = next((p for p in reply.get("podMetrics", []) if p.get("podSandboxId") == pod), {})
             measured = {entry["containerId"]: {sample["name"]: int(sample["value"].get("value", 0))
@@ -64,11 +81,19 @@ with tempfile.TemporaryDirectory(prefix="nt-cgroup-") as tmp:
                         for entry in pod_metrics.get("containerMetrics", [])}
             busy = measured.get(containers[0], {})
             idle = measured.get(containers[1], {})
-            if busy.get("container_sockets", 0) >= 1 and idle:
+            # Compare only stable readings on either side of the CRI request.
+            after = [memory_counters(c) for c in containers]
+            if busy.get("container_sockets", 0) >= 1 and idle and before == after:
                 break
             time.sleep(0.2)
         else:
-            raise AssertionError((busy, idle, pod_metrics))
+            raise AssertionError((busy, idle, before, after))
+
+        names = {"container_memory_kernel_usage", "container_memory_max_usage_bytes"}
+        for container, expected in zip(containers, after):
+            actual = {k: v for k, v in measured[container].items() if k in names}
+            assert actual == expected, (container, expected, actual)
+            print(f"PASS {container} memory gauges {actual}, unavailable {sorted(names - actual.keys())}")
 
         assert busy.get("container_fs_usage_bytes", 0) - idle.get("container_fs_usage_bytes", 0) >= 16 << 20, (busy, idle)
         assert busy["container_fs_limit_bytes"] >= busy["container_fs_usage_bytes"]

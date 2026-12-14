@@ -1,4 +1,6 @@
 //! Persist container ownership before staging and observe the guest's process state.
+mod resize;
+
 use super::{ContainerManager, ContainerState, ContainerStatus, Error, Result, WorkloadSpec};
 use crate::runtime::vm_log::Target;
 use crate::sandbox::{vm_backend::VmBackend, SandboxBackend};
@@ -344,7 +346,9 @@ fn observe(state: &mut ContainerState, reply: Reply) -> Result<bool> {
         _ => return Err(invalid()),
     };
     let created = timestamp(reply.created_at).ok_or_else(invalid)?;
-    let changed = state.status != status
+    let resources_changed = resize::observe_limits(state, reply.limits)?;
+    let changed = resources_changed
+        || state.status != status
         || state.created_at != created
         || state.started_at != started
         || state.finished_at != finished

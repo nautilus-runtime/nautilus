@@ -236,6 +236,7 @@ async fn test_state_persistence() {
             vm_probe: false,
             standalone: false,
             cgroup_parent: String::new(),
+            sandbox_resources: None,
             id: "persistent-pod".to_string(),
             name: "test-pod".to_string(),
             namespace: "default".to_string(),

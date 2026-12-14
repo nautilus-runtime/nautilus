@@ -7,48 +7,6 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-impl ResourceLimits {
-    pub(crate) fn with_native_resize(&self, patch: &Self) -> Result<Self> {
-        if patch.cpu_period != 0 && !(1_000..=1_000_000).contains(&patch.cpu_period) {
-            return Err(Error::Config(
-                "CPU period must be 1000–1000000 microseconds".into(),
-            ));
-        }
-        let max_quota = (u64::MAX / 1_000_000) as i64;
-        if patch.cpu_quota != 0
-            && patch.cpu_quota != -1
-            && !(1_000..=max_quota).contains(&patch.cpu_quota)
-        {
-            return Err(Error::Config(
-                "CPU quota is outside the supported range".into(),
-            ));
-        }
-        if patch.cpu_shares != 0 && !(2..=262_144).contains(&patch.cpu_shares) {
-            return Err(Error::Config("CPU shares must be 2–262144".into()));
-        }
-        if patch.memory_limit_in_bytes < -1 {
-            return Err(Error::Config("memory limit must be positive or -1".into()));
-        }
-
-        let mut next = self.clone();
-        if patch.cpu_period != 0 {
-            next.cpu_period = patch.cpu_period;
-        }
-        if patch.cpu_quota != 0 {
-            next.cpu_quota = patch.cpu_quota;
-        }
-        if patch.cpu_shares != 0 {
-            next.cpu_shares = patch.cpu_shares;
-        }
-        if patch.memory_limit_in_bytes != 0 {
-            next.memory_limit_in_bytes = patch.memory_limit_in_bytes;
-        }
-        next.native_disable_swap |= patch.native_disable_swap;
-        next.native_oom_group = patch.native_oom_group.or(self.native_oom_group);
-        Ok(next)
-    }
-}
-
 impl RuncBackend {
     fn resize_cgroup(&self, id: &str, pid: u32) -> Result<LiveResize> {
         if self.driver() != Driver::Libcontainer
@@ -439,7 +397,7 @@ mod tests {
             ..Default::default()
         };
         let next = old
-            .with_native_resize(&ResourceLimits {
+            .with_resize(&ResourceLimits {
                 cpu_quota: -1,
                 memory_limit_in_bytes: -1,
                 ..Default::default()

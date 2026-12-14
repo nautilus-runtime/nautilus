@@ -18,7 +18,7 @@ func initWorkloadAccounting() error {
 	if err := os.WriteFile(podControl, []byte("+memory"), 0600); err != nil {
 		return err
 	}
-	for _, controller := range []string{"+io", "+pids"} {
+	for _, controller := range []string{"+io", "+pids", "+cpu"} {
 		if os.WriteFile(rootControl, []byte(controller), 0600) == nil {
 			_ = os.WriteFile(podControl, []byte(controller), 0600)
 		}

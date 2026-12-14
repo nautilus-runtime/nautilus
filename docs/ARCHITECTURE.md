@@ -210,6 +210,22 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
 升级前创建的普通 rootfs 继续使用原目录。宿主不支持 OverlayFS 时可自动回退到逐容器解包，
 双向传播（rshared）的宿主卷使用逐容器解包以保留宿主挂载传播关系。也可设置 `storage.overlay.enabled = false` 为新容器显式选择此路径。WASI 不经过 OCI 快照。
 
+#### 原生 OCI 只读镜像卷
+
+kubelet 先调用 `PullImage`，再把返回的镜像 ID 放到 `Mount.image.image`。原生
+`runc` handler 在创建容器时解析已拉取的镜像，固定仓库摘要并核对本地清单的配置摘要。
+`ContainerStatus.mounts[].image.image_ref` 返回卷镜像的配置摘要，`host_path` 留空。
+VM 和 WASI 不接受镜像卷。
+
+每个容器在自己的 bundle 中按镜像 ID 各解包一次。卷与容器可写层分离，同一镜像的多个
+挂载共用一棵目录树。删除缓存或重新拉取标签不改变已创建的卷。容器创建失败或删除时，
+卷随 bundle 回收。这会增加解包时间与磁盘占用，卷数据不计入可写层配额。
+
+镜像卷要求只读、私有传播且不能同时指定宿主路径。非空 `image_sub_path` 必须是相对路径，
+不能含 `..` 分量。Nautilus 用 pathrs 在镜像根目录内解析符号链接，只接受已存在的普通文件
+或目录。OCI 使用 `bind,ro,nosuid,nodev,rprivate`，仅在请求显式指定时添加 `noexec`。
+不支持的挂载选项、SELinux 重标记和 ID 映射会导致创建失败。
+
 ### 4.6 流式 server(exec / attach / portforward)
 
 `src/cri/streaming.rs` + spdystream-rs,SPDY/3.1 remotecommand v4.channel.k8s.io
@@ -238,8 +254,9 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
   aarch64 flat architectures——libcontainer 不认 OCI archMap);
   localhost/<name> kubelet 布局解析(防穿越);绝对路径直读。
 - AppArmor:宿主 loader 集成,per-container profile 应用全合规。
-- caps:CAP_ 前缀规范化,adds 进全部五个 capability set;privileged
-  沙箱透传给无 security_context 的容器(全 caps)。
+- 原生 OCI capability 名统一使用 `CAP_` 前缀。按请求从所有已有集合移除指定权限，
+  再将普通新增权限写入 effective、permitted 和 bounding。普通新增不扩大 inheritable
+  或 ambient。privileged 沙箱透传给无 security_context 的容器（全 caps）。
 - noNewPrivileges/readonly rootfs:配置默认 + CRI 请求级覆盖
   (LinuxContainerSecurityContext → ContainerState → WorkloadSpec → OCI spec)。
 - 基线伪文件系统:/proc procfs、/dev tmpfs、/sys sysfs ro。

@@ -1,5 +1,6 @@
 mod auto_remove;
 mod metrics;
+mod mounts;
 mod stats;
 
 use super::list_stream::{batches, ListStream};
@@ -8,7 +9,8 @@ use crate::core::{Config, StateManager};
 use crate::runtime::{ContainerManager, PodManager};
 use crate::network::PodNet;
 use crate::core::state::{
-    ContainerEventKind, ContainerState as StoredContainer, ContainerStatus, PodState, PodStatus,
+    ContainerEventKind, ContainerState as StoredContainer, ContainerStatus, PodResources, PodState,
+    PodStatus,
 };
 use crate::sandbox::SandboxRegistry;
 
@@ -165,30 +167,14 @@ fn container_status(c: StoredContainer, image_id: String) -> runtime::v1::Contai
         message: String::new(),
         labels: c.labels.clone(),
         annotations: c.annotations,
-        mounts: c
-            .volumes
-            .iter()
-            .map(|v| runtime::v1::Mount {
-                container_path: v.container_path.clone(),
-                host_path: v.host_path.to_string_lossy().into_owned(),
-                readonly: v.readonly,
-                selinux_relabel: false,
-                propagation: oci_propagation_to_cri(&v.propagation),
-                uid_mappings: Vec::new(),
-                gid_mappings: Vec::new(),
-                recursive_read_only: false,
-                image: None,
-                image_sub_path: String::new(),
-                mount_options: Vec::new(),
-            })
-            .collect(),
+        mounts: c.volumes.iter().map(mounts::status).collect(),
         log_path: c.log_path.unwrap_or_default(),
         resources: c
             .resources
             .as_ref()
-            .filter(|_| c.sandbox_kind == "runc")
+            .filter(|_| matches!(c.sandbox_kind.as_str(), "runc" | "vm"))
             .map(|r| {
-                let mut unified = HashMap::new();
+                let mut unified = r.guest_unified.clone();
                 if r.native_disable_swap {
                     unified.insert("memory.swap.max".into(), "0".into());
                 }
@@ -201,6 +187,10 @@ fn container_status(c: StoredContainer, image_id: String) -> runtime::v1::Contai
                         cpu_quota: r.cpu_quota,
                         cpu_shares: r.cpu_shares,
                         memory_limit_in_bytes: r.memory_limit_in_bytes,
+                        oom_score_adj: if c.sandbox_kind == "vm" { r.oom_score_adj as i64 } else { 0 },
+                        hugepage_limits: r.guest_no_hugepages.iter()
+                            .map(|size| HugepageLimit { page_size: size.clone(), limit: 0 })
+                            .collect(),
                         unified,
                         ..Default::default()
                     }),
@@ -662,6 +652,10 @@ impl NautilusRuntimeService {
             uid: metadata.uid,
             standalone,
             runtime_handler: handler.clone(),
+            sandbox_resources: matches!(handler.as_str(), "vm" | "runc").then(|| PodResources {
+                resources: config.linux.as_ref().and_then(|v| v.resources.clone()),
+                overhead: config.linux.as_ref().and_then(|v| v.overhead.clone()),
+            }),
             labels: config.labels,
             annotations: config.annotations,
             log_directory: config.log_directory,
@@ -1080,6 +1074,10 @@ impl NautilusRuntimeService {
             }
         }
 
+        let mut volumes = Vec::with_capacity(config.mounts.len());
+        for mount in config.mounts {
+            volumes.push(mounts::from_cri(mount, &pod.runtime_handler, &self.images).await?);
+        }
         let image_ref = self
             .images
             .workload_reference(&image.image)
@@ -1102,16 +1100,7 @@ impl NautilusRuntimeService {
                         command: config.command,
                         args: config.args,
                         log_path: &config.log_path,
-                        volumes: config
-                            .mounts
-                            .iter()
-                            .map(|m| crate::sandbox::VolumeMount {
-                                host_path: std::path::PathBuf::from(&m.host_path),
-                                container_path: m.container_path.clone(),
-                                readonly: m.readonly,
-                                propagation: cri_propagation_to_oci(m.propagation),
-                            })
-                            .collect(),
+                        volumes,
                         env,
                         resources,
                         security,
@@ -1238,6 +1227,15 @@ impl RuntimeService for NautilusRuntimeService {
 
         let mut state = sandbox_state(&pod.status);
         let mut info = HashMap::new();
+        if req.verbose {
+            if let Some(resources) = &pod.sandbox_resources {
+                info.insert(
+                    "nautilus.podResources".into(),
+                    serde_json::to_string(resources)
+                        .map_err(|e| Status::internal(e.to_string()))?,
+                );
+            }
+        }
         if pod.runtime_handler == "vm" && (req.verbose || (pod.vm_attempt.is_some() && pod.status == PodStatus::Running)) {
             let health = self.pod_manager.observe_vm(&pod).await;
             if !matches!(health, Ok(Some(_))) { state = PodSandboxState::SandboxNotready; }
@@ -1499,23 +1497,27 @@ impl RuntimeService for NautilusRuntimeService {
         {
             return Err(Status::unimplemented("unsupported live Linux resource setting"));
         }
-        // Kubelet also copies the process's OOM score into this request. Like
-        // containerd, this RPC changes cgroup controls, leaving that score alone.
-        let patch = crate::sandbox::ResourceLimits {
-            cpu_period: linux.cpu_period,
-            cpu_quota: linux.cpu_quota,
-            cpu_shares: linux.cpu_shares,
-            memory_limit_in_bytes: linux.memory_limit_in_bytes,
-            native_disable_swap: linux.unified.contains_key("memory.swap.max"),
-            native_oom_group: linux.unified.get("memory.oom.group").map(|value| value == "1"),
-            ..Default::default()
-        };
         let guard = self.pod_manager.operation_guard(&before.pod_id).await;
         let manager = self.container_manager.clone();
         // Finish the state commit or rollback even if the CRI client times out.
         tokio::spawn(async move {
             let _guard = guard;
-            manager.resize_native_container(&req.container_id, patch).await
+            if before.sandbox_kind == "vm" {
+                manager.resize_guest_container(&req.container_id, linux).await
+            } else {
+                // Kubelet also copies the process's OOM score into this request. Like
+                // containerd, this RPC changes cgroup controls, leaving that score alone.
+                let patch = crate::sandbox::ResourceLimits {
+                    cpu_period: linux.cpu_period,
+                    cpu_quota: linux.cpu_quota,
+                    cpu_shares: linux.cpu_shares,
+                    memory_limit_in_bytes: linux.memory_limit_in_bytes,
+                    native_disable_swap: linux.unified.contains_key("memory.swap.max"),
+                    native_oom_group: linux.unified.get("memory.oom.group").map(|value| value == "1"),
+                    ..Default::default()
+                };
+                manager.resize_native_container(&req.container_id, patch).await
+            }
         }).await.map_err(|e| Status::internal(format!("resource update task: {e}")))??;
         Ok(Response::new(UpdateContainerResourcesResponse {}))
     }
@@ -2006,11 +2008,28 @@ impl RuntimeService for NautilusRuntimeService {
 
     async fn update_pod_sandbox_resources(
         &self,
-        _request: Request<UpdatePodSandboxResourcesRequest>,
+        request: Request<UpdatePodSandboxResourcesRequest>,
     ) -> Result<Response<UpdatePodSandboxResourcesResponse>, Status> {
-        // Pod-level in-place resize; lands alongside P1a pod networking since it
-        // needs pod-level cgroup ownership.
-        Err(Status::unimplemented("pod-level resize not implemented yet"))
+        let req = request.into_inner();
+        let id = req.pod_sandbox_id;
+        if id.is_empty() {
+            return Err(Status::invalid_argument("missing pod sandbox ID"));
+        }
+        let next = PodResources {
+            resources: req.resources,
+            overhead: req.overhead,
+        };
+        let manager = self.pod_manager.clone();
+        let guard = manager.operation_guard(&id).await;
+        // Keep the lock through both the sled commit and cache publication if
+        // kubelet disconnects after the write has started.
+        tokio::spawn(async move {
+            let _guard = guard;
+            manager.update_resources_locked(&id, next).await
+        })
+        .await
+        .map_err(|e| Status::internal(format!("Pod resource update task: {e}")))??;
+        Ok(Response::new(UpdatePodSandboxResourcesResponse {}))
     }
 
     async fn checkpoint_pod(

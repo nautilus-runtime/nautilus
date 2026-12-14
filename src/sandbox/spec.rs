@@ -141,49 +141,20 @@ pub fn apply_security(
                     .entry("capabilities".to_string())
                     .or_insert_with(|| json!({}));
                 let caps = caps.as_object_mut().expect("capabilities object");
-                let mut effective: Vec<serde_json::Value> = caps
-                    .get("effective")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_else(|| json!(["CAP_NET_BIND_SERVICE"]).as_array().unwrap().clone());
-                let drop_all = drops.iter().any(|d| d == "ALL" || d == "CAP_ALL");
-                if drop_all {
-                    effective.clear();
-                    for (_, v) in caps.iter_mut() {
-                        *v = json!([]);
-                    }
-                } else {
-                    effective.retain(|c| {
-                        !drops.iter().any(|d| c.as_str() == Some(d.as_str()))
-                    });
+                // runc and libcontainer lower the bounding set before applying
+                // inheritable. Leaving a dropped cap there can make capset fail.
+                let drop_all = drops.iter().any(|d| d == "CAP_ALL");
+                for set in caps.values_mut().filter_map(Value::as_array_mut) {
+                    set.retain(|cap| !drop_all && !drops.iter().any(|d| cap == d));
                 }
-                // Adds are honored even when dropping ALL: drop-then-add is the
-                // CRI contract ("drop all capabilities except these"), and
-                // strict consumers (setuid supervisors) require an exact
-                // effective set, so silently losing the adds breaks them.
-                for a in &adds {
-                    effective.push(json!(a));
-                }
-                caps.insert("effective".to_string(), json!(effective.clone()));
-                // Adds must appear in every capability set libcontainer
-                // re-derives from (bounding/permitted/inheritable/ambient),
-                // otherwise its drop_privileges step fails with
-                // "failed to drop capabilities" (permitted must contain
-                // the effective set).
-                // bounding/permitted mirror the effective set; inheritable and
-                // ambient stay empty — docker/runc do not populate them for
-                // --cap-add, and strict consumers verify inheritable == 0.
-                for set_name in ["bounding", "permitted"] {
-                    let set = caps
-                        .entry(set_name.to_string())
-                        .or_insert_with(|| json!([]));
-                    if let Some(arr) = set.as_array_mut() {
-                        if !drop_all {
-                            arr.retain(|c| !drops.iter().any(|d| c.as_str() == Some(d.as_str())));
-                        }
-                        for a in &adds {
-                            if !arr.iter().any(|c| c.as_str() == Some(a.as_str())) {
-                                arr.push(json!(a));
+                // Ordinary adds follow drops, including DROP ALL. They do not
+                // grant inheritance or ambient capabilities.
+                for name in ["effective", "bounding", "permitted"] {
+                    let set = caps.entry(name).or_insert_with(|| json!([]));
+                    if let Some(set) = set.as_array_mut() {
+                        for cap in &adds {
+                            if !set.iter().any(|item| item == cap) {
+                                set.push(json!(cap));
                             }
                         }
                     }

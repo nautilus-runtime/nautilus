@@ -351,6 +351,29 @@ impl ImageManager {
         Ok(result)
     }
 
+    /// Resolve only pulled images. Never follow a moving tag during preparation.
+    pub(crate) async fn volume_reference(&self, name: &str) -> Result<(String, String)> {
+        let hex = name.strip_prefix("sha256:").unwrap_or(name);
+        let id = if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("sha256:{hex}")
+        } else {
+            let records = self.images.read().await;
+            records
+                .values()
+                .find(|r| {
+                    r.repo_tags
+                        .iter()
+                        .chain(&r.repo_digests)
+                        .any(|v| same_reference(v, name))
+                })
+                .filter(|r| !r.image_id.is_empty())
+                .map(|r| r.image_id.clone())
+                .ok_or_else(|| Error::Config(format!("image volume {name} has not been pulled")))?
+        };
+        let manifest = self.workload_reference(&id).await?;
+        Ok((id, manifest))
+    }
+
     /// Kubelet uses the config digest returned by PullImage or ImageStatus in
     /// CreateContainer. Select a retained immutable repository manifest for it.
     pub(crate) async fn workload_reference(&self, image: &str) -> Result<String> {

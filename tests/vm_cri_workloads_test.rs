@@ -441,6 +441,66 @@ async fn container_usage(cli: &mut Runtime, id: &str) -> Result<ContainerStats> 
         .context("missing container stats")?)
 }
 
+async fn check_guest_limits(cli: &mut Runtime, id: &str, quota: i64, memory: i64) -> Result<()> {
+    let status = state(cli, id).await?;
+    let limits = status
+        .resources
+        .and_then(|r| r.linux)
+        .context("guest limits")?;
+    ensure!(limits.cpu_period == 100_000 && limits.cpu_quota == quota);
+    ensure!(limits.cpu_shares == 1024 && limits.memory_limit_in_bytes == memory);
+    let stats = container_usage(cli, id)
+        .await?
+        .memory
+        .context("memory sample")?;
+    // Independently sampled from memory.max, not from the requested limits.
+    ensure!(
+        stats.working_set_bytes.context("working set")?.value
+            + stats.available_bytes.context("available")?.value
+            == memory as u64
+    );
+    Ok(())
+}
+
+async fn guest_resize(cli: &mut Runtime, id: &str, sibling: &str) -> Result<()> {
+    let before = state(cli, id).await?;
+    let peer = state(cli, sibling).await?;
+    let request = |quota, memory| UpdateContainerResourcesRequest {
+        container_id: id.into(),
+        linux: Some(LinuxContainerResources {
+            cpu_period: 100_000,
+            cpu_quota: quota,
+            cpu_shares: 1024,
+            memory_limit_in_bytes: memory,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        cli.update_container_resources(request(75_000, 192 << 20))
+            .await?;
+        check_guest_limits(cli, id, 75_000, 192 << 20).await?;
+    }
+    // The last request reaches the guest after CPU writes. A 16 MiB tmpfs
+    // allocation from guest_stats makes the 8 MiB target impossible.
+    for (quota, memory) in [(120_000, 192 << 20), (50_000, 512 << 20), (25_000, 8 << 20)] {
+        let error = cli
+            .update_container_resources(request(quota, memory))
+            .await
+            .unwrap_err();
+        ensure!(error.code() == tonic::Code::FailedPrecondition, "{error}");
+        check_guest_limits(cli, id, 75_000, 192 << 20).await?;
+    }
+    cli.update_container_resources(request(25_000, 96 << 20))
+        .await?;
+    check_guest_limits(cli, id, 25_000, 96 << 20).await?;
+    ensure!(state(cli, id).await?.started_at == before.started_at);
+    let after = state(cli, sibling).await?;
+    ensure!(after.started_at == peer.started_at && after.resources == peer.resources);
+    eprintln!("guest resize, rollback and sibling checks passed");
+    Ok(())
+}
+
 async fn guest_stats(
     cli: &mut Runtime,
     pod: &str,
@@ -871,6 +931,7 @@ async fn scenario(
     })
     .await?;
     guest_stats(cli, &id, &other, &a, &b).await?;
+    guest_resize(cli, &a, &b).await?;
     guest_cgroup_metrics(cli, &id, &a, &b).await?;
     ensure!(
         exec(cli, &a, "/bin/busybox readlink /proc/self/ns/pid").await?
@@ -1104,6 +1165,7 @@ async fn scenario(
     let (new_daemon, new_client) = daemon(root).await?;
     *daemon_process = new_daemon;
     *cli = new_client;
+    check_guest_limits(cli, &a, 25_000, 96 << 20).await?;
     ensure!(boot_id(cli, &id).await? == boot_a && boot_id(cli, &other).await? == boot_b);
     ensure!(exec(cli, &a, "/bin/busybox cat image-file").await? == b"copied-up\n");
     exec(cli, &a, "test ! -e image-delete").await?;

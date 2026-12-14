@@ -104,6 +104,23 @@ enum Driver {
     Exec,
 }
 
+// libcontainer defaults to system.slice/youki-ID.scope. An explicit parent
+// selects a nautilus scope below the entire systemd slice hierarchy.
+fn systemd_scope(id: &str, parent: &str) -> Result<(Option<String>, PathBuf)> {
+    let mut path = PathBuf::from("/sys/fs/cgroup");
+    let Some(slice) = crate::vm::resources::parent_slice(parent)? else {
+        return Ok((None, path.join(format!("system.slice/youki-{id}.scope"))));
+    };
+    if slice != "-.slice" {
+        for (end, _) in slice.match_indices('-') {
+            path.push(format!("{}.slice", &slice[..end]));
+        }
+        path.push(&slice);
+    }
+    path.push(format!("nautilus-{id}.scope"));
+    Ok((Some(format!("{slice}:nautilus:{id}")), path))
+}
+
 // The saved libcontainer config owns this triplet for the lifetime of the
 // container. Validate the complete slice hierarchy reported by libcgroups.
 fn owns_systemd_scope(container: &Container, scope: &Path) -> bool {
@@ -984,15 +1001,15 @@ impl RuncBackend {
             "hostname": hostname.unwrap_or("nautilus")
         });
         if self.config.runtime.runc.systemd_cgroup {
-            // Docker-parity (cgroupns=private): expose the container's own
-            // scope as /sys/fs/cgroup so cgroup-aware workloads (systemd in a
-            // box, delegated resource groups) see exactly their subtree and
-            // can mkdir/write there. The scope dir already exists — cgroups
-            // are applied before rootfs mounts in libcontainer's create flow.
+            let (configured, scope) = systemd_scope(bundle_id, cgroup_parent)?;
+            if let Some(configured) = configured {
+                spec["linux"]["cgroupsPath"] = serde_json::json!(configured);
+            }
+            // Expose only this container's subtree, never the Pod parent.
             spec["mounts"].as_array_mut().unwrap().push(serde_json::json!({
                 "destination": "/sys/fs/cgroup",
                 "type": "bind",
-                "source": format!("/sys/fs/cgroup/system.slice/youki-{bundle_id}.scope"),
+                "source": scope,
                 "options": ["nosuid", "noexec", "nodev", "rw"]
             }));
         }
@@ -1002,7 +1019,7 @@ impl RuncBackend {
         if volumes.iter().any(|v| v.propagation == "rshared") {
             spec["linux"]["rootfsPropagation"] = serde_json::json!("rshared");
         }
-        // CRI host-path volumes.
+        // CRI host paths and private image volumes.
         for v in volumes {
             // Propagation requires the HOST side of a bind to carry the shared
             // flag, otherwise mounts made inside the container never reach
@@ -1014,13 +1031,17 @@ impl RuncBackend {
                     .args(["--make-rshared", &v.host_path.to_string_lossy()])
                     .output();
             }
-            // rbind (not plain bind): submounts of the host path (e.g. a tmpfs
-            // the kubelet mounted inside the volume) must appear in the
-            // container — critest readonly-mounts relies on it.
-            let mut options = vec![
-                "rbind".to_string(),
-                if v.readonly { "ro" } else { "rw" }.to_string(),
-            ];
+            let mut options = if let Some(image) = &v.image {
+                // Never import submounts from the private unpacked tree.
+                let mut flags = vec!["bind".into(), "ro".into(), "nosuid".into(), "nodev".into()];
+                if image.options.iter().any(|o| o == "noexec") {
+                    flags.push("noexec".into());
+                }
+                flags
+            } else {
+                // Host paths need rbind to include kubelet-created submounts.
+                vec!["rbind".into(), if v.readonly { "ro" } else { "rw" }.into()]
+            };
             // Propagation per the CRI request (rprivate/rslave/rshared);
             // anything else the OCI layer may not parse falls back to
             // rprivate, the CRI default.
@@ -1038,18 +1059,16 @@ impl RuncBackend {
             }));
         }
 
-        if !cgroup_parent.is_empty() {
-            spec["linux"]["cgroupsPath"] = if self.config.runtime.runc.systemd_cgroup {
-                let slice = crate::vm::resources::parent_slice(cgroup_parent)?
-                    .ok_or_else(|| Error::Config("missing systemd cgroup parent".into()))?;
-                serde_json::json!(format!("{slice}:nautilus:{bundle_id}"))
-            } else {
-                let parent = Path::new(cgroup_parent);
-                if !parent.is_absolute() || parent.components().any(|p| matches!(p, std::path::Component::ParentDir)) {
-                    return Err(Error::Config("invalid cgroupfs parent".into()));
-                }
-                serde_json::json!(parent.join(bundle_id))
-            };
+        if !self.config.runtime.runc.systemd_cgroup && !cgroup_parent.is_empty() {
+            let parent = Path::new(cgroup_parent);
+            if !parent.is_absolute()
+                || parent
+                    .components()
+                    .any(|p| matches!(p, std::path::Component::ParentDir))
+            {
+                return Err(Error::Config("invalid cgroupfs parent".into()));
+            }
+            spec["linux"]["cgroupsPath"] = serde_json::json!(parent.join(bundle_id));
         }
 
         // Security context: per-request overrides over daemon defaults
@@ -1225,7 +1244,8 @@ impl RuncBackend {
         // Scratch-style images ship no shell; detect once for both the exec
         // strategy and the log-capture mount.
         let backend = self.clone();
-        let spec = spec.clone();
+        let mut spec = spec.clone();
+        crate::storage::pull::volume::prepare(&self.config, bundle, &mut spec.volumes).await?;
         let bundle = bundle.to_owned();
         let id = spec.id.clone();
         let image = spec.image_ref.clone();
@@ -1867,6 +1887,26 @@ mod stop_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
+
+    #[test]
+    fn mounted_scope_matches_the_configured_container_in_every_slice() {
+        let nested = "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice";
+        for parent in [
+            "",
+            "/",
+            "-.slice",
+            "system.slice",
+            "kubepods-burstable-pod1.slice",
+            nested,
+        ] {
+            let (config, path) = systemd_scope("app", parent).unwrap();
+            assert_eq!(config.is_none(), parent.is_empty());
+            let triplet = Path::new(config.as_deref().unwrap_or(":youki:app"));
+            assert!(matches_systemd_scope("app", triplet, &path), "{parent}");
+            assert!(!matches_systemd_scope("other", triplet, &path));
+        }
+        assert!(systemd_scope("app", "/wrong.slice/kubepods-pod1.slice").is_err());
+    }
 
     #[test]
     fn exit_race_checks_the_recorded_init_and_preserves_other_errors() {

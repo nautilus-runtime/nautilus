@@ -4,6 +4,182 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 原生 OCI 只读 Image Volume
+
+在 pro6000 隔离 Ubuntu 22.04 x86_64 虚机上使用 Linux `6.8.0-149-generic`、systemd、cgroup v2、libcontainer 和 critest v1.37.0。
+测试 daemon 通过 `storage.registry_mirror = "127.0.0.1:5151"` 从本机只读镜像库拉取上游测试镜像，
+沿用套件默认引用。镜像清单文件 SHA-256 为 `f65d2fce58b8dffaebd6c8368f154666d7ac92b8a892dc50c16e974fa35e5e7e`。
+本轮验证离线镜像源，未验证公网直连。每轮使用独立数据目录，Runtime 和 Image 指向同一个 CRI socket。
+
+| 全量 critest v1.37.0 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| 6.8 基线，缺少公共镜像 | 84 | 28 | 30 |
+| 补齐镜像后的基线 | 107 | 0 | 35 |
+| 补齐镜像并支持 Image Volume | 112 | 0 | 30 |
+
+旧二进制 SHA-256 为 `16969956dea32f107e9015c6242f64bb4bf462a74f00c63c1e099dbdec4f430f`，
+新二进制为 `59536f2058b6353ad655e7ca02f5443caeab29726c0a134885ecb90f48b624d6`。
+定向运行 `--ginkgo.focus='Image Volume'`，旧版选中 5 项并全部跳过，新版 5 项全部通过。
+全量运行未加 focus 或 skip，耗时 119.395 秒。按 Ginkgo 层级、用例名和行号比对 142 项，
+原有 107 项通过和 30 项跳过不变。新增通过的 5 项涵盖状态摘要、可执行的只读挂载、拒绝可写请求、
+挂载有效子目录和拒绝缺失子路径。对照最初的 6.8 基线，28 项拉取失败均转为通过。
+
+```sh
+critest --runtime-endpoint="unix://$SOCKET" --image-endpoint="unix://$SOCKET" \
+  --ginkgo.seed=41 --ginkgo.json-report=volfull.json
+python3 tests/native_image_volume_acceptance.py --socket "$SOCKET"
+```
+
+另用 crictl v1.37.0 和[专项脚本](../tests/native_image_volume_acceptance.py)验证 8 种非法挂载，
+用不同镜像作为工作负载和卷，核对卷 ID、文件挂载、目录内容、显式 `noexec` 和内核只读标志。
+在一次性节点上另行删除已创建容器的卷镜像并重启 daemon。使用临时 systemd 单元默认的
+`KillMode=control-group` 时，重启杀死 Pod 辅助进程，创建 init 时 clone 返回 `ENOMEM`。
+单独改为[发布单元](../packaging/nautilusd.service.in)的 `KillMode=process` 后通过，
+同时启用 `Delegate=yes` 也通过。两次都核对了重启前后的挂载状态、启动后的文件内容和删除后的 bundle 清理。
+
+Linux 上 `cargo test --locked -- --test-threads=1` 共 152 项通过、0 项失败、8 项忽略，
+包括旧挂载记录反序列化、镜像内符号链接解析与特殊文件拒绝。仓库级 `cargo fmt --check`
+仍有 31 个文件存在差异，`cargo clippy --locked -- -D warnings` 仍报 29 项错误。
+与基线比较，格式检查涉及的文件集合及 Clippy 按文件和消息统计的诊断一致。
+
+## 2026-12-14 隔离节点的 CRI 镜像拉取
+
+在 pro6000 的 Ubuntu 22.04.5 x86_64 虚机上运行 Linux `6.8.0-149-generic`、systemd、cgroup v2、libcontainer 和 critest v1.37.0。沿用下节的 `nautilusd` 二进制，`2e58114` 只增加测试及文档。runtime 和 image 均指向当轮新建 daemon 的同一 socket，使用独立空数据目录和 `--ginkgo.seed=41`。未修改宿主内核或生产配置。
+
+| 全量运行 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| 6.8 基线，仅本地提供 BusyBox 和 Nginx | 84 | 28 | 30 |
+| 补齐测试镜像，首次验证 | 107 | 0 | 35 |
+| 使用仓库中的离线镜像脚本复验 | 107 | 0 | 35 |
+
+基线的 18 项失败出现在 gcr.io，另 10 项出现在 registry.k8s.io，均未能拉取 manifest。补齐镜像后，按 Ginkgo 层级、用例名和行号逐项比对，原有 84 项通过和 30 项跳过均未变化。原 28 项中 **23 项通过、5 项转为跳过**。后者均为 Image Volume，涉及挂载摘要、只读挂载、拒绝可写请求、有效和无效子路径。上游套件在拉取成功后检测到功能缺口并跳过，不能据此认定支持 Image Volume。
+
+两轮使用默认镜像引用，不设置 `--test-images-file`、`--registry-prefix`、focus 或 skip。通过 `[storage].registry_mirror` 访问同一虚机的只读镜像源。复验使用[测试镜像脚本和操作说明](../scripts/README.md)，22 个引用共 88 个唯一对象。原始索引、linux/amd64 manifest、配置和层均以摘要固定，保留跨仓库和多标签引用。该结果验证了隔离环境下的 CRI 拉取与运行，不覆盖直连公网仓库的连通性。
+
+## 2026-12-13 原生 Pod Sandbox Metrics 内存指标
+
+pro6000 的隔离 Ubuntu 22.04 x86_64 虚机使用同一份 `08df731` 的 `nautilusd`（SHA-256 `16969956dea32f107e9015c6242f64bb4bf462a74f00c63c1e099dbdec4f430f`）、libcontainer、systemd、cgroup v2 和下节的上游 BusyBox。仅在测试虚机中切换内核。两次定向运行都用 critest v1.37.0 的 `listing pod sandbox metrics`，5.15 重现两项缺失，6.8 通过。
+
+| 内核 | 容器 memory.stat 的 kernel 项 | 容器 memory.peak | 全量通过 | 失败 | 跳过 |
+| --- | --- | --- | ---: | ---: | ---: |
+| 5.15.0-208-generic（沿用下节全量基线） | 无 | 无 | 83 | 29 | 30 |
+| 6.8.0-149-generic | 有 | 有 | 84 | 28 | 30 |
+
+全量套件使用同一 CRI socket 作为两个端点，未设置 focus 或 skip。按 Ginkgo 层级、名称和行号比对 142 项，只有 Pod Sandbox Metrics 从失败转为通过。其余 28 项均因隔离节点无法拉取公共镜像而失败。
+
+```sh
+critest --runtime-endpoint="unix://$SOCKET" --image-endpoint="unix://$SOCKET" \
+  --test-images-file="$IMAGES_YAML" --ginkgo.seed=41
+python3 tests/native_cadvisor_acceptance.py --socket "$SOCKET" --runc-root "$RUNC_ROOT" --image "$IMAGE"
+```
+
+验收脚本从容器 init PID 确定 cgroup，在 CRI 请求前后读数稳定时按容器 ID 对照。6.8 上两项 Gauge 的实测值均与原始字节数一致。5.15 上两项均省略。检查时应读取目标容器的 cgroup，6.8 节点根目录也没有 `memory.peak`。
+
+| 6.8 上的容器 | container_memory_kernel_usage | container_memory_max_usage_bytes |
+| --- | ---: | ---: |
+| 写入 16 MiB 后运行 httpd | 700416 | 18931712 |
+| 同 Pod 的 sleep | 204800 | 1064960 |
+| 独立 Pod 写入并删除 16 MiB tmpfs 文件后 | 204800 | 18817024 |
+
+最后一行通过 `ListPodSandboxMetrics` 和读至 EOF 的 `StreamPodSandboxMetrics` 分别核对。此时 `memory.current` 已降至 237568 字节，两个 RPC 仍返回内核记录的峰值。维持缺源时省略样本、实测为零时返回零的契约。新增单元测试覆盖缺源、部分可用、超过 32 位的峰值和零值。
+
+Linux 上 `cargo test --locked -- --test-threads=1` 首轮拉取 Alpine 时收到未授权响应，原样重跑后 150 通过、0 失败、8 忽略。`cargo fmt --check` 与严格 Clippy 分别保留基线的 31 个文件和 29 项错误。
+
+## 2026-12-13 原生 OCI Capability 与 MaskedPaths
+
+在 pro6000 的两台隔离 x86_64 虚机上运行 Linux `5.15.0-208-generic`、systemd、cgroup v2 和 cri-tools v1.37.0。默认驱动使用基于 `b14b1a4` 的候选版。外部 runc v1.5.3 的对照和候选版均包含 #42 工作树的启动修复，候选版仅替换本轮的 `src/sandbox/spec.rs`。两个驱动分开执行完整套件，runtime 和 image 指向各自 daemon 的同一 Unix socket，固定 `--ginkgo.seed=41`。完整运行不设置 focus 或 skip。
+
+### 定向复验
+
+通过节点内的镜像仓库原样提供 `registry.k8s.io/e2e-test-images/busybox:1.29-2` 的 linux/amd64 manifest，摘要 `sha256:f1fa97a4e1dab565da2790e6c76f8aecf87c44c9ac7ba53a9c65af96ec472c4a`，校验配置与层摘要。该镜像的 sh 和 ls 为独立目录项的硬链接。离线时在 `$IMAGES_YAML` 中将 `defaultTestContainerImage` 指向本地镜像引用，`webServerTestImage` 沿用离线 Nginx。两个驱动上，修复前移除 NET_RAW 均导致启动失败，MaskedPaths 均通过。修复后新增、移除单项权限、新增和移除 ALL、MaskedPaths 五项均通过。
+
+```sh
+critest --runtime-endpoint="unix://$SOCKET" --image-endpoint="unix://$SOCKET" \
+  --test-images-file="$IMAGES_YAML" --ginkgo.focus='MaskedPaths|capabilit' --ginkgo.seed=41
+# 在同一节点使用已缓存的上述镜像，离线时 IMAGE 取本地镜像引用。
+python3 tests/native_security_acceptance.py --socket "$SOCKET" --image "$IMAGE"
+```
+
+- **Capability**。旧版从 effective、permitted、bounding 删除了 NET_RAW，但 inheritable 仍有该权限。只从该集合删除它，原来报 capset EPERM 的容器即可启动。新版本在两个驱动上分别读取 init 和 ExecSync 进程的 `/proc` 状态。四组掩码均从 `a80425fb` 变为 `a80405fb`，仅移除了第 13 位，ambient 始终为零。
+- **MaskedPaths**。两种驱动下，未屏蔽的 `/bin/ls` 返回 0，屏蔽后路径为字符设备，执行返回 126。原离线 BusyBox 的 shell 在显式路径被拒绝时仍能运行内置的 `ls`。仅拆分文件仍可复现。改用独立的 Dash 和 GNU ls 后执行被拒绝，但 Dash 的错误信息多了行号，无法满足 [critest 的精确文本断言](https://github.com/kubernetes-sigs/cri-tools/blob/v1.37.0/pkg/validate/security_context_linux.go#L594-L622)。本轮保留原始测试和运行时路径屏蔽逻辑。
+- **失败后的清理**。默认驱动直接 ExecSync 执行被屏蔽或不存在的文件时，libcontainer 在 InitReady 前报告错误。原流程遗漏两个子进程的回收，容器 PID 1 卡在 `zap_pid_ns_processes`，StopPodSandbox 超时。修复后原始错误仍返回，两个屏蔽路径用例、一个文件缺失用例和两个对照 Pod 均正常停止、删除。两种驱动均通过重复停止，默认驱动对已删除的 Pod 重发 RemovePodSandbox 返回 `grpc-status: 0`。同一容器连续拒绝 32 次直接执行，每 8 次检查一次，daemon 的文件描述符保持 15 个，无僵尸子进程，随后正常命令和清理均成功。
+
+### 全量 critest v1.37.0
+
+| 驱动 | 版本 | BusyBox | 通过 | 失败 | 跳过 |
+| --- | --- | --- | ---: | ---: | ---: |
+| libcontainer | `b14b1a4` | 原离线镜像 | 81 | 31 | 30 |
+| libcontainer | 仅修 Capability | 原离线镜像 | 82 | 30 | 30 |
+| libcontainer | `b14b1a4` | 上游镜像 | 82 | 30 | 30 |
+| libcontainer | 仅修 Capability | 上游镜像 | 83 | 29 | 30 |
+| libcontainer | 含 ExecSync 清理修复 | 上游镜像 | 83 | 29 | 30 |
+| 外部 runc | #42 对照 | 原离线镜像 | 66 | 46 | 30 |
+| 外部 runc | #42 加 Capability 修复 | 原离线镜像 | 68 | 44 | 30 |
+| 外部 runc | #42 加 Capability 修复 | 上游镜像 | 67 | 45 | 30 |
+
+默认驱动在相同镜像下对照 142 项，只有 dropping capability 从失败变为通过。仅替换 BusyBox 后，只有 MaskedPaths 从失败变为通过。加入 ExecSync 清理修复后，142 项状态不变。最终 29 项失败中，18 项未能拉取 gcr.io 镜像，10 项未能拉取 registry.k8s.io 镜像，另 1 项 Pod 指标缺少 `container_memory_kernel_usage` 和 `container_memory_max_usage_bytes`。
+
+外部 runc 使用原离线镜像时，MaskedPaths 在启动阶段找不到 sh。对比 #42，移除单项权限和一项 AppArmor 写入限制测试转为通过，后者无法归因于本次修改。换用上游镜像后，本轮 5 项目标用例在全量套件中也全部通过。相较同一版本的原离线镜像，MaskedPaths 恢复通过，两项 AppArmor 写入限制测试转为超时。45 项失败中有 28 项拉取镜像失败，另 17 项涉及 AppArmor、日志、流式连接、指标等，仍需单独排查。
+
+在 pro6000 上串行执行 `cargo test --locked -- --test-threads=1`，149 通过、0 失败、8 忽略。新增的两个回归测试修复前均失败，修复后 `security_spec_test` 的 15 项全部通过。`cargo fmt --check` 仍报告基线的 31 个文件，`cargo clippy --locked -- -D warnings` 仍报告基线的 29 项错误。
+
+## 2026-12-13 固定容量 VM 中的原地调整（#41）
+
+使用 pro6000 的隔离 x86_64 节点，Linux `5.15.0-208-generic`，Cloud Hypervisor v54.1，virtiofsd 1.11.1，guest runc 1.5.3。真实 kubelet v1.37.2 使用 `vm` RuntimeClass（128 MiB 内存开销），通过 Kubernetes `pods/resize` 调整 Guaranteed Pod。每次从独立的 guest 内存统计核对 `workingSetBytes + availableBytes`，并比对 CRI 容器与 Pod 数据、systemd cgroup 和 VMM API。
+
+| 观测位置 | 初始 | 缩容 | 仅重启 daemon | 恢复 |
+| --- | --- | --- | --- | --- |
+| 容器 CPU 配额、内存上限 | 800m、512 MiB | 400m、384 MiB | 400m、384 MiB | 800m、512 MiB |
+| kubelet 管理的 Pod 父 cgroup | 800m、640 MiB | 400m、512 MiB | 400m、512 MiB | 800m、640 MiB |
+| VMM 服务自身的 cgroup | 800m、640 MiB | 800m、640 MiB | 800m、640 MiB | 800m、640 MiB |
+| guest 启动容量 | 1 vCPU、512 MiB | 不变 | 不变 | 不变 |
+
+容器 ID、启动时间、guest boot ID 和 VMM PID 均未变化。随后请求 900m，kubelet 收到 `UpdatePodSandboxResources` 的 `FailedPrecondition`，宿主与 guest 配额保留在 800m。恢复原请求后 kubelet 清除了调整中的状态。复测脚本使用已缓存的 BusyBox 和仅配置 128 MiB 内存开销的 VM RuntimeClass。
+
+```sh
+python3 tests/kubelet_pod_resize_acceptance.py --node "$NODE" --socket "$SOCKET" --image "$IMAGE" --vm-runtime-class "$RUNTIME_CLASS"
+```
+
+在 pro6000 物理宿主上额外运行默认忽略的 `vm_resources_test` 和 `vm_cri_workloads_test`，两项均通过。后者通过真实 CRI 创建两台 VM，覆盖重复更新、CPU 和内存超限、混合更新中内存低于实际用量、同 Pod 的其他容器、断连及 daemon 重启。另用旧版 agent 验证容器更新返回 `Unimplemented`。Linux Rust 串行测试 147 通过、0 失败、8 忽略。guest agent 的 Linux 测试 12 项通过，包括模拟 cgroup 写入失败后重试回滚。严格 Clippy 和格式检查仍有基线的 29 项诊断和 31 个文件。
+
+最终构建使用未过滤的 `critest v1.37.0`，Runtime 与 Image 均连接 `unix:///var/lib/nt-vm43/cri.sock`，沿用下方离线镜像和 `--ginkgo.seed=41`。耗时 83.176 秒，**81 通过、31 失败、30 跳过**。逐项比较，142 项结果与原生 Pod 修复后的离线轮次一致。28 项失败发生在拉取公共镜像时，其余 3 项涉及 capability、MaskedPaths 和 Pod 内存指标。VM 专项验收通过独立的 CRI 与 kubelet 场景完成。
+
+## 2026-12-13 原生 OCI Pod 资源同步与 systemd 挂载（#41）
+
+在 pro6000 的隔离 x86_64 节点（Ubuntu 22.04，Linux `5.15.0-1112-kvm`，systemd，cgroup v2），使用 kubelet v1.37.2 和 K3s v1.37.2+k3s1 控制面。原先指定 Pod 父 slice 后，容器已分配到 `nautilus-<id>.scope`，挂载却仍查找 `system.slice/youki-<id>.scope`，导致启动报 `ENOENT`。修复后挂载和 OCI `cgroupsPath` 使用同一层级。
+
+通过 [kubelet 验收脚本](../tests/kubelet_pod_resize_acceptance.py) 创建单容器 Pod，调用 Kubernetes `pods/resize` 子资源升配，再恢复初值。两组的 Pod UID、sandbox ID、容器 ID、PID 和启动时间不变，重启次数为零。逐步核对 Kubernetes 状态、CRI 容器状态、`crictl inspectp` 中的 `nautilus.podResources`、Pod 与容器的 `cpu.max` 和 `memory.max`，并通过 ExecSync 从容器内核对挂载可见值。
+
+在已预载 BusyBox 的隔离 systemd 节点上复跑，`NODE` 指定当前 Kubernetes 节点，`SOCKET` 为本机 CRI 端点，`IMAGE` 使用本机缓存的镜像引用。测试使用默认的 100 ms CPU 周期。
+
+```sh
+python3 tests/kubelet_pod_resize_acceptance.py --node "$NODE" --socket "$SOCKET" --image "$IMAGE"
+```
+
+| QoS | 初始 requests / limits | 升配 requests / limits |
+| --- | --- | --- |
+| Guaranteed | 均为 250m、128 MiB | 均为 500m、192 MiB |
+| Burstable | 100m、64 MiB / 250m、128 MiB | 200m、96 MiB / 600m、224 MiB |
+
+另一次仅调整内存时，向隔离 kubelet 写入 systemd `MemoryMax` 的 D-Bus 请求注入 `EIO`。在 daemon 的 CRI 连接上观察到两轮 320 MiB 通知和 288 MiB 回滚。失败后快照和两级 cgroup 均保持 288 MiB，解除故障后重试到 320 MiB。仅重启 daemon（保留 namespace holder）后快照与重启前一致，随后再次调整至 500m、256 MiB 成功，全程容器 PID 为 4281。
+
+在 pro6000 宿主（Linux `5.15.0-208-generic`，Cloud Hypervisor v54.1）用 `crictl v1.37.0` 和直接 CRI 请求复验原生与 VM 双容器 Pod。原生 Pod 接收通知并可查询新配置。VM 的 Pod 和容器更新均返回 `Unimplemented`，同一 VM 内的两个容器共享 guest boot ID。两种后端停止一个容器后另一个仍可执行命令，删除后未留下 Pod、容器、网络命名空间或 IP 租约。
+
+`critest v1.37.0` 未使用 focus 或 skip 过滤器。每轮 Runtime 和 Image 端点使用同一测试 daemon 的 Unix socket。固定 `--ginkgo.seed=41` 的两轮在同一隔离节点顺序执行，分别使用全新的状态目录，BusyBox 与 Nginx 由同一本地 OCI 仓库提供。
+
+| 构建 | 通过 | 失败 | 跳过 | 耗时 |
+| --- | ---: | ---: | ---: | ---: |
+| `067322b` 基线 | 21 | 91 | 30 | 74.559 s |
+| #41 原生 Pod 同步与挂载修复 | 81 | 31 | 30 | 84.344 s |
+
+按用例匹配 Ginkgo 报告，基线通过的 21 项全部保留，跳过的 30 项不变。基线 63 项 rootfs `ENOENT` 中有 60 项转为通过，另 3 项进入后续检查，分别在 capability 设置、MaskedPaths 和 Pod 内存指标处失败。该内核没有 `memory.peak` 和 `memory.stat` 的 `kernel` 项。其余 28 项在两轮中均无法拉取写死的公共镜像。
+
+前期用精简本地镜像运行时，挂载修复前为 21 通过、91 失败、30 跳过，修复后为 78 通过、34 失败、30 跳过。补齐镜像内 `pgrep` 和 `ipcs` 后，相关的 3 项通过。另一次使用默认镜像的重试在 `registry.k8s.io` 重定向超时后手动中断，0 通过、2 失败、1 中断、139 跳过。
+
+另在独立节点上保留本地 BusyBox 和 Nginx，同时开放测试所需的公共镜像拉取。挂载修复后的构建运行未过滤的 `critest v1.37.0`，耗时 650.111 秒，**93 通过、14 失败、35 跳过**。11 项失败发生在镜像拉取阶段，其中 10 项为 `registry.k8s.io` 重定向后的请求失败，1 项为 GCR 镜像层下载失败。其余 3 项与离线对照相同。新增的 5 项跳过来自 Image Volume 用例，镜像可用后套件检测到运行时缺少相应支持。
+
+Linux x86_64，Rust 1.90.0，串行 `cargo test --locked` 共 146 通过、0 失败、8 忽略。另行启用默认忽略的 `vm_resources_test`，确认 guest 启动时有 2 个在线 vCPU、VMM 配置 448 MiB RAM，计入开销的宿主 `cpu.max` 为 `160000 100000`、`memory.max` 为 512 MiB。本次未实现运行中的 VM 扩缩容。严格 Clippy 的 29 项诊断和 `cargo fmt --check` 涉及的 31 个文件与同工具链基线一致。
+
 ## 2026-12-09 原生 OCI 可写层配额（#105）
 
 在隔离 ARM64 Linux `6.8.0-117-generic` 节点，通过 `crictl v1.37.0` 向测试 daemon 发起 CRI 请求。基线 `1b471bc` 的容器在同一验收中成功写入 10 MiB，超过配置文件里的 8 MiB。候选版在启用项目配额的 ext4 和 XFS 上验证了相同写入。
