@@ -339,6 +339,12 @@ fn validate_vm_container(config: &ContainerConfig) -> Result<(), (tonic::Code, &
 }
 
 impl NautilusRuntimeService {
+    fn supports_recursive_read_only(&self, handler: &str) -> bool {
+        self.sandbox_registry.canonical(handler) == "runc"
+            && self._config.runtime.runc.driver != "exec"
+            && crate::sandbox::runc_backend::recursive::supported()
+    }
+
     async fn hidden_standalone_pods(&self, include: bool) -> Result<HashSet<String>, Status> {
         if include {
             return Ok(HashSet::new());
@@ -1102,7 +1108,8 @@ impl NautilusRuntimeService {
 
         let mut volumes = Vec::with_capacity(config.mounts.len());
         for mount in config.mounts {
-            volumes.push(mounts::from_cri(mount, &pod.runtime_handler, &self.images).await?);
+            let recursive = mount.recursive_read_only && self.supports_recursive_read_only(&pod.runtime_handler);
+            volumes.push(mounts::from_cri(mount, &pod.runtime_handler, &self.images, recursive).await?);
         }
         let image_ref = self
             .images
@@ -1814,8 +1821,11 @@ impl RuntimeService for NautilusRuntimeService {
             names.push("vm".into());
         }
         let handlers = names.into_iter().map(|name| rt::RuntimeHandler {
+            features: Some(rt::RuntimeHandlerFeatures {
+                recursive_read_only_mounts: self.supports_recursive_read_only(&name),
+                ..Default::default()
+            }),
             name,
-            features: Some(rt::RuntimeHandlerFeatures::default()),
         }).collect();
         Ok(Response::new(StatusResponse {
             // kubelet/crictl require BOTH conditions to consider the runtime

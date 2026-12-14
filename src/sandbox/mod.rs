@@ -215,7 +215,6 @@ pub struct ImageVolume {
     pub manifest: String,
     pub sub_path: String,
     pub options: Vec<String>,
-    pub recursive_read_only: bool,
 }
 
 /// For image mounts, host_path stays empty in persisted state and CRI status.
@@ -225,6 +224,8 @@ pub struct VolumeMount {
     pub container_path: String,
     pub readonly: bool,
     pub propagation: String,
+    #[serde(default)]
+    pub recursive_read_only: bool,
     #[serde(default)]
     pub image: Option<ImageVolume>,
 }

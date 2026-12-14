@@ -9,7 +9,20 @@ pub(super) async fn from_cri(
     mount: Mount,
     handler: &str,
     images: &ImageManager,
+    recursive_supported: bool,
 ) -> Result<VolumeMount, Status> {
+    if mount.recursive_read_only {
+        if !mount.readonly || mount.propagation != 0 {
+            return Err(Status::invalid_argument(
+                "recursive read-only requires a read-only mount and private propagation",
+            ));
+        }
+        if !recursive_supported && mount.image.is_none() {
+            return Err(Status::unimplemented(
+                "recursive read-only mounts are unavailable",
+            ));
+        }
+    }
     let image = if let Some(spec) = mount.image {
         if handler != "runc" {
             return Err(Status::unimplemented(
@@ -65,7 +78,6 @@ pub(super) async fn from_cri(
             manifest,
             sub_path: mount.image_sub_path,
             options: mount.mount_options,
-            recursive_read_only: mount.recursive_read_only,
         })
     } else {
         if !mount.image_sub_path.is_empty() {
@@ -79,6 +91,7 @@ pub(super) async fn from_cri(
         host_path: mount.host_path.into(),
         container_path: mount.container_path,
         readonly: mount.readonly,
+        recursive_read_only: mount.recursive_read_only,
         propagation: cri_propagation_to_oci(mount.propagation),
         image,
     })
@@ -88,6 +101,7 @@ pub(super) fn status(volume: &VolumeMount) -> Mount {
     let mut mount = Mount {
         container_path: volume.container_path.clone(),
         readonly: volume.readonly,
+        recursive_read_only: volume.recursive_read_only,
         propagation: oci_propagation_to_cri(&volume.propagation),
         ..Default::default()
     };
@@ -101,7 +115,6 @@ pub(super) fn status(volume: &VolumeMount) -> Mount {
         });
         mount.image_sub_path.clone_from(&image.sub_path);
         mount.mount_options.clone_from(&image.options);
-        mount.recursive_read_only = image.recursive_read_only;
     } else {
         mount.host_path = volume.host_path.to_string_lossy().into_owned();
     }
@@ -121,6 +134,6 @@ mod tests {
         assert_eq!(mount.host_path, "/host");
         assert_eq!(mount.container_path, "/data");
         assert_eq!(mount.propagation, 1);
-        assert!(mount.readonly && mount.image.is_none());
+        assert!(mount.readonly && !mount.recursive_read_only && mount.image.is_none());
     }
 }

@@ -18,6 +18,7 @@ use tokio::process::Command;
 use super::init_io::InitIo;
 use super::ResourceLimits;
 
+pub(crate) mod recursive;
 mod resize;
 
 fn host_resolv_conf(host_network: bool) -> std::io::Result<Option<Vec<u8>>> {
@@ -1043,6 +1044,9 @@ impl RuncBackend {
                 // Host paths need rbind to include kubelet-created submounts.
                 vec!["rbind".into(), if v.readonly { "ro" } else { "rw" }.into()]
             };
+            if v.recursive_read_only && v.image.is_none() {
+                options.push("rro".into());
+            }
             // Propagation per the CRI request (rprivate/rslave/rshared);
             // anything else the OCI layer may not parse falls back to
             // rprivate, the CRI default.
