@@ -39,6 +39,14 @@ VM 探针有独立的沙箱记录。收到 SIGTERM 或 SIGINT 后，daemon 取�
 4. daemon 重启时，用持久化的 sandbox ID、受管理的私有 socket、进程身份及 guest 标识重新确认所有权。仅凭 PID 可能命中已被复用的进程。身份不匹配或 guest 失联时报告 NOTREADY，并保留能够安全回收的记录。
 5. `StopPodSandbox` 终止工作负载并释放网络；`RemovePodSandbox` 还要移除剩余容器及 VM 存储。以 sandbox 为粒度串行化状态变更。清理途中失败时保留重试信息，资源释放完毕后才删除持久化记录。
 
+### VM 操作锁的交接
+
+[Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/sandbox.go#L963-L970) 由持久化驱动按 sandbox ID 加写锁。[Firecracker v1.18.0 jailer](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/jailer.md#L107-L111) 在启动前关闭额外描述符。Nautilus 需要在 daemon 请求取消后保护可能尚未提交完的 systemd 操作，故显式让提交程序继承该 Pod 的 Linux OFD 区间锁。每次操作独立打开 `.operations`，仅锁定该 ID 对应的一字节。
+
+[OFD 锁](https://man7.org/linux/man-pages/man2/fcntl_locking.2.html) 可跨 fork 继承，自动解锁需要最后一个副本关闭。高并发时，即使设置了 CLOEXEC，其他子进程在 exec 前也能延长锁的寿命。一个已完成的启动可能因此阻塞自己的网络验收。持有者在所有提交程序返回后主动解锁自己的区间。若提交被取消、超时或结果未确认，则保留最后关闭时解锁的行为，后续成功回滚也不抵消早前未确认的提交。状态查询仍只等待 200 毫秒。
+
+[真实 CRI 回归](../tests/vm_devices.py) 使用 `--mode lease-handoff`，仅为测试 daemon 在 PATH 前添加一次性 systemd-run 包装程序。启动工作负载的 VMM 时额外持有一个操作描述符 5 秒。要求 RunPodSandbox 返回时副本仍打开，随后创建、启动、ExecSync 成功，重启 daemon 后身份不变，停止和删除后无残留。[复现与验收记录](CRITEST_RESULTS.md#nt-09-vm-操作锁复验)
+
 ### 首版使用系统级 systemd 托管 VMM
 
 启用实验性 VM 生命周期需要可使用 KVM 的 Linux 节点、运行中的系统级 systemd、可用的 `systemd-run` 和 `systemctl`，以及有权创建和停止临时服务的 nautilusd。普通 OCI 和 WASI 节点可沿用原配置。

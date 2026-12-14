@@ -4,6 +4,19 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-09 VM 操作锁复验
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1、virtiofsd 1.11.1 和旧版 guest41。被测代码 `0229f12`。Linux 格式与严格 Clippy 通过，串行测试 213 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41。运行时与镜像端点共用同一测试 socket。完整未过滤回归的 142 项状态与 NT-22 逐项相同，跳过的是 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[首轮长稳](SOAK.md#持续试验)出现 `VM operation in progress`。用旧版复现持有多余描述符时状态查询返回 WouldBlock。新版验证已完成操作主动解锁，取消提交仍阻塞其他操作至最后一份描述符关闭。两台节点均通过权限、故障恢复、IPC、重启及清场专项。
+
+在同一节点运行 [lease-handoff](../tests/vm_devices.py)，NT-22 二进制在 RunPodSandbox 返回同一报错，回滚后无挂载、VM 或网络记录残留。新版在两台节点均通过额外描述符仍打开时的启动验收，并核对容器身份、重启和资源清场。故障注入复现了可导致该报错的机制，首轮长稳没有记录当时持有描述符的进程。
+
 ## NT-22 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `6ca41ad`。Linux 格式与严格 Clippy 通过，串行测试 211 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与 NT-21 逐项一致，跳过 5 项可选基准。
