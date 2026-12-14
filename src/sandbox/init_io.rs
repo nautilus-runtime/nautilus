@@ -278,7 +278,7 @@ impl InitIo {
     }
 }
 
-fn send_terminal_eof(mut file: &File) {
+pub(super) fn send_terminal_eof(mut file: &File) {
     // A PTY has one bidirectional master. Preserve output while delivering the
     // terminal's configured EOF character to a canonical-mode reader.
     let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
@@ -291,7 +291,7 @@ fn send_terminal_eof(mut file: &File) {
     }
 }
 
-fn resize_terminal(file: &File, width: u16, height: u16) {
+pub(super) fn resize_terminal(file: &File, width: u16, height: u16) {
     let size = libc::winsize {
         ws_row: height,
         ws_col: width,
@@ -299,7 +299,7 @@ fn resize_terminal(file: &File, width: u16, height: u16) {
         ws_ypixel: 0,
     };
     if unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ, &size) } == -1 {
-        tracing::debug!(error = %std::io::Error::last_os_error(), "init PTY resize failed");
+        tracing::debug!(error = %std::io::Error::last_os_error(), "PTY resize failed");
     }
 }
 

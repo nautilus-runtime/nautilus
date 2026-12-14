@@ -112,6 +112,7 @@ impl RuncBackend {
         env: &[(String, String)],
         cwd: Option<&str>,
         io: [Stdio; 3],
+        console: Option<&super::console::Console>,
     ) -> Result<u32> {
         let dir = tempfile::tempdir_in(&self.config.runtime.state_dir)?;
         let pidfile = dir.path().join("pid");
@@ -127,6 +128,9 @@ impl RuncBackend {
             .arg(&log)
             .args(["exec", "--detach", "--pid-file"])
             .arg(&pidfile);
+        if let Some(console) = console {
+            cmd.args(["--tty", "--console-socket"]).arg(&console.path);
+        }
         for (key, value) in env {
             cmd.arg("--env").arg(format!("{key}={value}"));
         }
@@ -187,6 +191,7 @@ impl RuncBackend {
                     out.try_clone()?.into(),
                     err.try_clone()?.into(),
                 ],
+                None,
             )?;
             let code = wait_tenant(pid, cancelled)?;
             Ok((code, capture(out)?, capture(err)?))

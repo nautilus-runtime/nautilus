@@ -731,6 +731,7 @@ impl ContainerManager {
         args: &[String],
         env: &[(String, String)],
         cwd: Option<&str>,
+        terminal: Option<tokio::sync::mpsc::Receiver<(u16, u16)>>,
     ) -> Result<crate::sandbox::ExecStreams> {
         let state = self.get_container_state(container_id).await?
             .ok_or_else(|| Error::Container(format!("Container {} not found", container_id)))?;
@@ -741,7 +742,7 @@ impl ContainerManager {
             )));
         }
         let backend = self.backend_for(&state)?;
-        backend.exec_stream(container_id, args, env, cwd).await
+        backend.exec_stream(container_id, args, env, cwd, terminal).await
     }
 
     pub async fn stop_container(&self, container_id: &str, timeout: Option<u64>) -> Result<()> {

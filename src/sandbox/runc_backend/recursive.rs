@@ -32,3 +32,46 @@ pub(crate) fn supported() -> bool {
             .is_ok()
     })
 }
+
+/// The kernel probe alone cannot establish that the configured OCI runtime
+/// understands rro. Older binaries and malformed feature reports fail closed.
+pub(crate) async fn external_supported(path: &Path) -> bool {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::process::Command::new(path)
+            .arg("features")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    matches!(output, Ok(Ok(o)) if o.status.success() && has_rro(&o.stdout))
+}
+
+fn has_rro(json: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Features {
+        mount_options: Vec<String>,
+    }
+    serde_json::from_slice::<Features>(json)
+        .is_ok_and(|features| features.mount_options.iter().any(|option| option == "rro"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_explicit_recursive_mount_support() {
+        assert!(has_rro(br#"{"mountOptions":["bind","rro"]}"#));
+        for report in [
+            r#"{"mountOptions":["rbind","ro"],"other":"rro"}"#,
+            r#"{"mountOptions":"rro"}"#,
+            r#"{"mountOptions":["rrw"]}"#,
+            "{}",
+            "unknown command",
+        ] {
+            assert!(!has_rro(report.as_bytes()));
+        }
+    }
+}

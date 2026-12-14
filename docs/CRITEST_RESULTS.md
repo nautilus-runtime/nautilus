@@ -4,6 +4,40 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 外部 runc 终端与递归只读挂载
+
+在 pro6000 上使用两台隔离的 x86_64 VM，内核均为 `6.8.0-149-generic`，使用 systemd、cgroup v2 和 runc v1.5.3。
+运行时代码 `352aea1`，daemon SHA-256 为 `8ebe1f48b8e97979b546c092f7821778744accb9a2174660e78bf448a3b4c1b0`。
+沿用 #111 的摘要固定镜像和测试环境。critest v1.37.0，seed 41，runtime 和 image 共用各自 daemon 的测试 socket，全量运行，无过滤。
+
+| 驱动 | 版本 | 通过 | 失败 | 跳过 |
+| --- | --- | ---: | ---: | ---: |
+| 外部 runc | #111 | 114 | 0 | 28 |
+| 外部 runc | `352aea1` | 118 | 0 | 24 |
+| libcontainer | `352aea1` | 118 | 0 | 24 |
+
+按层级、名称和源位置比对 142 项，两个驱动的结果相同。默认驱动结果不变。外部 runc 原先跳过的 4 项转为通过，
+包括递归只读挂载、拒绝两种非私有传播方式和拒绝 `readonly=false`。普通只读挂载继续保留子挂载的可写性。
+
+### 真实终端验收
+
+主线 `b70a2ed` 拒绝终端 init，流式 Exec 的 `test -t` 也返回 1。隔离节点复验使用包含 sh、stty 和 setsid 的 BusyBox 镜像。
+在独占的外部 runc 测试节点上预拉镜像。前两项直接连接测试 daemon，最后一项使用接入该 daemon 的 kubelet v1.37.2。
+
+```sh
+python3 tests/external_runc_acceptance.py --socket "$SOCKET" --daemon-pid "$DAEMON_PID" --image "$IMAGE"
+python3 tests/cli_interactive_acceptance.py --socket "$SOCKET" --client "$CLIENT" --image "$IMAGE" --runtimes runc
+python3 tests/kubelet_oci_attach_acceptance.py --socket "$SOCKET" --node "$NODE" --image "$IMAGE" --exec-tty
+```
+
+- 直接 CRI 测试连续三轮核对 Exec 的三个文件描述符均为终端、stderr 合流和断连回收。CLI 验证窗口调整、Ctrl-C、退出状态及本地终端恢复。
+- kubelet 下 Attach 窗口由 80×24 调整至 101×33。独立 Exec 由 80×24 调整至 109×31，Ctrl-C 后返回 43。重新 Attach 到原 PID 1，Ctrl-C 后返回 42。清理后无测试 Pod 和容器。
+
+### 挂载保护验收
+
+- 通过 CRI 递归只读挂载含两级嵌套 tmpfs 的主机目录。容器能读出最深层文件，卷根和两级挂载写入均返回只读文件系统错误。节点仍可写入，容器能读取更新。
+- 在隔离节点上使用转发到同一 runc 的测试包装程序，移除 `features` 报告中的 `rro`。创建请求返回 `Unimplemented`。另一次在创建成功后移除该能力，启动请求被拒绝。
+
 ## 2026-12-14 外部 runc 的退出码、流式交互和 Pod 指标
 
 在 pro6000 的两个隔离 x86_64 节点上使用 Linux `6.8.0-149-generic`、systemd、cgroup v2 和 runc v1.5.3。

@@ -2,10 +2,16 @@
 """Exercise process ownership on a disposable systemd/cgroup v2 external-runc node."""
 import argparse
 from contextlib import contextmanager
+import fcntl
 import json
+import os
 from pathlib import Path
+import pty
+import select
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 import uuid
 
@@ -72,10 +78,44 @@ def main():
 
     with workload(["/bin/sleep", "300"]) as cid:
         tenants = processes(cid)
-
         def alone():
             """tenant cleanup without terminating init"""
             return not tenants()
+
+        # A successful protocol upgrade alone cannot tell a PTY from pipes.
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            script = "test -t 0 && test -t 1 && test -t 2 && echo tty-ok >&2"
+            result = subprocess.run([*cli, "exec", "-i", "-t", cid, "sh", "-c", script],
+                                    stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=10)
+            assert result.returncode == 0 and b"tty-ok" not in result.stderr, result
+            assert select.select([master], [], [], 2)[0] and b"tty-ok" in os.read(master, 4096)
+            eventually(alone)
+
+            def started_tty():
+                """the sleeping exec tenant on its own PTY"""
+                current = tenants()
+                if len(current) != 1:
+                    return False
+                try:
+                    return os.readlink(f"/proc/{next(iter(current))}/fd/0").startswith("/dev/pts/")
+                except FileNotFoundError:
+                    return False
+
+            with subprocess.Popen([*cli, "exec", "-i", "-t", cid, "sleep", "120"],
+                                  stdin=slave, stdout=slave) as client:
+                try:
+                    eventually(started_tty)
+                    tenant = next(iter(tenants()))
+                finally:
+                    client.kill()
+            eventually(alone)
+            assert not Path("/proc", tenant).exists(), "unreaped terminal exec tenant"
+        finally:
+            os.close(slave)
+            os.close(master)
+        print("PASS exec PTY on all descriptors, merged stderr and disconnect cleanup")
 
         for mode in (["--sync"], []):
             with subprocess.Popen([*cli, "exec", *mode, cid, "sleep", "120"]) as client:

@@ -364,13 +364,25 @@ async fn spawn_exec(
             .map_err(|e| e.to_string())?;
         (guest.io, guest.resize, Some(guest.lifetime))
     } else if matches!(session.kind, SessionKind::Exec) {
+        let (resize, sizes) = if session.tty {
+            let (tx, rx) = mpsc::channel(4);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let mut streams = exec
-            .exec_stream(&session.container_id, &session.cmd, &[], None)
+            .exec_stream(&session.container_id, &session.cmd, &[], None, sizes)
             .await
             .map_err(|e| e.to_string())?;
 
         if !session.stdin {
             streams.stdin = None;
+        }
+        // A stdin-only tty still produces echo and merged output. Drain it
+        // even when the client did not request an output stream.
+        if session.tty && !session.stdout {
+            let mut output = std::mem::replace(&mut streams.stdout, mpsc::channel(1).1);
+            tokio::spawn(async move { while output.recv().await.is_some() {} });
         }
         // Drop the backend exit receiver on disconnect, even if the client
         // closed during process creation or never opened the error stream.
@@ -388,7 +400,7 @@ async fn spawn_exec(
                 _ = disconnected.wait_for(|v| *v) => {}
             }
         });
-        (streams, None, None)
+        (streams, resize, None)
     } else {
         return Err("attach target has no init streams".into());
     };

@@ -284,6 +284,7 @@ pub struct NautilusRuntimeService {
     _config: Arc<Config>,
     _state_manager: Arc<StateManager>,
     vm_ready: Arc<VmReadiness>,
+    external_rro: Arc<tokio::sync::OnceCell<bool>>,
     images: Arc<crate::storage::ImageManager>,
     pod_manager: Arc<PodManager>,
     container_manager: Arc<ContainerManager>,
@@ -355,10 +356,12 @@ fn validate_vm_container(config: &ContainerConfig) -> Result<(), (tonic::Code, &
 }
 
 impl NautilusRuntimeService {
-    fn supports_recursive_read_only(&self, handler: &str) -> bool {
-        self.sandbox_registry.canonical(handler) == "runc"
-            && self._config.runtime.runc.driver != "exec"
-            && crate::sandbox::runc_backend::recursive::supported()
+    async fn native_recursive_read_only(&self) -> bool {
+        use crate::sandbox::runc_backend::recursive;
+        let runc = &self._config.runtime.runc;
+        recursive::supported()
+            && (runc.driver != "exec"
+                || *self.external_rro.get_or_init(|| recursive::external_supported(&runc.path)).await)
     }
 
     async fn hidden_standalone_pods(&self, include: bool) -> Result<HashSet<String>, Status> {
@@ -407,6 +410,7 @@ impl NautilusRuntimeService {
             _state_manager: state_manager,
             images,
             vm_ready: Default::default(),
+            external_rro: Default::default(),
             pod_manager,
             container_manager,
             sandbox_registry,
@@ -1141,7 +1145,9 @@ impl NautilusRuntimeService {
 
         let mut volumes = Vec::with_capacity(config.mounts.len());
         for mount in config.mounts {
-            let recursive = mount.recursive_read_only && self.supports_recursive_read_only(&pod.runtime_handler);
+            let recursive = mount.recursive_read_only
+                && self.sandbox_registry.canonical(&pod.runtime_handler) == "runc"
+                && self.native_recursive_read_only().await;
             volumes.push(mounts::from_cri(mount, &pod.runtime_handler, &self.images, recursive).await?);
         }
         let image_ref = self
@@ -1673,8 +1679,8 @@ impl RuntimeService for NautilusRuntimeService {
                 req.container_id, c.status
             )));
         }
-        if c.sandbox_kind == "vm" && (req.tty && req.stderr || !(req.stdin || req.stdout || req.stderr)) {
-            return Err(Status::invalid_argument("invalid VM exec stream selection"));
+        if req.tty && req.stderr || !(req.stdin || req.stdout || req.stderr) {
+            return Err(Status::invalid_argument("invalid exec stream selection"));
         }
         let url = crate::cri::streaming::exec_url(
             self.container_manager.clone(),
@@ -1853,9 +1859,10 @@ impl RuntimeService for NautilusRuntimeService {
         if self.vm_ready.ready.load(std::sync::atomic::Ordering::Acquire) {
             names.push("vm".into());
         }
+        let recursive = self.native_recursive_read_only().await;
         let handlers = names.into_iter().map(|name| rt::RuntimeHandler {
             features: Some(rt::RuntimeHandlerFeatures {
-                recursive_read_only_mounts: self.supports_recursive_read_only(&name),
+                recursive_read_only_mounts: recursive && self.sandbox_registry.canonical(&name) == "runc",
                 ..Default::default()
             }),
             name,
@@ -2693,6 +2700,7 @@ mod implicit_cleanup_tests {
             policy: Arc::new(crate::policy::PolicyEngine::new(&config)),
             images: Arc::new(crate::storage::ImageManager::new(config.clone())),
             vm_ready: Default::default(),
+            external_rro: Default::default(),
             _config: config,
             _state_manager: state,
         };
