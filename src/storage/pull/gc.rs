@@ -56,14 +56,7 @@ fn entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
     }
 }
 
-// Called with exclusive content and index guards. Delete blobs first, so
-// after an interrupted sweep the source manifests still identify every
-// outstanding candidate. Re-evaluate shared references on each retry.
-pub(crate) fn collect(
-    root: &Path,
-    indexed: &HashSet<String>,
-    active: &HashSet<String>,
-) -> Result<()> {
+fn validate_dirs(root: &Path) -> Result<()> {
     let dir = queued(root);
     for path in [&dir, &root.join("layers"), &root.join("manifests")] {
         match path.symlink_metadata() {
@@ -77,27 +70,16 @@ pub(crate) fn collect(
             }
         }
     }
-    let mut retired = HashSet::new();
-    for entry in entries(&dir)? {
-        let name = entry.file_name();
-        let Some(id) = name.to_str().filter(|id| valid(id)) else {
-            continue;
-        };
-        if !entry.file_type()?.is_file() {
-            return Err(Error::Storage("unexpected retirement marker".into()));
-        }
-        if indexed.contains(id) {
-            // A re-pull, or an interrupted removal before the index commit.
-            unlink(&entry.path())?;
-        } else if !active.contains(id) {
-            retired.insert(id.to_owned());
-        }
-    }
-    if retired.is_empty() {
-        return Ok(());
-    }
-    // Persist the removal of the index file before any data it named.
-    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+struct Graph {
+    retained_layers: HashSet<String>,
+    candidates: HashSet<String>,
+    obsolete: Vec<PathBuf>,
+}
+
+fn scan(root: &Path, retired: &HashSet<String>) -> Result<Graph> {
     let mut retained_layers = HashSet::new();
     let mut candidates = HashSet::new();
     let mut obsolete = Vec::new();
@@ -132,6 +114,118 @@ pub(crate) fn collect(
             layers.insert(layer.digest);
         }
     }
+    Ok(Graph {
+        retained_layers,
+        candidates,
+        obsolete,
+    })
+}
+
+// A preview only accounts for files owned by the image manager. The snapshot
+// store has a separate lifetime and ImageFsInfo includes other inode costs.
+pub(crate) fn preview(
+    root: &Path,
+    record: &crate::storage::image::ImageInfo,
+    reason: &str,
+) -> Result<crate::proto::transfer::UsageResponse> {
+    use std::os::unix::fs::MetadataExt;
+    if !valid(&record.image_id) {
+        return Err(Error::Storage("unknown image identity".into()));
+    }
+    validate_dirs(root)?;
+    let graph = scan(root, &HashSet::from([record.image_id.clone()]))?;
+    let mut report = crate::proto::transfer::UsageResponse {
+        image_id: record.image_id.clone(),
+        reason: reason.to_owned(),
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+    let mut charge = |path: &Path, shared: bool, index: bool| -> Result<()> {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => {
+                return Err(Error::Storage(format!(
+                    "invalid content file {}",
+                    path.display()
+                )))
+            }
+        };
+        if !seen.insert((meta.dev(), meta.ino())) {
+            return Ok(());
+        }
+        let bytes = meta.blocks() * 512;
+        if shared || meta.nlink() != 1 {
+            report.shared_bytes += bytes;
+        } else {
+            report.exclusive_bytes += bytes;
+            if reason == "remove" || (index && reason != "untag") {
+                report.reclaimable_bytes += bytes;
+            }
+        }
+        Ok(())
+    };
+    let safe = crate::storage::image::safe_image_name;
+    charge(
+        &root.join(format!("{}.json", safe(&record.id))),
+        false,
+        true,
+    )?;
+    charge(
+        &root.join(format!("{}.nmeta", safe(&record.image_id))),
+        false,
+        false,
+    )?;
+    for path in graph.obsolete {
+        charge(&path, false, false)?;
+    }
+    for digest in graph.candidates {
+        charge(
+            &blob_path(&root.join("layers"), &digest),
+            graph.retained_layers.contains(&digest),
+            false,
+        )?;
+    }
+    Ok(report)
+}
+
+// Called with exclusive content and index guards. Delete blobs first, so
+// after an interrupted sweep the source manifests still identify every
+// outstanding candidate. Re-evaluate shared references on each retry.
+pub(crate) fn collect(
+    root: &Path,
+    indexed: &HashSet<String>,
+    active: &HashSet<String>,
+) -> Result<()> {
+    let dir = queued(root);
+    validate_dirs(root)?;
+    let mut retired = HashSet::new();
+    for entry in entries(&dir)? {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|id| valid(id)) else {
+            continue;
+        };
+        if !entry.file_type()?.is_file() {
+            return Err(Error::Storage("unexpected retirement marker".into()));
+        }
+        if indexed.contains(id) {
+            // A re-pull, or an interrupted removal before the index commit.
+            unlink(&entry.path())?;
+        } else if !active.contains(id) {
+            retired.insert(id.to_owned());
+        }
+    }
+    if retired.is_empty() {
+        return Ok(());
+    }
+    // Persist the removal of the index file before any data it named.
+    File::open(root)?.sync_all()?;
+    let Graph {
+        retained_layers,
+        candidates,
+        obsolete,
+    } = scan(root, &retired)?;
+    let manifests = root.join("manifests");
     let layers = root.join("layers");
     for digest in candidates.difference(&retained_layers) {
         unlink(&blob_path(&layers, digest))?;

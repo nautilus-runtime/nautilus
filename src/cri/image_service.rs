@@ -10,7 +10,7 @@ use tonic::{Request, Response, Status};
 #[derive(Debug, Clone)]
 pub struct NautilusImageService {
     pub(super) config: Arc<Config>,
-    _state_manager: Arc<StateManager>,
+    pub(super) state_manager: Arc<StateManager>,
     image_manager: Arc<ImageManager>,
 }
 
@@ -20,7 +20,7 @@ impl NautilusImageService {
 
         Self {
             config,
-            _state_manager: state_manager,
+            state_manager,
             image_manager,
         }
     }
@@ -31,7 +31,7 @@ impl NautilusImageService {
 
     pub async fn initialize(&self) -> crate::core::Result<()> {
         self.image_manager.initialize().await?;
-        self.image_manager.start_collector(&self._state_manager)
+        self.image_manager.start_collector(&self.state_manager)
     }
 }
 

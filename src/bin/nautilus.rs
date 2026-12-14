@@ -149,6 +149,12 @@ enum Commands {
     },
     /// Pull an image from a registry
     Pull { image: String },
+    /// Preview image-store allocation and the effect of removing this reference
+    ImageUsage {
+        #[arg(long)]
+        json: bool,
+        image: String,
+    },
     /// Save one local platform image as an OCI layout tar
     Save {
         #[arg(short, long)]
@@ -347,6 +353,9 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
         Commands::Ps { all, last } => cmd_ps(&mut r, all, last).await?,
         Commands::Images { repo } => cmd_images(&mut i, repo).await?,
         Commands::Pull { image } => cmd_pull(&mut i, image).await?,
+        Commands::ImageUsage { image, json } => transfer::usage(channel, image, json)
+            .await
+            .map_err(|e| e.to_string())?,
         Commands::Save { output, image } => transfer::save(channel, image, output)
             .await
             .map_err(|e| e.to_string())?,

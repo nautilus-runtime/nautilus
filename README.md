@@ -127,6 +127,17 @@ sudo nautilus run --rm offline.example/busybox:1.36 echo offline
 
 The archive uses the [OCI image layout](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-layout.md) with one resolved platform manifest and SHA-256 layers. The daemon supports Linux amd64 and arm64 for this operation. Re-pull legacy images by tag to retain the original manifest and config bytes. Save refuses to overwrite an existing file. Load requires a local name and can update an existing tag. It verifies content before publishing and reuses matching layers. The temporary tar needs space in the daemon image directory. The image size limit still applies, with up to 40 MiB of additional archive overhead. Use trusted sources. Digest checks alone do not identify the publisher.
 
+### Preview image removal
+
+```sh
+sudo nautilus image-usage busybox:1.36
+sudo nautilus image-usage --json busybox:1.36
+```
+
+This read-only command estimates the effect of `nautilus rmi` for exactly the supplied reference. It measures allocated bytes of regular files in the image store. Shared files include layers retained by other images and files with multiple hard links. Exclusive bytes include the image index and cached metadata. Snapshots, writable layers and directory blocks are outside the estimate.
+
+An action of `untag` keeps the image and reports zero reclaimable bytes. With `in-use`, `gc-disabled` or `unknown-reference`, only the removable index file counts. A busy store may require a retry. A preview does not reserve content or guarantee a later result if references change.
+
 ### Run a WebAssembly command
 
 If you have a WASI Preview 1 command compiled as `hello.wasm`, run it from the directory containing the module.
