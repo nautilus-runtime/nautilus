@@ -68,3 +68,21 @@ signature_dir = "/etc/nautilus/signatures"
 每个仓库配置 1 到 16 把公钥。配置的公钥文件均需可读且格式有效，任意一把验证通过即可。轮换时先准备新旧两份签名，再原子替换公钥文件，验证成功后移除旧签名。文件内容在每次准入时读取，变更配置路径需重启 daemon。管理员应保证密钥目录和签名目录只允许可信人员写入。
 
 拉取、归档导入、缓存启动和镜像卷均按源仓库验证。按镜像 ID 启动时使用本地索引选出的固定引用。读取缓存时额外校验原始清单、配置和层，会增加磁盘读取。首次启用前应重新拉取缺少原始清单的旧镜像。撤销密钥不终止已运行容器。重放时验签失败的拉取记录保留在镜像目录的 `pull.rejected-*`，需按现行策略重新拉取。当前范围不含自动下载签名、无密钥身份、透明日志、已解包快照的独立完整性证明及本地文件形式的 WASI 模块。
+
+## Prometheus 指标
+
+```toml
+[metrics]
+listen = "127.0.0.1:9323"
+```
+
+省略 `listen` 时关闭。只允许本机回环 IP 和非零端口，绑定失败会阻止启动。使用 `GET /metrics` 抓取当前 daemon 进程的 `nautilus_operation_duration_seconds`。它是按秒计的直方图，`_count` 为完成次数，`_sum` 为累计耗时，`_bucket` 可用于估算分位数。重启后重新计数。单次连接限时 5 秒，最多同时接受 16 个连接。
+
+| component | operation |
+|---|---|
+| cri | 由仓库内 CRI protobuf 生成的方法名。统计到 gRPC 状态头或尾部，未完成的流关闭时计入取消 |
+| network | CNI 链 add、del、other |
+| storage | pull、import、collect。collect 包括没有待回收内容的检查 |
+| vm | launch、remove。包含就绪探针，不能直接作为业务 Pod 数 |
+
+`outcome` 仅使用 ok、error 和 cancelled。标签不携带请求参数、工作负载 ID、路径、镜像或错误文本。不同组件的耗时可能嵌套，不能直接相加。
