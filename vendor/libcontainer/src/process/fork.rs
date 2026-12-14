@@ -1,7 +1,6 @@
 use std::ffi::c_int;
 use std::num::NonZeroUsize;
 
-use libc::SIGCHLD;
 use nix::sys::{mman, resource};
 use nix::unistd::Pid;
 
@@ -51,8 +50,20 @@ pub fn container_clone_sibling(cb: CloneCb) -> Result<Pid, CloneError> {
 }
 
 // Clone a child process and execute the callback.
-pub fn container_clone(cb: CloneCb) -> Result<Pid, CloneError> {
-    clone_internal(cb, 0, Some(SIGCHLD as u64))
+pub fn container_clone(mut cb: CloneCb) -> Result<Pid, CloneError> {
+    // The daemon is multithreaded. Raw clone3 can copy locked glibc
+    // malloc arenas into the intermediate process. Use libc's fork
+    // bookkeeping for this first hop, which requires no clone flags.
+    // The single-threaded intermediate still uses CLONE_PARENT for init.
+    match unsafe { libc::fork() } {
+        -1 => Err(CloneError::Clone(nix::Error::last())),
+        0 => {
+            let status = cb();
+            // Skip atexit handlers inherited from the daemon.
+            unsafe { libc::_exit(status) }
+        }
+        pid => Ok(Pid::from_raw(pid)),
+    }
 }
 
 // An internal wrapper to manage the clone3 vs clone fallback logic.

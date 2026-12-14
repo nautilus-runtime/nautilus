@@ -15,7 +15,7 @@ import time
 import uuid
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--exec-tty', action='store_true', help='also verify external runc terminal Exec')
+parser.add_argument('--exec-tty', action='store_true', help='also verify native terminal Exec')
 parser.add_argument('--node', required=True)
 parser.add_argument('--socket', required=True, help='CRI endpoint used by kubelet')
 parser.add_argument('--image', default='registry.k8s.io/e2e-test-images/busybox:1.29-2')

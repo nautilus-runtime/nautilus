@@ -4,6 +4,72 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 默认 libcontainer 终端与并发启动复验
+
+运行时代码 `8ec31b3`，daemon SHA-256 为 `9739e3a65374f8e412106dd4697cc8a5b048b79f2f5354ad6ee8c5ec00eaa64d`。
+在 pro6000 的两台隔离 x86_64 VM 上运行 daemon，节点内核均为 `6.8.0-149-generic`，使用 systemd、cgroup v2、runc v1.5.3 和 #112 同一套摘要固定镜像。
+critest v1.37.0，seed 41，无过滤。各次运行的 RuntimeService 与 ImageService 共用该 daemon 的 Unix socket。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| libcontainer | 118 | 0 | 24 |
+| 外部 runc | 118 | 0 | 24 |
+
+按层级、名称和源位置对齐 142 项，与 #112 的两个驱动逐项相同。24 项跳过分三组。
+
+- 13 项 NRI 未配置插件 socket。当前没有 NRI 插件服务。
+- 6 项用户命名空间找不到声明支持的 handler。完整 UID/GID 映射和挂载隔离需要单独实现。
+- 5 项基准测试仅在 `--benchmark` 下执行。两个驱动单独运行均为 5 通过、0 失败，覆盖 Pod、容器、Pod 加容器启动、镜像生命周期和镜像列表。未计入上表。固定缓存和小样本仅用于功能验收。
+
+两轮基准测试在各自新的 daemon 上使用相同参数。将下列 YAML 保存为 `params.yaml`，预建结果目录后运行
+`critest --runtime-endpoint="$EP" --image-endpoint="$EP" --ginkgo.seed=41 --benchmark --benchmarking-params-file=params.yaml --benchmarking-output-dir="$OUT"`。
+
+```yaml
+containersNumber: 10
+containersNumberParallel: 1
+podsNumber: 10
+podsNumberParallel: 1
+imagesNumber: 10
+imagesNumberParallel: 1
+imagePullingBenchmarkImage: gcr.io/k8s-staging-cri-tools/test-image-1:latest
+imageListingBenchmarkImages:
+  - gcr.io/k8s-staging-cri-tools/test-image-1:latest
+  - gcr.io/k8s-staging-cri-tools/test-image-2:latest
+  - gcr.io/k8s-staging-cri-tools/test-image-3:latest
+```
+
+### 默认驱动交互与并发
+
+主线 `b401392` 的终端 Exec 未通过三个描述符的 `test -t`。并发 ExecSync 出现 35 秒超时。排查与复验分别观察到子进程等待 Rust 环境锁、启动通知连接失败时子进程阻塞在 accept，以及中间进程在 glibc 分配器区域等待 futex。修复覆盖子进程环境构造、目录描述符定位通知套接字和创建中间进程时的 libc fork。无法据此判定更早的所有 wait4 挂起都出于同一原因。
+
+在独立 daemon 上预拉 `gcr.io/k8s-staging-cri-tools/test-image-tag:test`，设置 daemon 环境变量 `DAEMON_MARK=parent` 和 debug 日志。最后一项通过 kubelet v1.37.2 执行。
+
+```sh
+python3 tests/native_exec_cgroup_acceptance.py --socket "$SOCKET" --image "$IMAGE"
+python3 tests/cli_interactive_acceptance.py --socket "$SOCKET" --client "$CLIENT" --image "$IMAGE" --runtimes runc
+python3 tests/kubelet_oci_attach_acceptance.py --socket "$SOCKET" --node "$NODE" --image "$IMAGE" --exec-tty
+```
+
+- 连续 18 轮，每轮 4 路并发、8 次 ExecSync。144 次均保留本次请求的带时间戳输出。检查委派 cgroup、容器环境、每轮 8 次无效终端命令、daemon 工作目录和最终子进程。
+- 独立终端压力测试交替启动 25 次有效命令和 25 次无效命令，首轮与末轮均有 16 个描述符、22 个线程，结束后无残留 PTY 主端和子进程。CLI 检查前台输入输出、终端恢复和清理，确认 debug 级别的 daemon 日志没有混入 init 输出。
+- kubelet 通过 Attach 将窗口从 80×24 调整至 101×33。独立 Exec 调整至 109×31 后 Ctrl-C 返回 43。重新 Attach 到原 PID 1 后 Ctrl-C 返回 42。测试 Pod 和容器均已清理。
+- `tests/native_security_acceptance.py` 使用 `registry.k8s.io/e2e-test-images/busybox:1.29-2` 核对 init 与 ExecSync 的 capability，确认已遮蔽的命令直接执行失败。
+
+### Linux 与特权测试
+
+pro6000 宿主内核 `5.15.0-208-generic`，Rust 1.90.0。通过 `cargo fmt --check`、`cargo clippy --locked -- -D warnings`。
+`cargo test --locked -- --test-threads=1` 为 171 通过、0 失败、8 忽略。将本次构建的测试程序复制到上述 6.8 节点，以 root 单独执行全部 8 项，8 通过、0 失败。嵌套 Pod VM 使用 Cloud Hypervisor v54.1、virtiofsd 1.11.1 和 `5.15.0-208-generic` guest。
+
+| 测试 | 数量 | 复验条件 |
+| --- | ---: | --- |
+| 存储 | 2 | 私有挂载命名空间，检查镜像发布、失败重试、并发视图和回收 |
+| `vm_resources_test` 与 `vm_network_test` | 2 | 资源探针镜像与网络镜像分别检查限额和双 guest 联网 |
+| `vm_pod_lifecycle_test` | 3 | 双 Pod 接管用 `tests/fixtures/vm_share/build.sh` 构建带标记探针的镜像，另外两项使用工作负载镜像 |
+| `vm_cri_workloads_test` | 1 | 工作负载镜像、静态 BusyBox、CNI 和 crictl，覆盖实际启动、资源、流式交互、重启与回收 |
+
+首次把所有特权用例放进私有挂载命名空间时，系统级 systemd 无法访问测试建立的网络命名空间。生命周期与 CRI 工作负载测试改用独立网络命名空间并保留节点挂载可见性。普通工作负载镜像不包含双 Pod 隔离探针，单独运行该用例时需要切换上述镜像。
+网络恢复测试原来只等 CRI socket 就绪，可能在后台探针运行时终止 daemon 并删除临时状态。改为等待 Status 公布 vm handler 后，连续三轮重启测试均通过，每轮结束时均无残留 VMM 或 virtiofsd 服务。
+
 ## 2026-12-14 外部 runc 终端与递归只读挂载
 
 在 pro6000 上使用两台隔离的 x86_64 VM，内核均为 `6.8.0-149-generic`，使用 systemd、cgroup v2 和 runc v1.5.3。

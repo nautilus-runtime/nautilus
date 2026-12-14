@@ -130,10 +130,14 @@ impl PolicyEngine {
                 .map_err(|e| Error::Cri(format!("policy write payload: {e}")))?;
             let deny_code = evaluate
                 .call(&mut store, (ptr, payload.len() as i32))
-                .map_err(|e| Error::Cri(format!("policy evaluate error (trap or fuel exhausted): {e}")))?;
+                .map_err(|e| {
+                    Error::Cri(format!(
+                        "policy evaluate error (trap or fuel exhausted): {e}"
+                    ))
+                })?;
 
             if deny_code == 0 {
-                return Ok(Verdict::Allow);
+                Ok(Verdict::Allow)
             } else {
                 let mut reason: Option<String> = None;
                 if let (Ok(rp), Ok(rl)) = (
@@ -180,9 +184,9 @@ impl PolicyEngine {
 
     /// Compile-on-demand with mtime+size based hot reload.
     async fn load_module(&self) -> Result<Module> {
-        let meta = tokio::fs::metadata(&self.path).await.map_err(|e| {
-            Error::Cri(format!("policy module {}: {e}", self.path.display()))
-        })?;
+        let meta = tokio::fs::metadata(&self.path)
+            .await
+            .map_err(|e| Error::Cri(format!("policy module {}: {e}", self.path.display())))?;
         let mtime = meta
             .modified()
             .map_err(|e| Error::Cri(format!("policy mtime: {e}")))?;
@@ -219,8 +223,7 @@ impl PolicyEngine {
         match self.evaluate(req).await {
             Ok(()) => Ok(()),
             Err(e) => {
-                let denied =
-                    matches!(&e, Error::Cri(m) if m.starts_with("denied by policy"));
+                let denied = matches!(&e, Error::Cri(m) if m.starts_with("denied by policy"));
                 if denied {
                     Err(e)
                 } else if self.fail_closed {

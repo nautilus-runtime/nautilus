@@ -45,18 +45,26 @@ impl PodManager {
             .ok_or_else(|| Error::Pod(format!("pod sandbox {id} not found")))?;
         match pod.runtime_handler.as_str() {
             "vm" => {
-                let boot = pod.vm_attempt.as_ref()
+                let boot = pod
+                    .vm_attempt
+                    .as_ref()
                     .and_then(|attempt| attempt.boot_resources.as_ref())
-                    .ok_or_else(|| Error::Experimental("VM Pod has no recorded boot capacity".into()))?;
+                    .ok_or_else(|| {
+                        Error::Experimental("VM Pod has no recorded boot capacity".into())
+                    })?;
                 if next.overhead != boot.overhead {
-                    return Err(Error::Precondition("cannot change running VM overhead".into()));
+                    return Err(Error::Precondition(
+                        "cannot change running VM overhead".into(),
+                    ));
                 }
                 if let Some(r) = &next.resources {
                     // A rollback may repeat the original unaligned Pod limit.
                     // Guest RAM itself was rounded down at boot.
-                    let memory = if boot.resources.as_ref().is_some_and(|old| {
-                        old.memory_limit_in_bytes == r.memory_limit_in_bytes
-                    }) {
+                    let memory = if boot
+                        .resources
+                        .as_ref()
+                        .is_some_and(|old| old.memory_limit_in_bytes == r.memory_limit_in_bytes)
+                    {
                         0
                     } else {
                         r.memory_limit_in_bytes
@@ -65,7 +73,11 @@ impl PodManager {
                 }
             }
             "" | "runc" => {}
-            _ => return Err(Error::Experimental("unsupported sandbox resource update".into())),
+            _ => {
+                return Err(Error::Experimental(
+                    "unsupported sandbox resource update".into(),
+                ))
+            }
         }
         if pod.status != PodStatus::Running {
             return Err(Error::Precondition(format!(
@@ -81,6 +93,10 @@ impl PodManager {
     }
 
     /// Create a new pod
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the public positional constructor for existing callers"
+    )]
     pub async fn create_pod(
         &self,
         namespace: &str,
@@ -118,7 +134,8 @@ impl PodManager {
             host_ipc,
             pidns_holder_pid,
             ..Default::default()
-        }).await
+        })
+        .await
     }
 
     pub(crate) async fn reserve_pod(&self, mut pod_state: PodState) -> Result<String> {
@@ -129,7 +146,7 @@ impl PodManager {
 
         // Save to state manager
         self.state_manager.save_pod_state(&pod_state).await?;
-        
+
         // Cache in memory
         {
             let mut pods = self.pods.write().await;
@@ -147,7 +164,8 @@ impl PodManager {
 
     /// The CRI caller keeps the same guard across network allocation and publication.
     pub(crate) async fn start_pod_locked(&self, pod_id: &str) -> Result<()> {
-        self.start_pod_with_resources_locked(pod_id, &crate::vm::resources::VmResources::default()).await
+        self.start_pod_with_resources_locked(pod_id, &crate::vm::resources::VmResources::default())
+            .await
     }
 
     pub(crate) async fn start_pod_with_resources_locked(
@@ -155,7 +173,9 @@ impl PodManager {
         pod_id: &str,
         resources: &crate::vm::resources::VmResources,
     ) -> Result<()> {
-        let mut pod_state = self.get_pod_state(pod_id).await?
+        let mut pod_state = self
+            .get_pod_state(pod_id)
+            .await?
             .ok_or_else(|| Error::Pod(format!("Pod {} not found", pod_id)))?;
 
         if pod_state.status != PodStatus::Pending {
@@ -167,7 +187,9 @@ impl PodManager {
 
         if pod_state.runtime_handler == "vm" {
             if pod_state.vm_attempt.is_some() {
-                return Err(Error::Pod("managed VM must start through its CRI network reservation".into()));
+                return Err(Error::Pod(
+                    "managed VM must start through its CRI network reservation".into(),
+                ));
             }
             let store = self.vm_store();
             let start = match &self.config.runtime.sandboxes.vm {
@@ -191,7 +213,7 @@ impl PodManager {
         pod_state.status = PodStatus::Running;
 
         self.state_manager.save_pod_state(&pod_state).await?;
-        
+
         {
             let mut pods = self.pods.write().await;
             pods.insert(pod_id.to_string(), pod_state);
@@ -212,7 +234,9 @@ impl PodManager {
         pod_id: &str,
         grace_period: Option<u64>,
     ) -> Result<()> {
-        let mut pod_state = self.get_pod_state(pod_id).await?
+        let mut pod_state = self
+            .get_pod_state(pod_id)
+            .await?
             .ok_or_else(|| Error::Pod(format!("Pod {} not found", pod_id)))?;
 
         if pod_state.vm_attempt.is_some() {
@@ -228,18 +252,33 @@ impl PodManager {
         }
 
         let mut guest_lost = false;
-        for container in self.container_manager.list_containers_in_pod(pod_id).await? {
+        for container in self
+            .container_manager
+            .list_containers_in_pod(pod_id)
+            .await?
+        {
             // Guest Start or exit can precede the host status commit. Give the
             // live guest a chance to reap every init and drain its final log.
             let result = match &container.vm {
-                Some(vm) if vm.preparing => self.container_manager.remove_container(&container.id).await,
-                Some(vm) if !vm.logs_complete => self.container_manager.stop_container(&container.id, grace_period).await,
-                None if container.status == crate::core::state::ContainerStatus::Running =>
-                    self.container_manager.stop_container(&container.id, grace_period).await,
+                Some(vm) if vm.preparing => {
+                    self.container_manager.remove_container(&container.id).await
+                }
+                Some(vm) if !vm.logs_complete => {
+                    self.container_manager
+                        .stop_container(&container.id, grace_period)
+                        .await
+                }
+                None if container.status == crate::core::state::ContainerStatus::Running => {
+                    self.container_manager
+                        .stop_container(&container.id, grace_period)
+                        .await
+                }
                 _ => continue,
             };
             if let Err(e) = result {
-                if pod_state.vm_attempt.is_none() || self.vm_store().workload_channel(pod_id).await.is_ok() {
+                if pod_state.vm_attempt.is_none()
+                    || self.vm_store().workload_channel(pod_id).await.is_ok()
+                {
                     return Err(e);
                 }
                 // The guest agent is unreachable. The owned systemd unit
@@ -254,7 +293,9 @@ impl PodManager {
                 self.container_manager.guest_pod_lost(pod_id).await?;
             }
             if pod_state.vm_attempt.is_some() {
-                crate::network::PodNet::new(self.config.clone()).teardown_vm(pod_id).await?;
+                crate::network::PodNet::new(self.config.clone())
+                    .teardown_vm(pod_id)
+                    .await?;
                 pod_state.network_namespace = None;
                 pod_state.network_ip.clear();
             }
@@ -262,7 +303,7 @@ impl PodManager {
         pod_state.status = PodStatus::Succeeded;
 
         self.state_manager.save_pod_state(&pod_state).await?;
-        
+
         {
             let mut pods = self.pods.write().await;
             pods.insert(pod_id.to_string(), pod_state);
@@ -279,28 +320,36 @@ impl PodManager {
     }
 
     pub(crate) async fn remove_pod_locked(&self, pod_id: &str) -> Result<()> {
-        let pod_state = self.get_pod_state(pod_id).await?
+        let pod_state = self
+            .get_pod_state(pod_id)
+            .await?
             .ok_or_else(|| Error::Pod(format!("Pod {} not found", pod_id)))?;
 
         if pod_state.status == PodStatus::Running {
-            return Err(Error::Pod(format!(
-                "Cannot remove running pod {}", pod_id
-            )));
+            return Err(Error::Pod(format!("Cannot remove running pod {}", pod_id)));
         }
 
-        for container in self.container_manager.list_containers_in_pod(pod_id).await? {
-            self.container_manager.remove_container(&container.id).await?;
+        for container in self
+            .container_manager
+            .list_containers_in_pod(pod_id)
+            .await?
+        {
+            self.container_manager
+                .remove_container(&container.id)
+                .await?;
         }
         if pod_state.runtime_handler == "vm" {
             self.vm_store().remove(pod_id).await?;
             if pod_state.vm_attempt.is_some() {
-                crate::network::PodNet::new(self.config.clone()).teardown_vm(pod_id).await?;
+                crate::network::PodNet::new(self.config.clone())
+                    .teardown_vm(pod_id)
+                    .await?;
             }
         }
 
         // Remove from state manager
         self.state_manager.delete_pod_state(pod_id).await?;
-        
+
         // Remove from memory cache
         {
             let mut pods = self.pods.write().await;
@@ -313,14 +362,16 @@ impl PodManager {
 
     /// Add a container to a pod
     pub async fn add_container_to_pod(&self, pod_id: &str, container_id: &str) -> Result<()> {
-        let mut pod_state = self.get_pod_state(pod_id).await?
+        let mut pod_state = self
+            .get_pod_state(pod_id)
+            .await?
             .ok_or_else(|| Error::Pod(format!("Pod {} not found", pod_id)))?;
 
         if !pod_state.containers.contains(&container_id.to_string()) {
             pod_state.containers.push(container_id.to_string());
-            
+
             self.state_manager.save_pod_state(&pod_state).await?;
-            
+
             {
                 let mut pods = self.pods.write().await;
                 pods.insert(pod_id.to_string(), pod_state);
@@ -332,13 +383,15 @@ impl PodManager {
 
     /// Remove a container from a pod
     pub async fn remove_container_from_pod(&self, pod_id: &str, container_id: &str) -> Result<()> {
-        let mut pod_state = self.get_pod_state(pod_id).await?
+        let mut pod_state = self
+            .get_pod_state(pod_id)
+            .await?
             .ok_or_else(|| Error::Pod(format!("Pod {} not found", pod_id)))?;
 
         pod_state.containers.retain(|id| id != container_id);
-        
+
         self.state_manager.save_pod_state(&pod_state).await?;
-        
+
         {
             let mut pods = self.pods.write().await;
             pods.insert(pod_id.to_string(), pod_state);
@@ -369,7 +422,13 @@ impl PodManager {
 
     /// List all pods
     pub async fn list_pods(&self) -> Result<Vec<PodState>> {
-        Ok(self.state_manager.list_pods().await?.into_iter().filter(|pod| !pod.vm_probe).collect())
+        Ok(self
+            .state_manager
+            .list_pods()
+            .await?
+            .into_iter()
+            .filter(|pod| !pod.vm_probe)
+            .collect())
     }
 
     pub(crate) fn vm_store(&self) -> crate::vm::owner::PodVmStore {

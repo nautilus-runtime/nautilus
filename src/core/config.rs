@@ -1,7 +1,7 @@
+use crate::core::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use crate::core::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -296,7 +296,6 @@ pub struct SecurityConfig {
     pub audit: bool,
 }
 
-
 impl SecurityConfig {
     /// Canonical defaults (kept in one place; Config::default and
     /// `Default for SecurityConfig` both route here).
@@ -313,13 +312,26 @@ impl SecurityConfig {
             seccomp_profile_path: String::new(),
             seccomp_profile_root: default_seccomp_profile_root(),
             default_capabilities: vec![
-                "CHOWN".to_string(), "DAC_OVERRIDE".to_string(), "FSETID".to_string(),
-                "FOWNER".to_string(), "MKNOD".to_string(), "NET_RAW".to_string(),
-                "SETGID".to_string(), "SETUID".to_string(), "SETFCAP".to_string(),
-                "SETPCAP".to_string(), "NET_BIND_SERVICE".to_string(), "SYS_CHROOT".to_string(),
-                "KILL".to_string(), "AUDIT_WRITE".to_string(),
+                "CHOWN".to_string(),
+                "DAC_OVERRIDE".to_string(),
+                "FSETID".to_string(),
+                "FOWNER".to_string(),
+                "MKNOD".to_string(),
+                "NET_RAW".to_string(),
+                "SETGID".to_string(),
+                "SETUID".to_string(),
+                "SETFCAP".to_string(),
+                "SETPCAP".to_string(),
+                "NET_BIND_SERVICE".to_string(),
+                "SYS_CHROOT".to_string(),
+                "KILL".to_string(),
+                "AUDIT_WRITE".to_string(),
             ],
-            disabled_syscalls: vec!["reboot".to_string(), "swapon".to_string(), "swapoff".to_string()],
+            disabled_syscalls: vec![
+                "reboot".to_string(),
+                "swapon".to_string(),
+                "swapoff".to_string(),
+            ],
             seccomp: false,
             policies_dir: "/etc/nautilus/security".into(),
             audit: false,
@@ -558,8 +570,9 @@ impl Config {
 
     /// Save configuration to file
     pub fn to_file<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
-        let content = toml::to_string_pretty(self)
-            .map_err(|e| crate::core::Error::Config(format!("Failed to serialize config: {}", e)))?;
+        let content = toml::to_string_pretty(self).map_err(|e| {
+            crate::core::Error::Config(format!("Failed to serialize config: {}", e))
+        })?;
         std::fs::write(path, content)?;
         Ok(())
     }
@@ -568,16 +581,23 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         // Validate runtime configuration
         if self.runtime.max_containers == 0 {
-            return Err(crate::core::Error::Config("max_containers must be greater than 0".to_string()));
+            return Err(crate::core::Error::Config(
+                "max_containers must be greater than 0".to_string(),
+            ));
         }
-        
+
         if self.runtime.worker_threads == 0 {
-            return Err(crate::core::Error::Config("worker_threads must be greater than 0".to_string()));
+            return Err(crate::core::Error::Config(
+                "worker_threads must be greater than 0".to_string(),
+            ));
         }
 
         // Validate paths exist
         if !self.runtime.runc.path.exists() {
-            return Err(crate::core::Error::Config(format!("runc binary not found at {:?}", self.runtime.runc.path)));
+            return Err(crate::core::Error::Config(format!(
+                "runc binary not found at {:?}",
+                self.runtime.runc.path
+            )));
         }
 
         // Missing CNI bins only degrade pod networking.
@@ -601,7 +621,9 @@ impl Config {
             ));
         }
         if self.storage.gc_threshold < 0.0 || self.storage.gc_threshold > 1.0 {
-            return Err(crate::core::Error::Config("gc_threshold must be between 0.0 and 1.0".to_string()));
+            return Err(crate::core::Error::Config(
+                "gc_threshold must be between 0.0 and 1.0".to_string(),
+            ));
         }
 
         // Validate CRI configuration
@@ -614,11 +636,15 @@ impl Config {
 
         // Validate limits configuration
         if self.limits.max_open_files == 0 {
-            return Err(crate::core::Error::Config("max_open_files must be greater than 0".to_string()));
+            return Err(crate::core::Error::Config(
+                "max_open_files must be greater than 0".to_string(),
+            ));
         }
 
         if self.limits.max_processes == 0 {
-            return Err(crate::core::Error::Config("max_processes must be greater than 0".to_string()));
+            return Err(crate::core::Error::Config(
+                "max_processes must be greater than 0".to_string(),
+            ));
         }
 
         Ok(())

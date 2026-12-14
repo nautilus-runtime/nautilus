@@ -1,4 +1,5 @@
 use crate::core::{Config, Error, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -6,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
 use tokio::process::Command;
-use chrono::{DateTime, Utc};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageInfo {
@@ -69,11 +69,16 @@ pub struct ImageManager {
     index_update: Arc<tokio::sync::Mutex<()>>,
 }
 
-
 /// Flatten an image ref ('/', ':' etc.) into a filesystem-safe name.
 pub(crate) fn safe_image_name(id: &str) -> String {
     id.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -93,9 +98,10 @@ impl ImageManager {
     /// Initialize the image manager
     pub async fn initialize(&self) -> Result<()> {
         // Create image store directory if it doesn't exist
-        fs::create_dir_all(&self.image_store_path).await
+        fs::create_dir_all(&self.image_store_path)
+            .await
             .map_err(|e| Error::Image(format!("Failed to create image store directory: {}", e)))?;
-        
+
         // Load existing images from disk, then collapse legacy/duplicate
         // records that share one config digest (e.g. a pre-native-pull stub
         // `busybox` next to the real `docker.io/library/busybox:latest`).
@@ -104,9 +110,12 @@ impl ImageManager {
         let update = Arc::new(self.index_update.clone().lock_owned().await);
         self.recover_pull(&update).await?;
         if removed > 0 {
-            log::info!("image store dedup removed {} stale duplicate record(s)", removed);
+            log::info!(
+                "image store dedup removed {} stale duplicate record(s)",
+                removed
+            );
         }
-        
+
         Ok(())
     }
 
@@ -166,7 +175,9 @@ impl ImageManager {
             }
             self.save_image_info(&canonical).await?;
             for dup in rest {
-                let f = self.image_store_path.join(format!("{}.json", safe_image_name(&dup.id)));
+                let f = self
+                    .image_store_path
+                    .join(format!("{}.json", safe_image_name(&dup.id)));
                 match fs::remove_file(&f).await {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     result => result?,
@@ -179,7 +190,10 @@ impl ImageManager {
                     canonical.id
                 );
             }
-            self.images.write().await.insert(canonical.id.clone(), canonical);
+            self.images
+                .write()
+                .await
+                .insert(canonical.id.clone(), canonical);
         }
         Ok(removed)
     }
@@ -206,19 +220,26 @@ impl ImageManager {
         // A failed extraction must not enter the replay journal or replace a working tag.
         let (pinned, staged) = super::pull::stage_pull(&self.config, image_ref, auth).await?;
         let pending = PendingPull {
-            image_ref: image_ref.to_owned(), requested, pinned,
+            image_ref: image_ref.to_owned(),
+            requested,
+            pinned,
             prepare_snapshot: self.config.storage.overlay.enabled,
         };
         let update = Arc::new(self.index_update.clone().lock_owned().await);
         self.recover_pull(&update).await?;
-        super::atomic_write(&self.image_store_path.join("pull.pending"), &serde_json::to_vec(&pending)?).await?;
+        super::atomic_write(
+            &self.image_store_path.join("pull.pending"),
+            &serde_json::to_vec(&pending)?,
+        )
+        .await?;
         self.finish_pull(&pending, staged, &update).await
     }
 
     async fn recover_pull(&self, update: &IndexGuard) -> Result<()> {
         match fs::read(self.image_store_path.join("pull.pending")).await {
             Ok(data) => {
-                self.finish_pull(&serde_json::from_slice(&data)?, None, update).await?;
+                self.finish_pull(&serde_json::from_slice(&data)?, None, update)
+                    .await?;
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -226,10 +247,22 @@ impl ImageManager {
         }
     }
 
-    async fn finish_pull(&self, pending: &PendingPull, staged: Option<super::snapshot::StagedTree>, update: &IndexGuard) -> Result<String> {
+    async fn finish_pull(
+        &self,
+        pending: &PendingPull,
+        staged: Option<super::snapshot::StagedTree>,
+        update: &IndexGuard,
+    ) -> Result<String> {
         let facts = super::pull::publish_cached(
-            &self.config, &pending.image_ref, &pending.requested, &pending.pinned, pending.prepare_snapshot, staged, update.clone(),
-        ).await?;
+            &self.config,
+            &pending.image_ref,
+            &pending.requested,
+            &pending.pinned,
+            pending.prepare_snapshot,
+            staged,
+            update.clone(),
+        )
+        .await?;
         let id = self.record_pull(&pending.image_ref, facts).await?;
         fs::remove_file(self.image_store_path.join("pull.pending")).await?;
         Ok(id)
@@ -243,33 +276,53 @@ impl ImageManager {
             format!("{}@{}", repo_part(image_ref), facts.manifest_digest)
         };
         let mut images = self.images.write().await;
-        let old_keys: Vec<_> = images.iter().filter(|(_, img)| img.image_id != facts.config_digest &&
-            (img.repo_tags.iter().any(|tag| same_reference(tag, image_ref)) || same_reference(&img.id, image_ref)))
-            .map(|(key, _)| key.clone()).collect();
+        let old_keys: Vec<_> = images
+            .iter()
+            .filter(|(_, img)| {
+                img.image_id != facts.config_digest
+                    && (img
+                        .repo_tags
+                        .iter()
+                        .any(|tag| same_reference(tag, image_ref))
+                        || same_reference(&img.id, image_ref))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         for key in old_keys {
             let mut old = images[&key].clone();
             old.repo_tags.retain(|tag| !same_reference(tag, image_ref));
             // Legacy records used their first tag as the persistent key.
             // Move that key too or ImageStatus will still match the old tag.
             if same_reference(&old.id, image_ref) {
-                old.id = old.repo_digests.first().or_else(|| old.repo_tags.first())
-                    .cloned().unwrap_or_else(|| old.image_id.clone());
+                old.id = old
+                    .repo_digests
+                    .first()
+                    .or_else(|| old.repo_tags.first())
+                    .cloned()
+                    .unwrap_or_else(|| old.image_id.clone());
             }
             if !old.id.is_empty() {
                 self.save_image_info(&old).await?;
             }
             if key != old.id {
-                let path = self.image_store_path.join(format!("{}.json", safe_image_name(&key)));
+                let path = self
+                    .image_store_path
+                    .join(format!("{}.json", safe_image_name(&key)));
                 match fs::remove_file(path).await {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     result => result?,
                 }
             }
             images.remove(&key);
-            if !old.id.is_empty() { images.insert(old.id.clone(), old); }
+            if !old.id.is_empty() {
+                images.insert(old.id.clone(), old);
+            }
         }
-        let mut info = images.values().find(|img| img.image_id == facts.config_digest)
-            .cloned().unwrap_or_else(|| ImageInfo {
+        let mut info = images
+            .values()
+            .find(|img| img.image_id == facts.config_digest)
+            .cloned()
+            .unwrap_or_else(|| ImageInfo {
                 id: digest_ref.clone(),
                 image_id: facts.config_digest.clone(),
                 repo_tags: Vec::new(),
@@ -277,19 +330,35 @@ impl ImageManager {
                 size: facts.size,
                 created_at: facts.created.unwrap_or_else(Utc::now),
                 config: ImageConfig {
-                    env: Vec::new(), entrypoint: Vec::new(), cmd: Vec::new(),
-                    working_dir: "/".to_owned(), user: String::new(),
-                    exposed_ports: HashMap::new(), volumes: HashMap::new(), labels: HashMap::new(),
+                    env: Vec::new(),
+                    entrypoint: Vec::new(),
+                    cmd: Vec::new(),
+                    working_dir: "/".to_owned(),
+                    user: String::new(),
+                    exposed_ports: HashMap::new(),
+                    volumes: HashMap::new(),
+                    labels: HashMap::new(),
                 },
             });
-        if !by_digest && !info.repo_tags.iter().any(|tag| same_reference(tag, image_ref)) {
+        if !by_digest
+            && !info
+                .repo_tags
+                .iter()
+                .any(|tag| same_reference(tag, image_ref))
+        {
             info.repo_tags.push(image_ref.to_owned());
         }
-        if !info.repo_digests.iter().any(|digest| same_reference(digest, &digest_ref)) {
+        if !info
+            .repo_digests
+            .iter()
+            .any(|digest| same_reference(digest, &digest_ref))
+        {
             info.repo_digests.push(digest_ref);
         }
         info.size = info.size.max(facts.size);
-        if let Some(created) = facts.created { info.created_at = created; }
+        if let Some(created) = facts.created {
+            info.created_at = created;
+        }
         info.config.user = facts.user;
         self.save_image_info(&info).await?;
         images.insert(info.id.clone(), info);
@@ -331,23 +400,23 @@ impl ImageManager {
                     img.size = sz;
                 }
                 if let Some(c) = v["created"].as_str() {
-                    if let Some(created) = chrono::DateTime::parse_from_rfc3339(c).ok() {
+                    if let Ok(created) = chrono::DateTime::parse_from_rfc3339(c) {
                         img.created_at = created.with_timezone(&Utc);
                     }
                 }
             }
         }
-        
+
         if let Some(filter_str) = filter {
             result.retain(|img| {
-                img.repo_tags.iter().any(|tag| tag.contains(filter_str)) ||
-                img.id.contains(filter_str)
+                img.repo_tags.iter().any(|tag| tag.contains(filter_str))
+                    || img.id.contains(filter_str)
             });
         }
-        
+
         // Sort by created time (newest first)
         result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        
+
         Ok(result)
     }
 
@@ -380,15 +449,30 @@ impl ImageManager {
         let Some(digest) = image.strip_prefix("sha256:") else {
             return Ok(image.to_owned());
         };
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(Error::Image(format!("invalid image config digest {image}")));
         }
         let records = self.images.read().await;
-        let pinned = records.values().filter(|r| r.image_id == image)
-            .find_map(|r| r.repo_digests.first()).cloned();
-        let legacy: Vec<_> = records.values().filter(|r| r.image_id.is_empty() || r.image_id == image)
-            .flat_map(|r| r.repo_tags.iter().chain(&r.repo_digests).chain(std::iter::once(&r.id)))
-            .cloned().collect();
+        let pinned = records
+            .values()
+            .filter(|r| r.image_id == image)
+            .find_map(|r| r.repo_digests.first())
+            .cloned();
+        let legacy: Vec<_> = records
+            .values()
+            .filter(|r| r.image_id.is_empty() || r.image_id == image)
+            .flat_map(|r| {
+                r.repo_tags
+                    .iter()
+                    .chain(&r.repo_digests)
+                    .chain(std::iter::once(&r.id))
+            })
+            .cloned()
+            .collect();
         drop(records);
         if let Some(reference) = &pinned {
             let key = super::pull::resolve_ref(&self.config, reference)?;
@@ -399,14 +483,18 @@ impl ImageManager {
         // Older stores may have only the tag's manifest file. Preserve its
         // matching bytes under the immutable name before returning that name.
         for reference in legacy {
-            if let Some(digest) = super::pull::cached_manifest_for_id(&self.config, &reference, image).await? {
+            if let Some(digest) =
+                super::pull::cached_manifest_for_id(&self.config, &reference, image).await?
+            {
                 return Ok(format!("{}@{digest}", repo_part(&reference)));
             }
         }
         if let Some(reference) = pinned {
             return Ok(reference);
         }
-        Err(Error::Image(format!("no pulled manifest for image ID {image}")))
+        Err(Error::Image(format!(
+            "no pulled manifest for image ID {image}"
+        )))
     }
 
     /// Legacy bundles can identify their immutable manifest or snapshot after
@@ -428,8 +516,11 @@ impl ImageManager {
         }
         let bundle = self.config.storage.container_dir.join(&state.id);
         if let Some(key) = super::snapshot::pinned_image_key(&bundle).await {
-            if let Some(record) = self.images.read().await.values()
-                .find(|r| !r.image_id.is_empty() && super::snapshot::image_key(&r.image_id) == key) {
+            if let Some(record) =
+                self.images.read().await.values().find(|r| {
+                    !r.image_id.is_empty() && super::snapshot::image_key(&r.image_id) == key
+                })
+            {
                 return record.image_id.clone();
             }
         }
@@ -493,11 +584,17 @@ impl ImageManager {
         // New sidecars are shared by immutable image ID. Older stores used
         // the original pull reference, which might now refer to another image.
         for key in [&image.image_id, &image.id] {
-            if key.is_empty() { continue; }
-            let path = self.image_store_path.join(format!("{}.nmeta", safe_image_name(key)));
+            if key.is_empty() {
+                continue;
+            }
+            let path = self
+                .image_store_path
+                .join(format!("{}.nmeta", safe_image_name(key)));
             if let Ok(data) = fs::read(path).await {
                 if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
-                    if image.image_id.is_empty() || value["image_id"].as_str() == Some(&*image.image_id) {
+                    if image.image_id.is_empty()
+                        || value["image_id"].as_str() == Some(&*image.image_id)
+                    {
                         return Some(value);
                     }
                 }
@@ -534,15 +631,32 @@ impl ImageManager {
             info.repo_tags.retain(|t| !same_reference(t, image_ref));
             self.save_image_info(&info).await?;
             images.insert(info.id.clone(), info);
-            log::info!("Untagged {} (record keeps {} tag(s))", image_ref, images.get(&target_key).map(|i| i.repo_tags.len()).unwrap_or(0));
+            log::info!(
+                "Untagged {} (record keeps {} tag(s))",
+                image_ref,
+                images
+                    .get(&target_key)
+                    .map(|i| i.repo_tags.len())
+                    .unwrap_or(0)
+            );
             return Ok(());
         }
-        let asked_by_digest = info.repo_digests.iter().any(|d| same_reference(d, image_ref));
+        let asked_by_digest = info
+            .repo_digests
+            .iter()
+            .any(|d| same_reference(d, image_ref));
         if asked_by_digest && info.repo_digests.len() > 1 {
             info.repo_digests.retain(|d| !same_reference(d, image_ref));
             self.save_image_info(&info).await?;
             images.insert(info.id.clone(), info);
-            log::info!("Removed digest ref {} (record keeps {} digest(s))", image_ref, images.get(&target_key).map(|i| i.repo_digests.len()).unwrap_or(0));
+            log::info!(
+                "Removed digest ref {} (record keeps {} digest(s))",
+                image_ref,
+                images
+                    .get(&target_key)
+                    .map(|i| i.repo_digests.len())
+                    .unwrap_or(0)
+            );
             return Ok(());
         }
 
@@ -555,7 +669,8 @@ impl ImageManager {
             let _guard = retire_guard;
             super::snapshot::retire(&dir, &image_id)
         })
-            .await.map_err(|e| Error::Storage(format!("retire rootfs snapshot: {e}")))??;
+        .await
+        .map_err(|e| Error::Storage(format!("retire rootfs snapshot: {e}")))??;
         // Full removal of the record.
         let f = self
             .image_store_path
@@ -573,21 +688,21 @@ impl ImageManager {
     pub async fn get_fs_info(&self) -> Result<(u64, u64)> {
         let mut total_size = 0u64;
         let mut used_size = 0u64;
-        
+
         // Get disk usage of image store
         if let Ok(metadata) = fs::metadata(&self.image_store_path).await {
             if metadata.is_dir() {
-                used_size = self.calculate_directory_size(&self.image_store_path).await?;
+                used_size = Self::calculate_directory_size(&self.image_store_path).await?;
             }
         }
-        
+
         // Get total disk space (simplified - using available space)
         let output = Command::new("df")
             .args(["-B1", self.image_store_path.to_str().unwrap_or("/")])
             .output()
             .await
             .map_err(|e| Error::Runtime(format!("Failed to get disk info: {}", e)))?;
-        
+
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             if let Some(line) = stdout.lines().nth(1) {
@@ -599,25 +714,27 @@ impl ImageManager {
                 }
             }
         }
-        
+
         Ok((total_size, used_size))
     }
-
 
     /// Load images from disk
     async fn load_images_from_disk(&self) -> Result<()> {
         if !self.image_store_path.exists() {
             return Ok(());
         }
-        
-        let mut dir = fs::read_dir(&self.image_store_path).await
+
+        let mut dir = fs::read_dir(&self.image_store_path)
+            .await
             .map_err(|e| Error::Image(format!("Failed to read image store directory: {}", e)))?;
-        
+
         let mut images = self.images.write().await;
-        
-        while let Some(entry) = dir.next_entry().await
-            .map_err(|e| Error::Image(format!("Failed to read directory entry: {}", e)))? {
-            
+
+        while let Some(entry) = dir
+            .next_entry()
+            .await
+            .map_err(|e| Error::Image(format!("Failed to read directory entry: {}", e)))?
+        {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
                 if let Ok(content) = fs::read_to_string(&path).await {
@@ -627,7 +744,7 @@ impl ImageManager {
                 }
             }
         }
-        
+
         Ok(())
     }
 
@@ -638,46 +755,60 @@ impl ImageManager {
             .join(format!("{}.json", safe_image_name(&image_info.id)));
         let content = serde_json::to_string_pretty(image_info)
             .map_err(|e| Error::Image(format!("Failed to serialize image info: {}", e)))?;
-        
-        super::atomic_write(&image_file, content.as_bytes()).await
+
+        super::atomic_write(&image_file, content.as_bytes())
+            .await
             .map_err(|e| Error::Image(format!("Failed to write image info: {}", e)))?;
-        
+
         Ok(())
     }
 
     /// Calculate directory size recursively
-    fn calculate_directory_size<'a>(&'a self, dir: &'a Path) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+    fn calculate_directory_size<'a>(
+        dir: &'a Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
         Box::pin(async move {
             let mut total_size = 0u64;
-            let mut dir_reader = fs::read_dir(dir).await
+            let mut dir_reader = fs::read_dir(dir)
+                .await
                 .map_err(|e| Error::Image(format!("Failed to read directory: {}", e)))?;
-            
-            while let Some(entry) = dir_reader.next_entry().await
-                .map_err(|e| Error::Image(format!("Failed to read directory entry: {}", e)))? {
-                
-                let metadata = entry.metadata().await
+
+            while let Some(entry) = dir_reader
+                .next_entry()
+                .await
+                .map_err(|e| Error::Image(format!("Failed to read directory entry: {}", e)))?
+            {
+                let metadata = entry
+                    .metadata()
+                    .await
                     .map_err(|e| Error::Image(format!("Failed to get metadata: {}", e)))?;
-                
+
                 if metadata.is_file() {
                     total_size += metadata.len();
                 } else if metadata.is_dir() {
-                    total_size += self.calculate_directory_size(&entry.path()).await?;
+                    total_size += Self::calculate_directory_size(&entry.path()).await?;
                 }
             }
-            
+
             Ok(total_size)
         })
     }
 }
 
 fn same_reference(left: &str, right: &str) -> bool {
-    left == right || match (left.parse::<oci_distribution::Reference>(), right.parse::<oci_distribution::Reference>()) {
-        (Ok(a), Ok(b)) if a.digest().is_some() && b.digest().is_some() => {
-            a.registry() == b.registry() && a.repository() == b.repository() && a.digest() == b.digest()
+    left == right
+        || match (
+            left.parse::<oci_distribution::Reference>(),
+            right.parse::<oci_distribution::Reference>(),
+        ) {
+            (Ok(a), Ok(b)) if a.digest().is_some() && b.digest().is_some() => {
+                a.registry() == b.registry()
+                    && a.repository() == b.repository()
+                    && a.digest() == b.digest()
+            }
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
         }
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }
 
 /// Repo part of a reference: everything before `@digest`, and without the
@@ -698,15 +829,18 @@ fn repo_part(image_ref: &str) -> &str {
 /// without the `sha256:` prefix, full or >=4-hex prefix). A bare name (no
 /// tag, no digest) also tries the implicit `:latest` form, matching how
 /// clients normalize before pulling but not before querying.
-fn locate_image<'a>(
-    images: &'a HashMap<String, ImageInfo>,
-    image_ref: &str,
-) -> Option<&'a str> {
+fn locate_image<'a>(images: &'a HashMap<String, ImageInfo>, image_ref: &str) -> Option<&'a str> {
     for (key, image) in images {
         // Legacy untagged stubs had only an id. A removed tag or digest
         // must otherwise stay removed, even when it once named the record.
-        if (image.repo_tags.is_empty() && image.repo_digests.is_empty() && same_reference(key, image_ref))
-            || image.repo_tags.iter().chain(&image.repo_digests).any(|r| same_reference(r, image_ref))
+        if (image.repo_tags.is_empty()
+            && image.repo_digests.is_empty()
+            && same_reference(key, image_ref))
+            || image
+                .repo_tags
+                .iter()
+                .chain(&image.repo_digests)
+                .any(|r| same_reference(r, image_ref))
         {
             return Some(key);
         }
@@ -718,8 +852,7 @@ fn locate_image<'a>(
     if hex.len() >= 4 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
         let mut best: Option<&String> = None;
         for (k, i) in images.iter() {
-            if i
-                .image_id
+            if i.image_id
                 .strip_prefix("sha256:")
                 .filter(|id| id.starts_with(hex))
                 .is_some()
@@ -769,7 +902,9 @@ mod tests {
         let second = store.record_pull(stable, facts('b')).await.unwrap();
 
         let meta = serde_json::json!({"image_id": first, "size": 456});
-        let path = dir.path().join(format!("{}.nmeta", safe_image_name(&first)));
+        let path = dir
+            .path()
+            .join(format!("{}.nmeta", safe_image_name(&first)));
         std::fs::write(path, meta.to_string()).unwrap();
         let restarted = ImageManager::new(config);
         restarted.initialize().await.unwrap();
@@ -782,9 +917,23 @@ mod tests {
         assert_eq!(original.size, 456);
         assert_eq!(latest.size, 123);
         let old_digest = format!("example.test/project@{first}");
-        assert_eq!(restarted.get_image_status(&old_digest).await.unwrap().unwrap().image_id, first);
-        assert_eq!(restarted.workload_reference(&first).await.unwrap(), old_digest);
-        assert!(restarted.workload_reference(&format!("sha256:{}", "0".repeat(64))).await.is_err());
+        assert_eq!(
+            restarted
+                .get_image_status(&old_digest)
+                .await
+                .unwrap()
+                .unwrap()
+                .image_id,
+            first
+        );
+        assert_eq!(
+            restarted.workload_reference(&first).await.unwrap(),
+            old_digest
+        );
+        assert!(restarted
+            .workload_reference(&format!("sha256:{}", "0".repeat(64)))
+            .await
+            .is_err());
     }
     #[tokio::test]
     async fn concurrent_removals_succeed_after_the_first_unlink() {
@@ -796,7 +945,10 @@ mod tests {
         store.initialize().await.unwrap();
         let tag = "example.test/project:temporary";
         store.record_pull(tag, facts('a')).await.unwrap();
-        let (first, second) = tokio::join!(store.remove_image(tag, false), store.remove_image(tag, false));
+        let (first, second) = tokio::join!(
+            store.remove_image(tag, false),
+            store.remove_image(tag, false)
+        );
         first.unwrap();
         second.unwrap();
         assert!(store.get_image_status(tag).await.unwrap().is_none());
@@ -829,10 +981,17 @@ mod tests {
         fs::write(file, data.to_string()).await.unwrap();
         let resolved = store.workload_reference(&id).await.unwrap();
         assert_eq!(resolved, format!("example.test/project@{pinned}"));
-        fs::remove_file(super::super::pull::manifest_cache_path(&config, &tag.parse().unwrap())).await.unwrap();
+        fs::remove_file(super::super::pull::manifest_cache_path(
+            &config,
+            &tag.parse().unwrap(),
+        ))
+        .await
+        .unwrap();
         let bundle = dir.path().join("bundle");
         fs::create_dir_all(bundle.join("rootfs")).await.unwrap();
-        let workload = super::super::pull::prepare_bundle(&config, &resolved, &bundle, false).await.unwrap();
+        let workload = super::super::pull::prepare_bundle(&config, &resolved, &bundle, false)
+            .await
+            .unwrap();
         assert_eq!(workload.image_id, id);
         assert!(store.workload_reference(&pinned).await.is_err());
     }
@@ -847,7 +1006,10 @@ mod tests {
         let config = Arc::new(config);
         let store = ImageManager::new(config.clone());
         store.initialize().await.unwrap();
-        store.record_pull("busybox:latest", facts('a')).await.unwrap();
+        store
+            .record_pull("busybox:latest", facts('a'))
+            .await
+            .unwrap();
         store.record_pull("busybox:v1", facts('a')).await.unwrap();
         let next = facts('b');
         let requested: Reference = "busybox".parse().unwrap();
@@ -859,25 +1021,46 @@ mod tests {
         fs::write(path, data.to_string()).await.unwrap();
         let intent = serde_json::json!({"image_ref":"busybox", "requested":requested.whole(), "pinned":pinned.whole()});
         let marker = dir.path().join("pull.pending");
-        fs::write(&marker, serde_json::to_vec(&intent).unwrap()).await.unwrap();
+        fs::write(&marker, serde_json::to_vec(&intent).unwrap())
+            .await
+            .unwrap();
         // Simulate interruption after the tag cache changed but before the
         // image index was updated. Restart must finish this without network.
         let tagged = super::super::pull::manifest_cache_path(&config, &requested);
-        super::super::atomic_write(&tagged, data.to_string().as_bytes()).await.unwrap();
+        super::super::atomic_write(&tagged, data.to_string().as_bytes())
+            .await
+            .unwrap();
         let restarted = ImageManager::new(config);
         restarted.initialize().await.unwrap();
-        for tag in ["busybox", "busybox:latest", "docker.io/library/busybox:latest"] {
+        for tag in [
+            "busybox",
+            "busybox:latest",
+            "docker.io/library/busybox:latest",
+        ] {
             let image = restarted.get_image_status(tag).await.unwrap().unwrap();
             assert_eq!(image.image_id, next.config_digest);
         }
-        assert_eq!(restarted.get_image_status("busybox:v1").await.unwrap().unwrap().image_id, facts('a').config_digest);
+        assert_eq!(
+            restarted
+                .get_image_status("busybox:v1")
+                .await
+                .unwrap()
+                .unwrap()
+                .image_id,
+            facts('a').config_digest
+        );
         assert!(!marker.exists());
     }
 
     #[tokio::test]
     #[ignore = "requires CAP_SYS_ADMIN and OverlayFS"]
     async fn pull_publishes_once_and_failed_unpack_leaves_index_retryable() {
-        use oci_distribution::{config::ConfigFile, manifest::{OciDescriptor, OciImageManifest}, secrets::RegistryAuth, Reference};
+        use oci_distribution::{
+            config::ConfigFile,
+            manifest::{OciDescriptor, OciImageManifest},
+            secrets::RegistryAuth,
+            Reference,
+        };
         use std::os::unix::fs::MetadataExt;
 
         let temp = tempfile::tempdir().unwrap();
@@ -902,30 +1085,52 @@ mod tests {
         };
         manifest.layers = vec![layer];
         let cached = serde_json::json!({"manifest":manifest, "config":ConfigFile::default(), "manifest_digest":facts.manifest_digest});
-        fs::write(super::super::pull::manifest_cache_path(&cfg, &reference), cached.to_string()).await.unwrap();
+        fs::write(
+            super::super::pull::manifest_cache_path(&cfg, &reference),
+            cached.to_string(),
+        )
+        .await
+        .unwrap();
         let layers = cfg.storage.image_dir.join("layers");
         fs::create_dir_all(&layers).await.unwrap();
         let blob = layers.join(format!("{}.blob", digest.replace(':', "-")));
         fs::write(&blob, b"not a tar archive").await.unwrap();
-        assert!(manager.pull_image(&image, RegistryAuth::Anonymous, None).await.is_err());
+        assert!(manager
+            .pull_image(&image, RegistryAuth::Anonymous, None)
+            .await
+            .is_err());
         assert!(manager.get_image_status(&image).await.unwrap().is_none());
         assert!(!cfg.storage.image_dir.join("pull.pending").exists());
 
         // Repair the fixture and retry. A second pull and the first create reuse the same tree.
         fs::write(&blob, [0; 1024]).await.unwrap();
-        let id = manager.pull_image(&image, RegistryAuth::Anonymous, None).await.unwrap();
+        let id = manager
+            .pull_image(&image, RegistryAuth::Anonymous, None)
+            .await
+            .unwrap();
         let key = super::super::snapshot::key(&id, facts.manifest_digest.as_bytes());
         let tree = cfg.storage.container_dir.join(".snapshots-v1").join(key);
         let inode = std::fs::metadata(tree.join("pin")).unwrap().ino();
         assert!(tree.join("root").is_dir());
-        manager.pull_image(&image, RegistryAuth::Anonymous, None).await.unwrap();
+        manager
+            .pull_image(&image, RegistryAuth::Anonymous, None)
+            .await
+            .unwrap();
         let bundle = cfg.storage.container_dir.join("worker");
         fs::create_dir_all(bundle.join("rootfs")).await.unwrap();
-        super::super::pull::prepare_bundle(&cfg, &image, &bundle, true).await.unwrap();
-        assert_eq!(std::fs::metadata(bundle.join("snapshot.v1")).unwrap().ino(), inode);
+        super::super::pull::prepare_bundle(&cfg, &image, &bundle, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(bundle.join("snapshot.v1")).unwrap().ino(),
+            inode
+        );
         manager.remove_image(&image, false).await.unwrap();
         assert!(tree.join("retired").exists());
-        manager.pull_image(&image, RegistryAuth::Anonymous, None).await.unwrap();
+        manager
+            .pull_image(&image, RegistryAuth::Anonymous, None)
+            .await
+            .unwrap();
         super::super::snapshot::remove(&bundle).unwrap();
         assert_eq!(std::fs::metadata(tree.join("pin")).unwrap().ino(), inode);
         assert!(!tree.join("retired").exists());
@@ -934,13 +1139,29 @@ mod tests {
 
         // A crash after the journal write can lose the unpublished staging directory.
         let intent = PendingPull {
-            image_ref: image.clone(), requested: image.clone(), pinned: image.clone(), prepare_snapshot: true,
+            image_ref: image.clone(),
+            requested: image.clone(),
+            pinned: image.clone(),
+            prepare_snapshot: true,
         };
-        fs::write(cfg.storage.image_dir.join("pull.pending"), serde_json::to_vec(&intent).unwrap()).await.unwrap();
+        fs::write(
+            cfg.storage.image_dir.join("pull.pending"),
+            serde_json::to_vec(&intent).unwrap(),
+        )
+        .await
+        .unwrap();
         let restarted = ImageManager::new(cfg);
         restarted.initialize().await.unwrap();
         assert!(tree.join("root").is_dir());
-        assert_eq!(restarted.get_image_status(&image).await.unwrap().unwrap().image_id, id);
+        assert_eq!(
+            restarted
+                .get_image_status(&image)
+                .await
+                .unwrap()
+                .unwrap()
+                .image_id,
+            id
+        );
     }
 
     #[tokio::test]
@@ -962,5 +1183,4 @@ mod tests {
         assert!(store.get_image_status(&first_ref).await.unwrap().is_none());
         assert!(store.get_image_status(&second_ref).await.unwrap().is_some());
     }
-
 }

@@ -8,22 +8,19 @@
 //! The socket is root-owned by default; run under sudo / a group with access.
 
 use clap::{Parser, Subcommand};
-use nautilus::proto::runtime::v1::{
-    AttachRequest,
-    image_service_client::ImageServiceClient,
-    runtime_service_client::RuntimeServiceClient,
-    ContainerConfig, ContainerMetadata, ContainerState, ContainerStatsRequest,
-    ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
-    CreateContainerResponse, ExecSyncRequest, ImageSpec, ImageStatusRequest, KeyValue,
-    LinuxContainerConfig, LinuxContainerResources, LinuxContainerSecurityContext,
-    LinuxPodSandboxConfig, LinuxSandboxSecurityContext, ListContainerStatsRequest,
-    ListContainersRequest, ListImagesRequest, PullImageRequest,
-    RemoveContainerRequest, RemoveImageRequest, RemovePodSandboxRequest, RunPodSandboxRequest,
-    StartContainerRequest, StatusRequest, StopContainerRequest, ImageFsInfoRequest,
-    ContainerFilter, NamespaceMode, NamespaceOption, PodSandboxConfig, PodSandboxMetadata,
-    PodSandboxStatusRequest, VersionRequest,
-};
 use hyper_util::rt::TokioIo;
+use nautilus::proto::runtime::v1::{
+    image_service_client::ImageServiceClient, runtime_service_client::RuntimeServiceClient,
+    AttachRequest, ContainerConfig, ContainerFilter, ContainerMetadata, ContainerState,
+    ContainerStatsRequest, ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
+    CreateContainerResponse, ExecSyncRequest, ImageFsInfoRequest, ImageSpec, ImageStatusRequest,
+    KeyValue, LinuxContainerConfig, LinuxContainerResources, LinuxContainerSecurityContext,
+    LinuxPodSandboxConfig, LinuxSandboxSecurityContext, ListContainerStatsRequest,
+    ListContainersRequest, ListImagesRequest, NamespaceMode, NamespaceOption, PodSandboxConfig,
+    PodSandboxMetadata, PodSandboxStatusRequest, PullImageRequest, RemoveContainerRequest,
+    RemoveImageRequest, RemovePodSandboxRequest, RunPodSandboxRequest, StartContainerRequest,
+    StatusRequest, StopContainerRequest, VersionRequest,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tokio::net::UnixStream;
@@ -81,58 +78,61 @@ enum VmCommand {
     },
 }
 
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Container name (generated when omitted)
+    #[arg(long)]
+    name: Option<String>,
+    /// Environment variables (KEY=VALUE, repeatable)
+    #[arg(short = 'e', long = "env")]
+    env: Vec<String>,
+    /// Labels (KEY=VALUE, repeatable)
+    #[arg(short = 'l', long = "label")]
+    label: Vec<String>,
+    /// Publish container port: [hostIp:]hostPort:containerPort[/proto] (repeatable)
+    #[arg(short = 'p', long = "publish")]
+    publish: Vec<String>,
+    /// Memory limit (e.g. 32m, 1g, or plain bytes)
+    #[arg(long)]
+    memory: Option<String>,
+    /// CPU limit in cores (e.g. 0.5, 1.5)
+    #[arg(long)]
+    cpus: Option<f64>,
+    /// CPUs in which to allow execution (e.g. "0", "0-2")
+    #[arg(long)]
+    cpuset_cpus: Option<String>,
+    /// Sandbox runtime handler: runc | wasi | wasm | vm
+    #[arg(long, default_value = "")]
+    runtime: String,
+    /// Override the image entrypoint
+    #[arg(long)]
+    entrypoint: Option<String>,
+    /// Working directory inside the container
+    #[arg(short = 'w', long = "workdir")]
+    workdir: Option<String>,
+    /// Start in the background and print the container ID
+    #[arg(short, long)]
+    detach: bool,
+    /// Forward local stdin to the container
+    #[arg(short = 'i', long, conflicts_with = "detach")]
+    interactive: bool,
+    /// Allocate a pseudo-terminal for the container
+    #[arg(short = 't', long, conflicts_with = "detach")]
+    tty: bool,
+    /// Remove the container and sandbox after the command exits
+    #[arg(long)]
+    rm: bool,
+    /// OCI image reference or a local WASI module path
+    image: String,
+    /// Command + arguments (overrides the image CMD; entrypoint kept unless --entrypoint)
+    #[arg(trailing_var_arg = true)]
+    command: Vec<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Run a command in a new container
-    Run {
-        /// Container name (generated when omitted)
-        #[arg(long)]
-        name: Option<String>,
-        /// Environment variables (KEY=VALUE, repeatable)
-        #[arg(short = 'e', long = "env")]
-        env: Vec<String>,
-        /// Labels (KEY=VALUE, repeatable)
-        #[arg(short = 'l', long = "label")]
-        label: Vec<String>,
-        /// Publish container port: [hostIp:]hostPort:containerPort[/proto] (repeatable)
-        #[arg(short = 'p', long = "publish")]
-        publish: Vec<String>,
-        /// Memory limit (e.g. 32m, 1g, or plain bytes)
-        #[arg(long)]
-        memory: Option<String>,
-        /// CPU limit in cores (e.g. 0.5, 1.5)
-        #[arg(long)]
-        cpus: Option<f64>,
-        /// CPUs in which to allow execution (e.g. "0", "0-2")
-        #[arg(long)]
-        cpuset_cpus: Option<String>,
-        /// Sandbox runtime handler: runc | wasi | wasm | vm
-        #[arg(long, default_value = "")]
-        runtime: String,
-        /// Override the image entrypoint
-        #[arg(long)]
-        entrypoint: Option<String>,
-        /// Working directory inside the container
-        #[arg(short = 'w', long = "workdir")]
-        workdir: Option<String>,
-        /// Start in the background and print the container ID
-        #[arg(short, long)]
-        detach: bool,
-        /// Forward local stdin to the container
-        #[arg(short = 'i', long, conflicts_with = "detach")]
-        interactive: bool,
-        /// Allocate a pseudo-terminal for the container
-        #[arg(short = 't', long, conflicts_with = "detach")]
-        tty: bool,
-        /// Remove the container and sandbox after the command exits
-        #[arg(long)]
-        rm: bool,
-        /// OCI image reference or a local WASI module path
-        image: String,
-        /// Command + arguments (overrides the image CMD; entrypoint kept unless --entrypoint)
-        #[arg(trailing_var_arg = true)]
-        command: Vec<String>,
-    },
+    Run(Box<RunArgs>),
     /// List containers (-a to include exited ones)
     Ps {
         #[arg(short = 'a', long = "all")]
@@ -199,10 +199,12 @@ enum Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let foreground = matches!(&cli.command, CliCommand::Cri(command)
-        if matches!(**command, Commands::Run { detach: false, .. }));
+        if matches!(&**command, Commands::Run(args) if !args.detach));
     if !foreground {
         // Foreground run must still reach container cleanup when stdout closes.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -262,7 +264,11 @@ async fn connect(socket: &str) -> Result<(RClient, IClient), String> {
 async fn dispatch(cli: Cli) -> Result<u8, String> {
     let command = match cli.command {
         CliCommand::Vm { command } => {
-            let VmCommand::Probe { vmm, kernel, initramfs } = command;
+            let VmCommand::Probe {
+                vmm,
+                kernel,
+                initramfs,
+            } = command;
             nautilus::vm::probe(&vmm, &kernel, &initramfs)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -279,28 +285,46 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
 
     match command {
         Commands::Exec { target, command } => return cmd_exec(&mut r, target, command).await,
-        Commands::Run {
-            name,
-            env,
-            label,
-            publish,
-            memory,
-            cpus,
-            cpuset_cpus,
-            runtime,
-            entrypoint,
-            workdir,
-            detach,
-            interactive,
-            tty,
-            rm,
-            image,
-            command,
-        } => {
+        Commands::Run(args) => {
+            let RunArgs {
+                name,
+                env,
+                label,
+                publish,
+                memory,
+                cpus,
+                cpuset_cpus,
+                runtime,
+                entrypoint,
+                workdir,
+                detach,
+                interactive,
+                tty,
+                rm,
+                image,
+                command,
+            } = *args;
             return cmd_run(
-                &mut r, &mut i, name, env, label, publish, memory, cpus, cpuset_cpus,
-                runtime, entrypoint, workdir, detach, attach::Options { stdin: interactive, tty },
-                rm, image, command,
+                &mut r,
+                &mut i,
+                name,
+                env,
+                label,
+                publish,
+                memory,
+                cpus,
+                cpuset_cpus,
+                runtime,
+                entrypoint,
+                workdir,
+                detach,
+                attach::Options {
+                    stdin: interactive,
+                    tty,
+                },
+                rm,
+                image,
+                command,
             )
             .await;
         }
@@ -314,7 +338,11 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
         Commands::Kill { targets } => cmd_lifecycle(&mut r, targets, Action::Kill).await?,
         Commands::Rm { force, targets } => cmd_rm(&mut r, targets, force).await?,
         Commands::Prune => cmd_prune(&mut r).await?,
-        Commands::Logs { follow, tail, target } => cmd_logs(&mut r, target, follow, tail).await?,
+        Commands::Logs {
+            follow,
+            tail,
+            target,
+        } => cmd_logs(&mut r, target, follow, tail).await?,
         Commands::Inspect { target } => cmd_inspect(&mut r, target).await?,
         Commands::Stats { target } => cmd_stats(&mut r, target).await?,
         Commands::Info => cmd_info(&mut r, &mut i).await?,
@@ -370,7 +398,11 @@ fn ago(nanos: i64) -> String {
 }
 
 fn plural(n: i64) -> &'static str {
-    if n == 1 { "" } else { "s" }
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
 }
 
 fn human_size(bytes: u64) -> String {
@@ -497,7 +529,11 @@ fn is_image_id_prefix(s: &str) -> bool {
 
 /// Find the unique local image whose config-digest ID starts with `prefix`.
 /// Ambiguous or missing matches produce docker-style errors.
-async fn resolve_local_id(i: &mut IClient, prefix: &str, pin: bool) -> Result<Option<String>, String> {
+async fn resolve_local_id(
+    i: &mut IClient,
+    prefix: &str,
+    pin: bool,
+) -> Result<Option<String>, String> {
     let resp = i
         .list_images(Request::new(ListImagesRequest::default()))
         .await
@@ -575,12 +611,31 @@ async fn cmd_run(
         return Err("the VM runtime does not support --publish".into());
     }
     if is_vm || auto_remove {
-        let capabilities = r.status(StatusRequest { verbose: auto_remove }).await.map_err(status)?
+        let capabilities = r
+            .status(StatusRequest {
+                verbose: auto_remove,
+            })
+            .await
+            .map_err(status)?
             .into_inner();
-        if is_vm && !capabilities.runtime_handlers.iter().any(|handler| handler.name == "vm") {
-            return Err("VM runtime is unavailable. Enable and configure the VM handler on the daemon node".into());
+        if is_vm
+            && !capabilities
+                .runtime_handlers
+                .iter()
+                .any(|handler| handler.name == "vm")
+        {
+            return Err(
+                "VM runtime is unavailable. Enable and configure the VM handler on the daemon node"
+                    .into(),
+            );
         }
-        if auto_remove && capabilities.info.get(nautilus::cri::AUTO_REMOVE_ANNOTATION).map(String::as_str) != Some("true") {
+        if auto_remove
+            && capabilities
+                .info
+                .get(nautilus::cri::AUTO_REMOVE_ANNOTATION)
+                .map(String::as_str)
+                != Some("true")
+        {
             return Err("The daemon does not support detached automatic removal. Upgrade nautilusd or omit --rm".into());
         }
     }
@@ -630,7 +685,9 @@ async fn cmd_run(
     if memory_limit.is_some_and(|limit| limit <= 0) {
         return Err("memory limit must be positive".into());
     }
-    if cpus.is_some_and(|count| !count.is_finite() || count < 0.00001 || count >= i64::MAX as f64 / 100_000.0) {
+    if cpus.is_some_and(|count| {
+        !count.is_finite() || count < 0.00001 || count >= i64::MAX as f64 / 100_000.0
+    }) {
         return Err("CPU limit must be a positive number of cores".into());
     }
     if is_vm && cpuset_cpus.as_deref().is_some_and(|cpus| !cpus.is_empty()) {
@@ -645,8 +702,10 @@ async fn cmd_run(
     };
     // OCI workloads and packaged WASI modules share the image cache.
     let mut image = image;
-    let is_local_module = is_wasi && (image.starts_with("file://") || image.starts_with('/')
-        || std::path::Path::new(&image).is_file());
+    let is_local_module = is_wasi
+        && (image.starts_with("file://")
+            || image.starts_with('/')
+            || std::path::Path::new(&image).is_file());
     if !is_local_module && matches!(runtime.as_str(), "" | "runc" | "vm" | "wasi" | "wasm") {
         if let Some(resolved) = ensure_image(i, &image, is_wasi).await? {
             image = resolved;
@@ -657,9 +716,16 @@ async fn cmd_run(
         pid: NamespaceMode::Container as i32,
         ..Default::default()
     };
-    let auto_remove_annotations: std::collections::HashMap<String, String> = auto_remove
-        .then(|| [(nautilus::cri::AUTO_REMOVE_ANNOTATION.to_string(), "true".to_string())].into_iter().collect())
-        .unwrap_or_default();
+    let auto_remove_annotations: std::collections::HashMap<String, String> = if auto_remove {
+        [(
+            nautilus::cri::AUTO_REMOVE_ANNOTATION.to_string(),
+            "true".to_string(),
+        )]
+        .into_iter()
+        .collect()
+    } else {
+        Default::default()
+    };
     // For VM workloads the sandbox receives the CPU and RAM limits at boot.
     let pod = PodSandboxConfig {
         metadata: Some(PodSandboxMetadata {
@@ -668,7 +734,9 @@ async fn cmd_run(
             namespace: "ctl".to_string(),
             attempt: 0,
         }),
-        labels: [(CTL_LABEL.to_string(), "true".to_string())].into_iter().collect(),
+        labels: [(CTL_LABEL.to_string(), "true".to_string())]
+            .into_iter()
+            .collect(),
         annotations: auto_remove_annotations.clone(),
         linux: is_vm.then(|| LinuxPodSandboxConfig {
             security_context: Some(LinuxSandboxSecurityContext {
@@ -683,14 +751,18 @@ async fn cmd_run(
     let mut interrupt = if detach {
         None
     } else {
-        Some(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .map_err(|e| e.to_string())?)
+        Some(
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|e| e.to_string())?,
+        )
     };
     // Restore the terminal and run the normal stop/remove path when the
     // foreground client also receives a signal from outside the PTY.
-    let mut terminate = attach.enabled()
+    let mut terminate = attach
+        .enabled()
         .then(|| tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()))
-        .transpose().map_err(|e| e.to_string())?;
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let pod_id = r
         .run_pod_sandbox(Request::new(RunPodSandboxRequest {
             config: Some(pod),
@@ -727,11 +799,12 @@ async fn cmd_run(
         annotations: auto_remove_annotations,
         linux: Some(LinuxContainerConfig {
             resources: Some(resources),
-            security_context: (is_vm || (!is_wasi && attach.enabled())).then(|| LinuxContainerSecurityContext {
-                namespace_options: Some(private_pid_namespace),
-                ..Default::default()
+            security_context: (is_vm || (!is_wasi && attach.enabled())).then(|| {
+                LinuxContainerSecurityContext {
+                    namespace_options: Some(private_pid_namespace),
+                    ..Default::default()
+                }
             }),
-            ..Default::default()
         }),
         ..Default::default()
     };
@@ -739,17 +812,23 @@ async fn cmd_run(
     let mut created_id = None;
     let mut started = false;
     let workload = async {
-        let response: CreateContainerResponse = r.create_container(Request::new(CreateContainerRequest {
-            pod_sandbox_id: pod_id.clone(),
-            config: Some(ctr_config),
-            sandbox_config: None,
-        })).await.map_err(status)?.into_inner();
+        let response: CreateContainerResponse = r
+            .create_container(Request::new(CreateContainerRequest {
+                pod_sandbox_id: pod_id.clone(),
+                config: Some(ctr_config),
+                sandbox_config: None,
+            }))
+            .await
+            .map_err(status)?
+            .into_inner();
         let id = response.container_id;
         if id.is_empty() {
             return Err("daemon returned an empty container id".into());
         }
         created_id = Some(id.clone());
-        let launch = r.start_container(Request::new(StartContainerRequest { container_id: id.clone() }));
+        let launch = r.start_container(Request::new(StartContainerRequest {
+            container_id: id.clone(),
+        }));
         let reply = if let Some(interrupt) = interrupt.as_mut() {
             tokio::select! {
                 biased;
@@ -794,15 +873,22 @@ async fn cmd_run(
             println!("{id}");
             Ok(0)
         }
-    }.await;
+    }
+    .await;
     if !started || (rm && !detach) {
-        let condition = if started && workload.is_ok() { Some("exited") } else { None };
+        let condition = if started && workload.is_ok() {
+            Some("exited")
+        } else {
+            None
+        };
         let cleanup = if is_wasi && attach.enabled() && condition == Some("exited") {
             // The Attach result can arrive before the managed exit is stored.
             // Retry the conditional removal so a live instance is never stopped here.
             let cleanup = async {
                 loop {
-                    if remove_implicit_workload(r, created_id.as_deref(), &pod_id, condition).await? {
+                    if remove_implicit_workload(r, created_id.as_deref(), &pod_id, condition)
+                        .await?
+                    {
                         return Ok(true);
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -810,12 +896,16 @@ async fn cmd_run(
             };
             tokio::time::timeout(std::time::Duration::from_secs(5), cleanup)
                 .await
-                .unwrap_or_else(|_| Err(format!("timed out waiting to remove WASI sandbox {pod_id}")))
+                .unwrap_or_else(|_| {
+                    Err(format!("timed out waiting to remove WASI sandbox {pod_id}"))
+                })
         } else {
             remove_implicit_workload(r, created_id.as_deref(), &pod_id, condition).await
         };
         return match (workload, cleanup) {
-            (Err(error), Err(cleanup)) => Err(format!("{error}; cleanup of sandbox {pod_id} failed: {cleanup}")),
+            (Err(error), Err(cleanup)) => Err(format!(
+                "{error}; cleanup of sandbox {pod_id} failed: {cleanup}"
+            )),
             (result, Ok(_)) => result,
             (Ok(_), Err(error)) => Err(error),
         };
@@ -852,7 +942,10 @@ async fn follow_workload(
             offset += data.len() as u64;
             if cri_log {
                 pending.extend(data);
-                let consumed = pending.iter().rposition(|byte| *byte == b'\n').map_or(0, |i| i + 1);
+                let consumed = pending
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |i| i + 1);
                 for line in pending[..consumed].split_inclusive(|byte| *byte == b'\n') {
                     write_cri_log_line(line);
                 }
@@ -889,7 +982,11 @@ fn write_cri_log_line(line: &[u8]) {
         write_stdout(line);
         return;
     }
-    let message = if tag == b"P" { message.strip_suffix(b"\n").unwrap_or(message) } else { message };
+    let message = if tag == b"P" {
+        message.strip_suffix(b"\n").unwrap_or(message)
+    } else {
+        message
+    };
     if stream == b"stderr" {
         use std::io::Write;
         let mut err = std::io::stderr().lock();
@@ -952,14 +1049,15 @@ async fn cmd_ps(r: &mut RClient, all: bool, last: usize) -> Result<(), String> {
             truncate(&name, 19),
             c.created_at,
         ));
-    }    if last > 0 && rows.len() > last {
+    }
+    if last > 0 && rows.len() > last {
         rows.sort_by(|a, b| b.5.cmp(&a.5));
         rows.truncate(last);
     }
 
     println!(
-        "{:<14} {:<30} {:<16} {:<26} {}",
-        "CONTAINER ID", "IMAGE", "STATUS", "PORTS", "NAMES"
+        "{:<14} {:<30} {:<16} {:<26} NAMES",
+        "CONTAINER ID", "IMAGE", "STATUS", "PORTS"
     );
     for row in rows {
         println!(
@@ -979,8 +1077,8 @@ async fn cmd_images(i: &mut IClient, repo: Option<String>) -> Result<(), String>
 
     // docker layout: REPOSITORY TAG IMAGE ID CREATED SIZE
     println!(
-        "{:<32} {:<12} {:<20} {:<16} {}",
-        "REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"
+        "{:<32} {:<12} {:<20} {:<16} SIZE",
+        "REPOSITORY", "TAG", "IMAGE ID", "CREATED"
     );
     let mut shown = 0usize;
     for img in &resp.images {
@@ -1030,7 +1128,6 @@ async fn cmd_images(i: &mut IClient, repo: Option<String>) -> Result<(), String>
     Ok(())
 }
 
-
 async fn cmd_pull(i: &mut IClient, image: String) -> Result<(), String> {
     eprintln!("Pulling {} ...", image);
     let reference = pull_image(i, &image).await?;
@@ -1059,7 +1156,11 @@ enum Action {
     Kill,
 }
 
-async fn cmd_lifecycle(r: &mut RClient, targets: Vec<String>, action: Action) -> Result<(), String> {
+async fn cmd_lifecycle(
+    r: &mut RClient,
+    targets: Vec<String>,
+    action: Action,
+) -> Result<(), String> {
     if targets.is_empty() {
         return Err("requires at least 1 container".into());
     }
@@ -1112,40 +1213,69 @@ async fn remove_implicit_workload(
     condition: Option<&'static str>,
 ) -> Result<bool, String> {
     if let Some(id) = id {
-        let mut request = Request::new(RemoveContainerRequest { container_id: id.to_string() });
+        let mut request = Request::new(RemoveContainerRequest {
+            container_id: id.to_string(),
+        });
         if let Some(value) = condition {
-            request.metadata_mut().insert("nautilus-remove-if", tonic::metadata::MetadataValue::from_static(value));
+            request.metadata_mut().insert(
+                "nautilus-remove-if",
+                tonic::metadata::MetadataValue::from_static(value),
+            );
         }
         match r.remove_container(request).await {
             Err(error) if error.code() == tonic::Code::NotFound => {}
-            Err(error) if condition == Some("exited") && error.code() == tonic::Code::FailedPrecondition => return Ok(false),
-            result => { result.map_err(status)?; }
+            Err(error)
+                if condition == Some("exited")
+                    && error.code() == tonic::Code::FailedPrecondition =>
+            {
+                return Ok(false)
+            }
+            result => {
+                result.map_err(status)?;
+            }
         }
     }
     if pod_id.is_empty() {
         return Ok(true);
     }
-    let request = PodSandboxStatusRequest { pod_sandbox_id: pod_id.to_string(), ..Default::default() };
+    let request = PodSandboxStatusRequest {
+        pod_sandbox_id: pod_id.to_string(),
+        ..Default::default()
+    };
     let pod = match r.pod_sandbox_status(Request::new(request)).await {
         Ok(response) => response.into_inner().status,
         Err(error) if error.code() == tonic::Code::NotFound => return Ok(true),
         Err(error) => return Err(status(error)),
     };
-    let Some(pod) = pod else { return Err(format!("missing status for sandbox {pod_id}")); };
-    if !pod.metadata.as_ref().is_some_and(|m| m.namespace == "ctl")
+    let Some(pod) = pod else {
+        return Err(format!("missing status for sandbox {pod_id}"));
+    };
+    if pod.metadata.as_ref().is_none_or(|m| m.namespace != "ctl")
         || pod.labels.get(CTL_LABEL).map(String::as_str) != Some("true")
     {
         return Ok(true);
     }
-    let remaining = r.list_containers(Request::new(ListContainersRequest {
-        filter: Some(ContainerFilter { pod_sandbox_id: pod_id.to_string(), ..Default::default() }),
-    })).await.map_err(status)?.into_inner().containers;
+    let remaining = r
+        .list_containers(Request::new(ListContainersRequest {
+            filter: Some(ContainerFilter {
+                pod_sandbox_id: pod_id.to_string(),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .map_err(status)?
+        .into_inner()
+        .containers;
     if !remaining.is_empty() {
         return Ok(true);
     }
     // The daemon repeats the ownership and emptiness checks under its create/remove lock.
-    let mut request = Request::new(RemovePodSandboxRequest { pod_sandbox_id: pod_id.to_string() });
-    request.metadata_mut().insert("nautilus-if-implicit-empty", "true".parse().unwrap());
+    let mut request = Request::new(RemovePodSandboxRequest {
+        pod_sandbox_id: pod_id.to_string(),
+    });
+    request
+        .metadata_mut()
+        .insert("nautilus-if-implicit-empty", "true".parse().unwrap());
     r.remove_pod_sandbox(request).await.map_err(status)?;
     Ok(true)
 }
@@ -1156,13 +1286,11 @@ async fn cmd_rm(r: &mut RClient, targets: Vec<String>, force: bool) -> Result<()
     }
     for t in &targets {
         let c = resolve_container(r, t).await?;
-        if c.state == ContainerState::ContainerRunning as i32 {
-            if !force {
-                return Err(format!(
-                    "cannot remove container {}: container is running; use -f",
-                    short(&c.id)
-                ));
-            }
+        if c.state == ContainerState::ContainerRunning as i32 && !force {
+            return Err(format!(
+                "cannot remove container {}: container is running; use -f",
+                short(&c.id)
+            ));
         }
         let condition = if force { None } else { Some("not-running") };
         remove_implicit_workload(r, Some(&c.id), &c.pod_sandbox_id, condition).await?;
@@ -1204,7 +1332,9 @@ async fn read_log(path: &str, offset: u64) -> Result<Vec<u8>, String> {
     if len <= offset {
         return Ok(Vec::new());
     }
-    f.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| e.to_string())?;
+    f.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
     Ok(buf)
@@ -1223,7 +1353,12 @@ async fn log_path_of(r: &mut RClient, id: &str) -> Result<String, String> {
     }
 }
 
-async fn cmd_logs(r: &mut RClient, target: String, follow: bool, tail: usize) -> Result<(), String> {
+async fn cmd_logs(
+    r: &mut RClient,
+    target: String,
+    follow: bool,
+    tail: usize,
+) -> Result<(), String> {
     let c = resolve_container(r, &target).await?;
     let path = log_path_of(r, &c.id).await?;
     let cri_log = c.image_id.starts_with("sha256:");
@@ -1231,7 +1366,11 @@ async fn cmd_logs(r: &mut RClient, target: String, follow: bool, tail: usize) ->
     if !follow {
         let data = read_log(&path, 0).await?;
         let lines: Vec<&[u8]> = data.split_inclusive(|byte| *byte == b'\n').collect();
-        let start = if tail > 0 { lines.len().saturating_sub(tail) } else { 0 };
+        let start = if tail > 0 {
+            lines.len().saturating_sub(tail)
+        } else {
+            0
+        };
         for line in &lines[start..] {
             if cri_log {
                 write_cri_log_line(line);
@@ -1247,10 +1386,7 @@ async fn cmd_logs(r: &mut RClient, target: String, follow: bool, tail: usize) ->
         let data = read_log(&path, 0).await?;
         let lines: Vec<&[u8]> = data.split_inclusive(|byte| *byte == b'\n').collect();
         let start = lines.len().saturating_sub(tail);
-        let skip: u64 = lines[..start]
-            .iter()
-            .map(|l| l.len() as u64)
-            .sum();
+        let skip: u64 = lines[..start].iter().map(|l| l.len() as u64).sum();
         skip.min(data.len() as u64)
     } else {
         0
@@ -1263,7 +1399,10 @@ async fn cmd_logs(r: &mut RClient, target: String, follow: bool, tail: usize) ->
             write_stdout(&data);
         } else if !data.is_empty() {
             pending.extend(data);
-            let consumed = pending.iter().rposition(|byte| *byte == b'\n').map_or(0, |i| i + 1);
+            let consumed = pending
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |i| i + 1);
             for line in pending[..consumed].split_inclusive(|byte| *byte == b'\n') {
                 write_cri_log_line(line);
             }
@@ -1331,7 +1470,9 @@ async fn cmd_inspect(r: &mut RClient, target: String) -> Result<(), String> {
     use nautilus::proto::runtime::v1::{PodSandboxState, PodSandboxStatusRequest};
     let c = resolve_container(r, &target).await?;
     let st = container_status(r, &c.id).await?;
-    let s = st.status.ok_or_else(|| format!("No such object: {}", target))?;
+    let s = st
+        .status
+        .ok_or_else(|| format!("No such object: {}", target))?;
 
     let pod = if c.pod_sandbox_id.is_empty() {
         None
@@ -1376,7 +1517,10 @@ async fn cmd_inspect(r: &mut RClient, target: String) -> Result<(), String> {
             "RuntimeHandler": p.runtime_handler,
         })),
     });
-    println!("{}", serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -1408,13 +1552,13 @@ async fn cmd_stats(r: &mut RClient, target: Option<String>) -> Result<(), String
                 let mem = s
                     .memory
                     .as_ref()
-                    .and_then(|m| m.working_set_bytes.clone())
+                    .and_then(|m| m.working_set_bytes)
                     .map(|v| v.value)
                     .unwrap_or(0);
                 let cpu = s
                     .cpu
                     .as_ref()
-                    .and_then(|c| c.usage_core_nano_seconds.clone())
+                    .and_then(|c| c.usage_core_nano_seconds)
                     .map(|v| v.value)
                     .unwrap_or(0);
                 let name = s
@@ -1436,13 +1580,13 @@ async fn cmd_stats(r: &mut RClient, target: Option<String>) -> Result<(), String
                 let mem = s
                     .memory
                     .as_ref()
-                    .and_then(|m| m.working_set_bytes.clone())
+                    .and_then(|m| m.working_set_bytes)
                     .map(|v| v.value)
                     .unwrap_or(0);
                 let cpu = s
                     .cpu
                     .as_ref()
-                    .and_then(|c| c.usage_core_nano_seconds.clone())
+                    .and_then(|c| c.usage_core_nano_seconds)
                     .map(|v| v.value)
                     .unwrap_or(0);
                 let (id, name) = s
@@ -1473,7 +1617,11 @@ async fn cmd_info(r: &mut RClient, i: &mut IClient) -> Result<(), String> {
         .into_inner();
     if let Some(rs) = st.status {
         for c in rs.conditions {
-            println!("{}: {}", c.r#type, if c.status { "Ready" } else { "NotReady" });
+            println!(
+                "{}: {}",
+                c.r#type,
+                if c.status { "Ready" } else { "NotReady" }
+            );
         }
         let handlers: Vec<String> = st.runtime_handlers.iter().map(|h| h.name.clone()).collect();
         println!("Handlers: {}", handlers.join(", "));

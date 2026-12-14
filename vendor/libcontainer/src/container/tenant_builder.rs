@@ -302,8 +302,29 @@ impl TenantContainerBuilder {
 
         let (pid, foreground_pty_fd) = builder_impl.create()?;
 
-        let mut notify_socket = NotifySocket::new(notify_path);
-        notify_socket.notify_container_start()?;
+        let notified = NotifySocket::new(&notify_path).notify_container_start();
+        let _ = fs::remove_file(&notify_path);
+        if let Err(err) = notified {
+            // The caller never receives this PID on a failed notification.
+            // Only the parent can cancel and reap the waiting tenant.
+            if !self.as_sibling {
+                use nix::sys::signal::{Signal, kill};
+                use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+                loop {
+                    match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Ok(WaitStatus::StillAlive) => {
+                            if kill(pid, Signal::SIGKILL).is_ok() {
+                                while matches!(waitpid(pid, None), Err(nix::errno::Errno::EINTR)) {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+            return Err(err.into());
+        }
 
         // Explicitly close the write end of the pipe here to notify the
         // `read_end` that the init process is able to move forward. Closing one

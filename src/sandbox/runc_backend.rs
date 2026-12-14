@@ -20,6 +20,7 @@ use super::ResourceLimits;
 
 pub(crate) mod checkpoint;
 mod console;
+mod executor;
 mod external;
 pub(crate) mod recursive;
 mod resize;
@@ -92,7 +93,8 @@ fn refresh_oci_resources(bundle: &Path, resources: Option<&ResourceLimits>) -> R
     set_oci_resources(&mut next, resources);
     if next != previous {
         let mut file = tempfile::NamedTempFile::new_in(bundle)?;
-        file.as_file().set_permissions(std::fs::metadata(&path)?.permissions())?;
+        file.as_file()
+            .set_permissions(std::fs::metadata(&path)?.permissions())?;
         serde_json::to_writer_pretty(file.as_file_mut(), &next)?;
         file.persist(path).map_err(|e| e.error)?;
     }
@@ -303,7 +305,10 @@ fn load_lifecycle_container(root: PathBuf) -> Result<Option<Container>> {
     let mut container = Container { state, root };
     if let Err(error) = container.refresh_status() {
         if !init_disappeared(&container, &error)? {
-            return Err(Error::Runtime(format!("refresh {}: {error}", container.root.display())));
+            return Err(Error::Runtime(format!(
+                "refresh {}: {error}",
+                container.root.display()
+            )));
         }
         container.state.pid = None;
         container.set_status(OciStatus::Stopped);
@@ -356,7 +361,8 @@ impl RuncBackend {
             &config.cgroup_path,
             &membership,
             container.state.use_systemd,
-        ).map(|path| (path, container.state.use_systemd))
+        )
+        .map(|path| (path, container.state.use_systemd))
     }
 
     /// State directory for libcontainer-managed containers.
@@ -391,20 +397,18 @@ impl RuncBackend {
             use std::os::fd::FromRawFd;
             let (r, w) = nix::unistd::pipe2(OFlag::O_CLOEXEC)
                 .map_err(|e| Error::Runtime(format!("init stdout pipe: {e}")))?;
-            (
-                unsafe { std::os::fd::OwnedFd::from_raw_fd(r) },
-                unsafe { std::os::fd::OwnedFd::from_raw_fd(w) },
-            )
+            (unsafe { std::os::fd::OwnedFd::from_raw_fd(r) }, unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(w)
+            })
         };
         let (p_err, c_err) = {
             use nix::fcntl::OFlag;
             use std::os::fd::FromRawFd;
             let (r, w) = nix::unistd::pipe2(OFlag::O_CLOEXEC)
                 .map_err(|e| Error::Runtime(format!("init stderr pipe: {e}")))?;
-            (
-                unsafe { std::os::fd::OwnedFd::from_raw_fd(r) },
-                unsafe { std::os::fd::OwnedFd::from_raw_fd(w) },
-            )
+            (unsafe { std::os::fd::OwnedFd::from_raw_fd(r) }, unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(w)
+            })
         };
         let c_out_fd = c_out;
         let c_err_fd = c_err;
@@ -426,71 +430,81 @@ impl RuncBackend {
 
         let (pid, scope_mem_events, oom_baseline, terminal) = {
             let id = id.clone();
-            tokio::task::spawn_blocking(move || crate::storage::snapshot::with_view(&bundle, || -> Result<_> {
-            let lc = |e: libcontainer::error::LibcontainerError| {
-                Error::Runtime(format!("libcontainer {id}: {e}"))
-            };
-            // Restart support: a previous (stopped) instance with this id must
-            // go before the builder creates a fresh one. A just-SIGKILLed
-            // instance can linger briefly — poll for death; a genuinely live
-            // instance (double-start) is refused.
-            use libcontainer::container::ContainerStatus as LcStatus;
-            let state_dir = root.join(&id);
-            if let Ok(mut prev) = Container::load(state_dir) {
-                let _ = prev.refresh_status();
-                for _ in 0..30 {
-                    if matches!(prev.status(), LcStatus::Stopped) {
-                        break;
+            tokio::task::spawn_blocking(move || {
+                crate::storage::snapshot::with_view(&bundle, || -> Result<_> {
+                    let lc = |e: libcontainer::error::LibcontainerError| {
+                        Error::Runtime(format!("libcontainer {id}: {e}"))
+                    };
+                    // Restart support: a previous (stopped) instance with this id must
+                    // go before the builder creates a fresh one. A just-SIGKILLed
+                    // instance can linger briefly — poll for death; a genuinely live
+                    // instance (double-start) is refused.
+                    use libcontainer::container::ContainerStatus as LcStatus;
+                    let state_dir = root.join(&id);
+                    if let Ok(mut prev) = Container::load(state_dir) {
+                        let _ = prev.refresh_status();
+                        for _ in 0..30 {
+                            if matches!(prev.status(), LcStatus::Stopped) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            let _ = prev.refresh_status();
+                        }
+                        match prev.status() {
+                            LcStatus::Stopped => {
+                                prev.delete(true).map_err(|e| {
+                                    Error::Runtime(format!("libcontainer {id}: stale delete: {e}"))
+                                })?;
+                            }
+                            _ => {
+                                return Err(Error::Runtime(format!(
+                                    "libcontainer {id}: previous instance still alive"
+                                )));
+                            }
+                        }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    let _ = prev.refresh_status();
-                }
-                match prev.status() {
-                    LcStatus::Stopped => {
-                        prev.delete(true).map_err(|e| {
-                            Error::Runtime(format!("libcontainer {id}: stale delete: {e}"))
-                        })?;
+
+                    refresh_oci_resources(&bundle, resources.as_ref())?;
+                    let mut builder = ContainerBuilder::new(id.clone(), SyscallType::Linux)
+                        .with_executor(executor::ChildExecutor)
+                        .with_root_path(&root)
+                        .map_err(|e| Error::Runtime(format!("libcontainer {id}: root path: {e}")))?
+                        .with_stdout(c_out_fd)
+                        .with_stderr(c_err_fd);
+                    if let Some(fd) = c_in_fd {
+                        builder = builder.with_stdin(fd);
                     }
-                    _ => {
+                    let init = builder
+                        .as_init(bundle.clone())
+                        .with_detach(!tty)
+                        .with_systemd(systemd);
+                    // The child inherits tracing after stdio redirection, even
+                    // before the parent calls start(). Keep its log streams clean.
+                    let (mut container, terminal) =
+                        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                            init.build()
+                        })
+                        .map_err(|e| Error::Runtime(format!("libcontainer {id}: create: {e}")))?;
+                    if tty && terminal.is_none() {
+                        container.delete(true).map_err(lc)?;
                         return Err(Error::Runtime(format!(
-                            "libcontainer {id}: previous instance still alive"
+                            "libcontainer {id}: missing init PTY"
                         )));
                     }
-                }
-            }
-
-            refresh_oci_resources(&bundle, resources.as_ref())?;
-            let mut builder = ContainerBuilder::new(id.clone(), SyscallType::Linux)
-                .with_root_path(&root)
-                .map_err(|e| Error::Runtime(format!("libcontainer {id}: root path: {e}")))?
-                .with_stdout(c_out_fd)
-                .with_stderr(c_err_fd);
-            if let Some(fd) = c_in_fd {
-                builder = builder.with_stdin(fd);
-            }
-            let (mut container, terminal) = builder
-                .as_init(bundle.clone())
-                .with_detach(!tty)
-                .with_systemd(systemd)
-                .build()
-                .map_err(|e| Error::Runtime(format!("libcontainer {id}: create: {e}")))?;
-            if tty && terminal.is_none() {
-                container.delete(true).map_err(lc)?;
-                return Err(Error::Runtime(format!("libcontainer {id}: missing init PTY")));
-            }
-            // The created init is already in its cgroup, but cannot execute user
-            // code until start(). Capture its own path and the parent counter now.
-            let pid = container.pid().map(|p| p.as_raw() as u32).unwrap_or(0);
-            let (scope, baseline) = oom_sources(pid);
-            container.start().map_err(|e| {
-                Error::Runtime(format!("libcontainer {id}: start: {e}"))
-            })?;
-            container.refresh_status().map_err(lc)?;
-            // AppArmor is applied by libcontainer's init process from the spec
-            // profile before the workload execve; no host-side
-            // attr write needed here.
-            Ok((pid, scope, baseline, terminal))
-            }))
+                    // The created init is already in its cgroup, but cannot execute user
+                    // code until start(). Capture its own path and the parent counter now.
+                    let pid = container.pid().map(|p| p.as_raw() as u32).unwrap_or(0);
+                    let (scope, baseline) = oom_sources(pid);
+                    container
+                        .start()
+                        .map_err(|e| Error::Runtime(format!("libcontainer {id}: start: {e}")))?;
+                    container.refresh_status().map_err(lc)?;
+                    // AppArmor is applied by libcontainer's init process from the spec
+                    // profile before the workload execve; no host-side
+                    // attr write needed here.
+                    Ok((pid, scope, baseline, terminal))
+                })
+            })
             .await
             .map_err(|e| Error::Runtime(format!("libcontainer worker join failed: {e}")))?
         }?;
@@ -551,7 +565,11 @@ impl RuncBackend {
             use std::io::Read;
 
             let mut pipe = &*pipe;
-            let output = if stream == "stdout" { &io.stdout } else { &io.stderr };
+            let output = if stream == "stdout" {
+                &io.stdout
+            } else {
+                &io.stderr
+            };
             let mut buf = [0u8; 8192];
             let mut pending: Vec<u8> = Vec::new();
             loop {
@@ -619,7 +637,8 @@ impl RuncBackend {
                     cmd.arg("--all");
                 }
                 cmd.args([id, sig]);
-                self.run_capture(cmd, &format!("runc kill {id} {sig}")).await?;
+                self.run_capture(cmd, &format!("runc kill {id} {sig}"))
+                    .await?;
             }
             return Ok(true);
         }
@@ -636,16 +655,23 @@ impl RuncBackend {
                 let sig = Signal::try_from(if name == "KILL" { "SIGKILL" } else { "SIGTERM" })
                     .map_err(|e| Error::Runtime(format!("signal {name}: {e:?}")))?;
                 if let Err(error) = container.kill(sig, name == "KILL") {
-                    if matches!(error, LibcontainerError::IncorrectStatus(OciStatus::Stopped))
-                        || init_disappeared(&container, &error)?
+                    if matches!(
+                        error,
+                        LibcontainerError::IncorrectStatus(OciStatus::Stopped)
+                    ) || init_disappeared(&container, &error)?
                     {
                         return Ok(false);
                     }
-                    return Err(Error::Runtime(format!("kill {}: {error}", container.root.display())));
+                    return Err(Error::Runtime(format!(
+                        "kill {}: {error}",
+                        container.root.display()
+                    )));
                 }
             }
             Ok(true)
-        }).await.map_err(|e| Error::Runtime(format!("libcontainer worker: {e}")))?
+        })
+        .await
+        .map_err(|e| Error::Runtime(format!("libcontainer worker: {e}")))?
     }
 
     pub(crate) async fn has_stopped(&self, id: &str) -> Result<bool> {
@@ -684,16 +710,22 @@ impl RuncBackend {
             };
             if let Err(error) = container.delete(true) {
                 if !init_disappeared(&container, &error)? {
-                    return Err(Error::Runtime(format!("delete {}: {error}", container.root.display())));
+                    return Err(Error::Runtime(format!(
+                        "delete {}: {error}",
+                        container.root.display()
+                    )));
                 }
                 // delete also refreshes internally. Its first step raced with
                 // exit, so it still needs to release cgroups and the state dir.
                 container.state.pid = None;
-                container.delete(true)
-                    .map_err(|e| Error::Runtime(format!("delete {}: {e}", container.root.display())))?;
+                container.delete(true).map_err(|e| {
+                    Error::Runtime(format!("delete {}: {e}", container.root.display()))
+                })?;
             }
             Ok(())
-        }).await.map_err(|e| Error::Runtime(format!("libcontainer worker: {e}")))?
+        })
+        .await
+        .map_err(|e| Error::Runtime(format!("libcontainer worker: {e}")))?
     }
 
     fn run_runc_lifecycle(
@@ -750,7 +782,6 @@ impl RuncBackend {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-
     /// Write a minimal but valid OCI runtime spec (config.json).
     ///
     /// The workload is exec'd directly; output capture happens through stdio
@@ -785,9 +816,7 @@ impl RuncBackend {
         // through stdio pipes in start_libcontainer; AppArmor is applied by
         // libcontainer's init process from the spec profile.
         if args.is_empty() {
-            return Err(Error::Runtime(
-                "image has no command to exec".to_string(),
-            ));
+            return Err(Error::Runtime("image has no command to exec".to_string()));
         }
         let proc_args: Vec<String> = args.clone();
 
@@ -862,8 +891,10 @@ impl RuncBackend {
         let image_root = pathrs::Root::open(&rootfs)?;
         let (uid, gid) = crate::storage::user::resolve(&image_root, image_user, security)?;
         {
-            let mut hosts = String::from("127.0.0.1	localhost
-");
+            let mut hosts = String::from(
+                "127.0.0.1	localhost
+",
+            );
             if let Some(hn) = hostname {
                 hosts.push_str(&format!(
                     "::1	localhost ip6-localhost ip6-loopback
@@ -1037,14 +1068,15 @@ impl RuncBackend {
                 "rslave" | "rshared" => options.push(v.propagation.clone()),
                 _ => options.push("rprivate".to_string()),
             }
-            spec["mounts"].as_array_mut().ok_or_else(|| {
-                Error::Runtime("spec mounts not an array".to_string())
-            })?.push(serde_json::json!({
-                "destination": v.container_path,
-                "type": "bind",
-                "source": v.host_path.to_string_lossy(),
-                "options": options
-            }));
+            spec["mounts"]
+                .as_array_mut()
+                .ok_or_else(|| Error::Runtime("spec mounts not an array".to_string()))?
+                .push(serde_json::json!({
+                    "destination": v.container_path,
+                    "type": "bind",
+                    "source": v.host_path.to_string_lossy(),
+                    "options": options
+                }));
         }
 
         if !self.config.runtime.runc.systemd_cgroup && !cgroup_parent.is_empty() {
@@ -1080,16 +1112,28 @@ impl RuncBackend {
             set_oci_resources(&mut spec, r);
         }
 
-        std::fs::write(bundle.join("config.json"), serde_json::to_vec_pretty(&spec)?)
-            .map_err(|e| Error::Runtime(format!("write config.json: {e}")))?;
+        std::fs::write(
+            bundle.join("config.json"),
+            serde_json::to_vec_pretty(&spec)?,
+        )
+        .map_err(|e| Error::Runtime(format!("write config.json: {e}")))?;
         Ok(super::ProcessUser { uid, gid, groups })
     }
 }
 
+type ExecIdentity = (
+    Option<u32>,
+    Option<u32>,
+    Vec<u32>,
+    Option<String>,
+    Option<bool>,
+);
+
 type OomBaseline = (PathBuf, u64);
 
 fn oom_sources(pid: u32) -> (Option<PathBuf>, Option<OomBaseline>) {
-    let scope = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
+    let scope = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
         .and_then(|text| cgroup_v2_member(&text))
         .map(|dir| dir.join("memory.events"));
     let baseline = scope.as_deref().and_then(|file| {
@@ -1105,7 +1149,10 @@ fn watch_oom(id: &str, scope_mem_events: Option<PathBuf>, oom_baseline: Option<O
     // whose scopes are removed before the watcher can observe their exit.
     let oom_id = id.to_owned();
     if let Some(baseline) = oom_baseline {
-        oom_baselines().lock().unwrap().insert(id.to_owned(), baseline);
+        oom_baselines()
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), baseline);
     }
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
@@ -1132,8 +1179,9 @@ fn watch_oom(id: &str, scope_mem_events: Option<PathBuf>, oom_baseline: Option<O
 /// container's own `memory.events` while the scope still exists. The reaper
 /// consults both when a workload dies with 137.
 fn oom_baselines() -> &'static std::sync::Mutex<std::collections::HashMap<String, (PathBuf, u64)>> {
-    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, u64)>>> =
-        std::sync::OnceLock::new();
+    static M: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (PathBuf, u64)>>,
+    > = std::sync::OnceLock::new();
     M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1226,14 +1274,15 @@ const DEFAULT_CAPS: [&str; 14] = [
     "CAP_AUDIT_WRITE",
 ];
 
-
 impl RuncBackend {
     /// Shared body of prepare(), split so failure cleanup can wrap it.
     async fn prepare_inner(&self, bundle: &Path, spec: &WorkloadSpec) -> Result<PreparedImage> {
         // A bidirectional host mount needs the daemon's original shared
         // propagation topology. Preserve it with the ordinary OCI bundle.
         let overlay = !spec.volumes.iter().any(|v| v.propagation == "rshared");
-        let w = crate::storage::pull::prepare_bundle(&self.config, &spec.image_ref, bundle, overlay).await?;
+        let w =
+            crate::storage::pull::prepare_bundle(&self.config, &spec.image_ref, bundle, overlay)
+                .await?;
         let (entrypoint, cmd, img_env, workdir) = (w.entrypoint, w.cmd, w.env, w.working_dir);
         // docker/k8s-compatible argv merge:
         //   explicit entrypoint  → [entrypoint…, args…]
@@ -1275,31 +1324,38 @@ impl RuncBackend {
         let bundle = bundle.to_owned();
         let id = spec.id.clone();
         let image = spec.image_ref.clone();
-        let user = tokio::task::spawn_blocking(move || crate::storage::snapshot::with_view(&bundle, || {
-        backend.write_spec(
-            &spec.id,
-            &bundle,
-            &spec.cgroup_parent,
-            merged_args,
-            full_env,
-            &workdir,
-            &w.user,
-            spec.strict_groups,
-            &spec.volumes,
-            spec.hostname.as_deref(),
-            &spec.dns_servers,
-            &spec.dns_searches,
-            &spec.dns_options,
-            spec.resources.as_ref(),
-            spec.network_ns.as_deref(),
-            spec.ipc_ns.as_deref(),
-            spec.pid_ns.as_deref(),
-            spec.security.as_ref(),
-            spec.tty,
-        )
-        })).await.map_err(|e| Error::Runtime(format!("prepare rootfs view: {e}")))??;
+        let user = tokio::task::spawn_blocking(move || {
+            crate::storage::snapshot::with_view(&bundle, || {
+                backend.write_spec(
+                    &spec.id,
+                    &bundle,
+                    &spec.cgroup_parent,
+                    merged_args,
+                    full_env,
+                    &workdir,
+                    &w.user,
+                    spec.strict_groups,
+                    &spec.volumes,
+                    spec.hostname.as_deref(),
+                    &spec.dns_servers,
+                    &spec.dns_searches,
+                    &spec.dns_options,
+                    spec.resources.as_ref(),
+                    spec.network_ns.as_deref(),
+                    spec.ipc_ns.as_deref(),
+                    spec.pid_ns.as_deref(),
+                    spec.security.as_ref(),
+                    spec.tty,
+                )
+            })
+        })
+        .await
+        .map_err(|e| Error::Runtime(format!("prepare rootfs view: {e}")))??;
         tracing::info!(container_id = %id, image = %image, "runc bundle prepared");
-        Ok(PreparedImage { image_id: w.image_id, user: Some(user) })
+        Ok(PreparedImage {
+            image_id: w.image_id,
+            user: Some(user),
+        })
     }
 }
 
@@ -1323,10 +1379,15 @@ impl SandboxBackend for RuncBackend {
             fs::create_dir(bundle.join("rootfs")).await?;
             fs::create_dir_all(&spec.output_dir).await?;
             self.prepare_inner(&bundle, spec).await
-        }.await;
+        }
+        .await;
         if result.is_err() {
             self.remove_bundle(bundle).await?;
-            let internal = self.config.storage.container_dir.join(format!("{}-out", spec.id));
+            let internal = self
+                .config
+                .storage
+                .container_dir
+                .join(format!("{}-out", spec.id));
             if spec.output_dir == internal && fs::try_exists(&internal).await? {
                 fs::remove_dir_all(internal).await?;
             }
@@ -1335,8 +1396,15 @@ impl SandboxBackend for RuncBackend {
     }
 
     async fn start(&self, spec: &WorkloadSpec) -> Result<StartOutcome> {
-        if self.bundle_dir(&spec.id).join("restore-required").try_exists()? && self.driver() != Driver::Exec {
-            return Err(Error::Precondition("restored workloads require the original runc driver".into()));
+        if self
+            .bundle_dir(&spec.id)
+            .join("restore-required")
+            .try_exists()?
+            && self.driver() != Driver::Exec
+        {
+            return Err(Error::Precondition(
+                "restored workloads require the original runc driver".into(),
+            ));
         }
         match self.driver() {
             Driver::Libcontainer => self.start_libcontainer(spec).await,
@@ -1351,9 +1419,13 @@ impl SandboxBackend for RuncBackend {
             return Ok(None);
         }
         if self.send_stop_signal(id, "KILL").await?
-            && !self.wait_stopped(id, std::time::Duration::from_secs(5)).await?
+            && !self
+                .wait_stopped(id, std::time::Duration::from_secs(5))
+                .await?
         {
-            return Err(Error::Runtime(format!("container {id} still running after SIGKILL")));
+            return Err(Error::Runtime(format!(
+                "container {id} still running after SIGKILL"
+            )));
         }
         Ok(None)
     }
@@ -1361,8 +1433,10 @@ impl SandboxBackend for RuncBackend {
     async fn remove(&self, id: &str) -> Result<()> {
         let bundle = self.bundle_dir(id);
         let lock_path = bundle.clone();
-        let guard = tokio::task::spawn_blocking(move || crate::storage::snapshot::view_lock(&lock_path))
-            .await.map_err(|e| Error::Runtime(format!("lock rootfs: {e}")))??;
+        let guard =
+            tokio::task::spawn_blocking(move || crate::storage::snapshot::view_lock(&lock_path))
+                .await
+                .map_err(|e| Error::Runtime(format!("lock rootfs: {e}")))??;
         match self.driver() {
             Driver::Libcontainer => self.remove_libcontainer(id).await,
             Driver::Exec => self.remove_exec(id).await,
@@ -1370,7 +1444,9 @@ impl SandboxBackend for RuncBackend {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             crate::storage::snapshot::remove_locked(&bundle)
-        }).await.map_err(|e| Error::Runtime(format!("remove rootfs: {e}")))?
+        })
+        .await
+        .map_err(|e| Error::Runtime(format!("remove rootfs: {e}")))?
     }
 
     async fn exec_sync(
@@ -1381,13 +1457,7 @@ impl SandboxBackend for RuncBackend {
         cwd: Option<&str>,
         timeout: Option<std::time::Duration>,
     ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-        match self.driver() {
-            Driver::Libcontainer => {
-                self.exec_sync_libcontainer(id, args, env, cwd, timeout)
-                    .await
-            }
-            Driver::Exec => self.exec_sync_exec(id, args, env, cwd, timeout).await,
-        }
+        self.exec_sync_native(id, args, env, cwd, timeout).await
     }
 
     async fn exec_stream(
@@ -1398,8 +1468,8 @@ impl SandboxBackend for RuncBackend {
         cwd: Option<&str>,
         terminal: Option<tokio::sync::mpsc::Receiver<(u16, u16)>>,
     ) -> Result<crate::sandbox::ExecStreams> {
-        if let (Driver::Exec, Some(sizes)) = (self.driver(), terminal) {
-            return Ok(self.external_terminal(id, args, env, cwd, sizes));
+        if let Some(sizes) = terminal {
+            return Ok(self.exec_terminal(id, args, env, cwd, sizes));
         }
         self.exec_stream_native(id, args, env, cwd).await
     }
@@ -1409,10 +1479,7 @@ impl RuncBackend {
     /// Read the container's exec identity from its bundle config.json:
     /// uid/gid, supplementary groups, AppArmor profile and noNewPrivileges.
     /// Unset values when the state/bundle is unreadable.
-    fn container_identity(
-        root: &std::path::Path,
-        id: &str,
-    ) -> (Option<u32>, Option<u32>, Vec<u32>, Option<String>, Option<bool>) {
+    fn container_identity(root: &std::path::Path, id: &str) -> ExecIdentity {
         let bundle = std::fs::read_to_string(root.join(id).join("state.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1459,181 +1526,64 @@ impl RuncBackend {
             .unwrap_or((None, None, Vec::new(), None, None))
     }
 
-    /// libcontainer-native exec: joins the container namespaces via the
-    /// tenant builder and captures stdout/stderr through pipes.
-    async fn exec_sync_libcontainer(
+    // A terminal tenant uses the foreground PTY supplied by libcontainer.
+    // Use the same process identity and cgroup as pipe and synchronous exec.
+    fn launch_libcontainer_exec(
         &self,
-        container_id: &str,
+        id: &str,
         args: &[String],
         env: &[(String, String)],
         cwd: Option<&str>,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-        use libcontainer::container::builder::ContainerBuilder;
-
+        pipes: Option<[std::os::fd::OwnedFd; 3]>,
+    ) -> Result<(u32, Option<std::os::fd::OwnedFd>)> {
         let root = self.lc_root();
-        let id = container_id.to_string();
-        let cmd_args = args.to_vec();
-        let env_map: std::collections::HashMap<String, String> =
-            env.iter().cloned().collect();
-        let cwd_p = cwd.map(str::to_string);
-
-        tokio::task::spawn_blocking(move || -> Result<(i32, Vec<u8>, Vec<u8>)> {
-            let deadline = timeout.map(|d| std::time::Instant::now() + d);
-            // Capture through temp files: pipes share the daemon's inherited
-            // stdio, and libcontainer intermediate-process tracing can leak
-            // into the streamed output. Regular files isolate cleanly and are
-            // unreadable to the tenant, unlike /dev/null-swapped fds.
-            let out_path = std::env::temp_dir().join(format!("nau-exec-{id}.out"));
-            let err_path = std::env::temp_dir().join(format!("nau-exec-{id}.err"));
-            let out_file = std::fs::File::create(&out_path)
-                .map_err(|e| Error::Runtime(format!("exec out file: {e}")))?;
-            let err_file = std::fs::File::create(&err_path)
-                .map_err(|e| Error::Runtime(format!("exec err file: {e}")))?;
-            let out_owned = std::os::fd::OwnedFd::from(out_file);
-            let err_owned = std::os::fd::OwnedFd::from(err_file);
-
-            // Inherit the container's user identity from its config.json so
-            // exec runs as the same uid/gid as the container process (CRI
-            // exec must honor the container's security context).
-            // The OCI spec lives in the container bundle (state.json.bundle);
-            // libcontainer's own state dir holds only state.json. Resolve the
-            // bundle and read process.user so exec runs as the container uid.
-            let (init_uid, init_gid, init_gids, init_apparmor, init_nnp) =
-                Self::container_identity(&root, &id);
-            eprintln!(
-                "EXEC-IDENT id={id} uid={:?} gid={:?} apparmor={:?} nnp={:?}",
-                init_uid, init_gid, init_apparmor, init_nnp
-            );
-            let mut tenant = ContainerBuilder::new(id.clone(), SyscallType::Linux)
-                .with_root_path(&root)
-                .map_err(|e| Error::Runtime(format!("libcontainer {id}: root: {e}")))?
-                .with_stdout(out_owned)
-                .with_stderr(err_owned)
-                .as_tenant()
-                .with_sub_cgroup(exec_sub_cgroup(&root, &id)?)
-                .with_container_args(cmd_args)
-                .with_env(env_map);
-            if let Some(u) = init_uid {
-                tenant = tenant.with_user(Some(u));
+        let env_map = env.iter().cloned().collect();
+        let (init_uid, init_gid, init_gids, init_apparmor, init_nnp) =
+            Self::container_identity(&root, id);
+        let mut builder = ContainerBuilder::new(id.to_owned(), SyscallType::Linux)
+            .with_executor(executor::ChildExecutor)
+            .with_root_path(&root)
+            .map_err(|e| Error::Runtime(format!("libcontainer {id}: root: {e}")))?;
+        let tty = pipes.is_none();
+        if let Some([stdin, stdout, stderr]) = pipes {
+            builder = builder
+                .with_stdin(stdin)
+                .with_stdout(stdout)
+                .with_stderr(stderr);
+        }
+        let mut tenant = builder
+            .as_tenant()
+            .with_tty(tty)
+            .with_detach(!tty)
+            .with_sub_cgroup(exec_sub_cgroup(&root, id)?)
+            .with_container_args(args.to_vec())
+            .with_env(env_map);
+        if let Some(u) = init_uid {
+            tenant = tenant.with_user(Some(u));
+        }
+        if let Some(g) = init_gid {
+            tenant = tenant.with_group(Some(g));
+        }
+        if !init_gids.is_empty() {
+            tenant = tenant.with_additional_gids(init_gids);
+        }
+        if let Some(a) = &init_apparmor {
+            if !a.is_empty() && a != "unconfined" {
+                tenant = tenant.with_apparmor(Some(a.clone()));
             }
-            if let Some(g) = init_gid {
-                tenant = tenant.with_group(Some(g));
-            }
-            if !init_gids.is_empty() {
-                tenant = tenant.with_additional_gids(init_gids);
-            }
-            if let Some(a) = &init_apparmor {
-                if !a.is_empty() && a != "unconfined" {
-                    eprintln!("EXEC-APPARMOR-PROBE applying profile {a:?}");
-                    tenant = tenant.with_apparmor(Some(a.clone()));
-                }
-            }
-            if matches!(init_nnp, Some(true)) {
-                tenant = tenant.with_no_new_privs(true);
-            }
-            if let Some(c) = &cwd_p {
-                tenant = tenant.with_cwd(Some(std::path::PathBuf::from(c)));
-            }
-            let (pid, _pty) = tenant
-                .build()
+        }
+        if matches!(init_nnp, Some(true)) {
+            tenant = tenant.with_no_new_privs(true);
+        }
+        if let Some(c) = cwd {
+            tenant = tenant.with_cwd(Some(std::path::PathBuf::from(c)));
+        }
+        // Suppress builder tracing here so the forked child cannot write
+        // daemon diagnostics into the tenant's stdout or PTY.
+        let (pid, terminal) =
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || tenant.build())
                 .map_err(|e| Error::Runtime(format!("libcontainer exec {id}: {e}")))?;
-
-            // Raw libc waitpid: libcontainer's Pid belongs to a different
-            // nix version than ours. With a CRI timeout, poll without
-            // blocking and SIGKILL at the deadline — dropping the future
-            // would otherwise leak the sleep-style workload in the
-            // container (cri-tools verifies the process is gone).
-            let mut st: i32 = 0;
-            let raw_pid = pid.as_raw();
-            let timed_out = loop {
-                let r = unsafe { libc::waitpid(raw_pid, &mut st, libc::WNOHANG) };
-                if r < 0 {
-                    return Err(Error::Runtime(format!(
-                        "exec waitpid: {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                if r == raw_pid {
-                    break false; // reaped
-                }
-                if deadline
-                    .map(|d| std::time::Instant::now() >= d)
-                    .unwrap_or(false)
-                {
-                    unsafe { libc::kill(raw_pid, libc::SIGKILL) };
-                    let _ = unsafe { libc::waitpid(raw_pid, &mut st, 0) };
-                    break true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            };
-            if timed_out {
-                let _ = std::fs::remove_file(&out_path);
-                let _ = std::fs::remove_file(&err_path);
-                return Err(Error::Runtime("exec sync timed out".to_string()));
-            }
-            let code = if libc::WIFEXITED(st) {
-                (libc::WEXITSTATUS(st)) as i32
-            } else if libc::WIFSIGNALED(st) {
-                128 + (libc::WTERMSIG(st)) as i32
-            } else {
-                -1
-            };
-            let out_raw = std::fs::read(&out_path)
-                .map_err(|e| Error::Runtime(format!("exec read out: {e}")))?;
-            let err_raw = std::fs::read(&err_path)
-                .map_err(|e| Error::Runtime(format!("exec read err: {e}")))?;
-            let _ = std::fs::remove_file(&out_path);
-            let _ = std::fs::remove_file(&err_path);
-            // The libcontainer intermediate process inherits our process
-            // logger and can interleave tracing lines (timestamped) into the
-            // captured streams; strip them so CRI exec output stays clean.
-            fn strip_log(bytes: Vec<u8>) -> Vec<u8> {
-                let Ok(text) = String::from_utf8(bytes.clone()) else { return bytes };
-                let lines: Vec<&str> = text.lines().collect();
-                let is_log_line = |l: &str| {
-                    // Timestamped tracing line, possibly ANSI-wrapped:
-                    //   ESC[2m2026-08-26T... or 2026-08-26T...
-                    let raw = l.trim_start_matches('\u{1b}').trim_start_matches("[2m");
-                    let t = raw.trim_start();
-                    let b = t.as_bytes();
-                    b.len() >= 20
-                        && b[0..4].iter().all(|c| c.is_ascii_digit())
-                        && b.get(4) == Some(&b'-')
-                        && b.get(7) == Some(&b'-')
-                        && b.get(10) == Some(&b'T')
-                };
-                let mut saw_log_line = false;
-                let filtered: Vec<&str> = lines
-                    .iter()
-                    .filter(|l| {
-                        let m = is_log_line(l);
-                        if m {
-                            saw_log_line = true;
-                        }
-                        !m
-                    })
-                    .copied()
-                    .collect();
-                if !saw_log_line {
-                    // Nothing looked like a tracing line; pass through untouched.
-                    return bytes;
-                }
-                if filtered.is_empty() {
-                    // Pure log noise: the command itself produced no output.
-                    return Vec::new();
-                }
-                let mut out = filtered.join("\n");
-                // Preserve a trailing newline the command emitted.
-                if text.ends_with('\n') && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.into_bytes()
-            }
-            Ok((code, strip_log(out_raw), strip_log(err_raw)))
-        })
-        .await
-        .map_err(|e| Error::Runtime(format!("exec worker: {e}")))?
+        Ok((pid.as_raw() as u32, terminal))
     }
 
     /// Both drivers hand an actual tenant PID and the same pipes to the
@@ -1750,48 +1700,23 @@ impl RuncBackend {
             let spawn = (|| -> std::result::Result<u32, Error> {
                 if backend.driver() == Driver::Exec {
                     return backend.launch_external_exec(
-                        &id, &cmd_args, &env, cwd_p.as_deref(),
-                        [c_in_fd.into(), c_out_fd.into(), c_err_fd.into()], None,
+                        &id,
+                        &cmd_args,
+                        &env,
+                        cwd_p.as_deref(),
+                        [c_in_fd.into(), c_out_fd.into(), c_err_fd.into()],
+                        None,
                     );
                 }
-                let root = backend.lc_root();
-                let env_map = env.into_iter().collect();
-                let (init_uid, init_gid, init_gids, init_apparmor, init_nnp) =
-                    Self::container_identity(&root, &id);
-                let mut tenant = ContainerBuilder::new(id.clone(), SyscallType::Linux)
-                    .with_root_path(&root)
-                    .map_err(|e| Error::Runtime(format!("libcontainer {id}: root: {e}")))?
-                    .with_stdin(c_in_fd)
-                    .with_stdout(c_out_fd)
-                    .with_stderr(c_err_fd)
-                    .as_tenant()
-                    .with_sub_cgroup(exec_sub_cgroup(&root, &id)?)
-                    .with_container_args(cmd_args)
-                    .with_env(env_map);
-                if let Some(u) = init_uid {
-                    tenant = tenant.with_user(Some(u));
-                }
-                if let Some(g) = init_gid {
-                    tenant = tenant.with_group(Some(g));
-                }
-                if !init_gids.is_empty() {
-                    tenant = tenant.with_additional_gids(init_gids);
-                }
-                if let Some(a) = &init_apparmor {
-                    if !a.is_empty() && a != "unconfined" {
-                        tenant = tenant.with_apparmor(Some(a.clone()));
-                    }
-                }
-                if matches!(init_nnp, Some(true)) {
-                    tenant = tenant.with_no_new_privs(true);
-                }
-                if let Some(c) = &cwd_p {
-                    tenant = tenant.with_cwd(Some(std::path::PathBuf::from(c)));
-                }
-                let (pid, _pty) = tenant
-                    .build()
-                    .map_err(|e| Error::Runtime(format!("libcontainer exec {id}: {e}")))?;
-                Ok(pid.as_raw() as u32)
+                backend
+                    .launch_libcontainer_exec(
+                        &id,
+                        &cmd_args,
+                        &env,
+                        cwd_p.as_deref(),
+                        Some([c_in_fd, c_out_fd, c_err_fd]),
+                    )
+                    .map(|(pid, _)| pid)
             })();
             let outcome = spawn.and_then(|pid| {
                 pid_writer.store(pid, std::sync::atomic::Ordering::Release);
@@ -1817,10 +1742,15 @@ impl RuncBackend {
 
         // A prepared bundle can outlive the daemon or a runtime upgrade.
         // Never allow a replacement runc to silently ignore rro.
-        if spec.volumes.iter().any(|v| v.recursive_read_only && v.image.is_none())
+        if spec
+            .volumes
+            .iter()
+            .any(|v| v.recursive_read_only && v.image.is_none())
             && !recursive::external_supported(&self.config.runtime.runc.path).await
         {
-            return Err(Error::Precondition("runc does not support recursive read-only mounts".into()));
+            return Err(Error::Precondition(
+                "runc does not support recursive read-only mounts".into(),
+            ));
         }
         // Inherit pipes, not host log files. CRIU reconnects external pipe
         // descriptors to the new CRI logger on restore.
@@ -1868,8 +1798,12 @@ impl RuncBackend {
                     Ok(master) => master.map(Arc::new),
                     Err(e) => {
                         backend.run_runc_lifecycle(
-                            &bundle, &["delete", "--force", &id], "runc delete",
-                            Stdio::null(), Stdio::null(), Stdio::null(),
+                            &bundle,
+                            &["delete", "--force", &id],
+                            "runc delete",
+                            Stdio::null(),
+                            Stdio::null(),
+                            Stdio::null(),
                         )?;
                         let _ = external::wait_tenant(pid, || true);
                         return Err(e);
@@ -1878,8 +1812,12 @@ impl RuncBackend {
                 let (scope, baseline) = oom_sources(pid);
                 if !restore {
                     backend.run_runc_lifecycle(
-                        &bundle, &["start", &id], "runc start",
-                        Stdio::null(), Stdio::null(), Stdio::null(),
+                        &bundle,
+                        &["start", &id],
+                        "runc start",
+                        Stdio::null(),
+                        Stdio::null(),
+                        Stdio::null(),
                     )?;
                 }
                 Ok((pid, scope, baseline, terminal))
@@ -1889,7 +1827,11 @@ impl RuncBackend {
         .map_err(|e| Error::Runtime(format!("runc view worker: {e}")))??;
 
         watch_oom(&spec.id, scope, baseline);
-        let input = if spec.open_stdin && tty { terminal.clone() } else { input };
+        let input = if spec.open_stdin && tty {
+            terminal.clone()
+        } else {
+            input
+        };
         let io = Arc::new(InitIo::new(pid, input, terminal.clone(), spec.stdin_once));
         let log = spec.output_dir.join(&spec.log_relpath);
         if let Some(master) = terminal {
@@ -1909,7 +1851,8 @@ impl RuncBackend {
 
     async fn remove_bundle(&self, bundle: PathBuf) -> Result<()> {
         tokio::task::spawn_blocking(move || crate::storage::snapshot::remove(&bundle))
-            .await.map_err(|e| Error::Runtime(format!("remove rootfs: {e}")))?
+            .await
+            .map_err(|e| Error::Runtime(format!("remove rootfs: {e}")))?
     }
 
     async fn remove_exec(&self, id: &str) -> Result<()> {
@@ -1921,7 +1864,8 @@ impl RuncBackend {
         let backend = self.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || backend.reap_external_orphans(&id))
-            .await.map_err(|e| Error::Runtime(format!("runc cleanup worker: {e}")))?
+            .await
+            .map_err(|e| Error::Runtime(format!("runc cleanup worker: {e}")))?
     }
 }
 
@@ -1932,10 +1876,27 @@ mod stop_tests {
     use std::time::Duration;
 
     #[test]
+    fn notify_sockets_handle_long_paths_without_changing_cwd() {
+        use libcontainer::notify_socket::{NotifyListener, NotifySocket};
+        let cwd = std::env::current_dir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d".repeat(120));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("notify.sock");
+        assert!(NotifySocket::new(&path).notify_container_start().is_err());
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        let listener = NotifyListener::new(&path).unwrap();
+        assert!(NotifyListener::new(&path).is_err());
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        NotifySocket::new(&path).notify_container_start().unwrap();
+        listener.wait_for_container_start().unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+    }
+
+    #[test]
     fn external_systemd_stats_select_the_whole_owned_scope_only() {
-        let group = |membership: &str| {
-            owned_cgroup_v2("app", Path::new(":runc:app"), membership, true)
-        };
+        let group =
+            |membership: &str| owned_cgroup_v2("app", Path::new(":runc:app"), membership, true);
         assert_eq!(
             group("0::/system.slice/runc-app.scope/worker"),
             Some(PathBuf::from("/sys/fs/cgroup/system.slice/runc-app.scope"))
@@ -1974,7 +1935,8 @@ mod stop_tests {
     #[test]
     fn exit_race_checks_the_recorded_init_and_preserves_other_errors() {
         let mut container = Container::default();
-        let proc_error = LibcontainerError::Procfs(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        let proc_error =
+            LibcontainerError::Procfs(std::io::Error::from(std::io::ErrorKind::NotFound).into());
         container.set_pid(std::process::id() as i32);
         assert!(!init_disappeared(&container, &proc_error).unwrap());
         container.set_pid(i32::MAX);
@@ -1982,7 +1944,9 @@ mod stop_tests {
         assert!(!init_disappeared(&container, &LibcontainerError::NoDirectory).unwrap());
 
         let tmp = tempfile::tempdir().unwrap();
-        assert!(load_lifecycle_container(tmp.path().join("removed")).unwrap().is_none());
+        assert!(load_lifecycle_container(tmp.path().join("removed"))
+            .unwrap()
+            .is_none());
         std::fs::write(tmp.path().join("state.json"), b"bad json").unwrap();
         assert!(load_lifecycle_container(tmp.path().into()).is_err());
     }
@@ -2180,7 +2144,14 @@ mod stop_tests {
         let root = tmp.path().join("test");
         std::fs::create_dir(&root).unwrap();
         let mut init = std::process::Command::new("true").spawn().unwrap();
-        let container = Container::new("test", OciStatus::Running, Some(init.id() as i32), tmp.path(), &root).unwrap();
+        let container = Container::new(
+            "test",
+            OciStatus::Running,
+            Some(init.id() as i32),
+            tmp.path(),
+            &root,
+        )
+        .unwrap();
         container.save().unwrap();
         init.wait().unwrap();
 
@@ -2204,7 +2175,9 @@ mod stop_tests {
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let runner = tmp.path().join("runc");
-            std::fs::write(&runner, r#"#!/bin/sh
+            std::fs::write(
+                &runner,
+                r#"#!/bin/sh
 cd "${0%/*}"
 case "$1" in
     state) printf '{"status":"%s"}\n' "$(cat state)" ;;
@@ -2212,7 +2185,9 @@ case "$1" in
           echo "$signal" >> signals
           if [ "$signal" = KILL ] || [ -e handles-term ]; then echo stopped > state; fi ;;
 esac
-"#).unwrap();
+"#,
+            )
+            .unwrap();
             std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(tmp.path().join("state"), "running").unwrap();
             if handles_term {
@@ -2221,8 +2196,14 @@ esac
             let mut config = Config::default();
             config.runtime.runc.path = runner;
             config.runtime.runc.driver = "exec".into();
-            RuncBackend::new(Arc::new(config)).stop("id", grace).await.unwrap();
-            assert_eq!(std::fs::read_to_string(tmp.path().join("signals")).unwrap(), expected);
+            RuncBackend::new(Arc::new(config))
+                .stop("id", grace)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(tmp.path().join("signals")).unwrap(),
+                expected
+            );
         }
     }
 }

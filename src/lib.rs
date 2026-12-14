@@ -1,11 +1,11 @@
 pub mod core;
 pub mod cri;
+pub mod network;
 pub mod policy;
+pub mod proto;
 pub mod runtime;
 pub mod sandbox;
 pub mod storage;
-pub mod network;
-pub mod proto;
 pub mod vm;
 
 // Re-export commonly used types
@@ -18,4 +18,3 @@ pub use sandbox::{SandboxBackend, SandboxKind, SandboxRegistry};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RUNTIME_NAME: &str = "nautilus";
 pub const RUNTIME_API_VERSION: &str = "v1";
-

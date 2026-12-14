@@ -5,19 +5,19 @@ mod mounts;
 mod stats;
 
 use super::list_stream::{batches, ListStream};
-use crate::cri::version;
-use crate::core::{Config, StateManager};
-use crate::runtime::{ContainerManager, PodManager};
-use crate::network::PodNet;
 use crate::core::state::{
     ContainerEventKind, ContainerState as StoredContainer, ContainerStatus, PodResources, PodState,
     PodStatus,
 };
+use crate::core::{Config, StateManager};
+use crate::cri::version;
+use crate::network::PodNet;
+use crate::runtime::{ContainerManager, PodManager};
 use crate::sandbox::SandboxRegistry;
 
+use crate::proto::runtime;
 use crate::proto::runtime::v1::runtime_service_server::RuntimeService;
 use crate::proto::runtime::v1::*;
-use crate::proto::runtime;
 use futures::{Stream, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -65,9 +65,7 @@ fn cri_propagation_to_oci(p: i32) -> String {
 fn oci_propagation_to_cri(oci: &str) -> i32 {
     match oci {
         "rslave" => crate::proto::runtime::v1::MountPropagation::PropagationHostToContainer as i32,
-        "rshared" => {
-            crate::proto::runtime::v1::MountPropagation::PropagationBidirectional as i32
-        }
+        "rshared" => crate::proto::runtime::v1::MountPropagation::PropagationBidirectional as i32,
         _ => crate::proto::runtime::v1::MountPropagation::PropagationPrivate as i32,
     }
 }
@@ -180,7 +178,10 @@ fn container_status(c: StoredContainer, image_id: String) -> runtime::v1::Contai
                     unified.insert("memory.swap.max".into(), "0".into());
                 }
                 if let Some(group) = r.native_oom_group {
-                    unified.insert("memory.oom.group".into(), if group { "1" } else { "0" }.into());
+                    unified.insert(
+                        "memory.oom.group".into(),
+                        if group { "1" } else { "0" }.into(),
+                    );
                 }
                 runtime::v1::ContainerResources {
                     linux: Some(runtime::v1::LinuxContainerResources {
@@ -188,9 +189,18 @@ fn container_status(c: StoredContainer, image_id: String) -> runtime::v1::Contai
                         cpu_quota: r.cpu_quota,
                         cpu_shares: r.cpu_shares,
                         memory_limit_in_bytes: r.memory_limit_in_bytes,
-                        oom_score_adj: if c.sandbox_kind == "vm" { r.oom_score_adj as i64 } else { 0 },
-                        hugepage_limits: r.guest_no_hugepages.iter()
-                            .map(|size| HugepageLimit { page_size: size.clone(), limit: 0 })
+                        oom_score_adj: if c.sandbox_kind == "vm" {
+                            r.oom_score_adj as i64
+                        } else {
+                            0
+                        },
+                        hugepage_limits: r
+                            .guest_no_hugepages
+                            .iter()
+                            .map(|size| HugepageLimit {
+                                page_size: size.clone(),
+                                limit: 0,
+                            })
                             .collect(),
                         unified,
                         ..Default::default()
@@ -221,7 +231,9 @@ fn matches_sandbox_state(filter: Option<&PodSandboxStateValue>, status: &PodStat
 }
 
 // Never silently substitute host credentials for an explicit user namespace.
-fn validate_user_namespace(options: Option<&NamespaceOption>) -> Result<(), (tonic::Code, &'static str)> {
+fn validate_user_namespace(
+    options: Option<&NamespaceOption>,
+) -> Result<(), (tonic::Code, &'static str)> {
     let Some(user) = options.and_then(|ns| ns.userns_options.as_ref()) else {
         return Ok(());
     };
@@ -231,44 +243,89 @@ fn validate_user_namespace(options: Option<&NamespaceOption>) -> Result<(), (ton
             tonic::Code::Unimplemented,
             "Pod user namespaces require shared ID mappings and idmapped mounts",
         )),
-        _ => Err((tonic::Code::InvalidArgument, "invalid user namespace mode or mappings")),
+        _ => Err((
+            tonic::Code::InvalidArgument,
+            "invalid user namespace mode or mappings",
+        )),
     }
 }
 
-fn validate_vm_pod(config: &PodSandboxConfig, host: &Config) -> Result<(), (tonic::Code, &'static str)> {
-    use crate::proto::runtime::v1::{NamespaceMode, LinuxSandboxSecurityContext};
-    if host.runtime.sandboxes.vm.as_ref().and_then(|vm| vm.virtiofsd.as_ref()).is_none() {
-        return Err((tonic::Code::FailedPrecondition, "VM workloads require a guest and virtiofsd configuration"));
+fn validate_vm_pod(
+    config: &PodSandboxConfig,
+    host: &Config,
+) -> Result<(), (tonic::Code, &'static str)> {
+    use crate::proto::runtime::v1::{LinuxSandboxSecurityContext, NamespaceMode};
+    if host
+        .runtime
+        .sandboxes
+        .vm
+        .as_ref()
+        .and_then(|vm| vm.virtiofsd.as_ref())
+        .is_none()
+    {
+        return Err((
+            tonic::Code::FailedPrecondition,
+            "VM workloads require a guest and virtiofsd configuration",
+        ));
     }
     if config.windows.is_some() || !config.port_mappings.is_empty() {
-        return Err((tonic::Code::Unimplemented, "VM supports Linux Pods without host port mappings"));
+        return Err((
+            tonic::Code::Unimplemented,
+            "VM supports Linux Pods without host port mappings",
+        ));
     }
-    if config.hostname.len() > 64 || !config.hostname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+    if config.hostname.len() > 64
+        || !config
+            .hostname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
         return Err((tonic::Code::InvalidArgument, "invalid guest hostname"));
     }
-    let linux = config.linux.as_ref().ok_or((tonic::Code::Unimplemented, "VM requires Linux Pod namespaces"))?;
+    let linux = config.linux.as_ref().ok_or((
+        tonic::Code::Unimplemented,
+        "VM requires Linux Pod namespaces",
+    ))?;
     if !linux.sysctls.is_empty() {
         return Err((tonic::Code::Unimplemented, "VM Pod sysctls are unsupported"));
     }
     let mut security = linux.security_context.clone().unwrap_or_default();
     let ns = security.namespace_options.take().unwrap_or_default();
-    if ns.network != NamespaceMode::Pod as i32 || ns.ipc != NamespaceMode::Pod as i32
-        || ns.pid != NamespaceMode::Container as i32 || !ns.target_id.is_empty() || ns.userns_options.as_ref().is_some_and(|user|
-            user.mode != NamespaceMode::Node as i32 || !user.uids.is_empty() || !user.gids.is_empty()) {
+    if ns.network != NamespaceMode::Pod as i32
+        || ns.ipc != NamespaceMode::Pod as i32
+        || ns.pid != NamespaceMode::Container as i32
+        || !ns.target_id.is_empty()
+        || ns.userns_options.as_ref().is_some_and(|user| {
+            user.mode != NamespaceMode::Node as i32
+                || !user.uids.is_empty()
+                || !user.gids.is_empty()
+        })
+    {
         return Err((tonic::Code::Unimplemented, "VM requires Pod networking and IPC, private container PID and no user namespace request"));
     }
     // The first sandbox process is the guest's root agent. Node profile
     // references and sandbox credentials cannot be applied to it.
     // Cloud Hypervisor applies its runtime-default seccomp policy to the
     // host sandbox process. A localhost profile cannot be resolved in the VM.
-    if security.seccomp.as_ref().is_some_and(|p| p.profile_type == 0 && p.localhost_ref.is_empty()) {
+    if security
+        .seccomp
+        .as_ref()
+        .is_some_and(|p| p.profile_type == 0 && p.localhost_ref.is_empty())
+    {
         security.seccomp = None;
     }
-    if security.apparmor.as_ref().is_some_and(|p| p.profile_type == 1 && p.localhost_ref.is_empty()) {
+    if security
+        .apparmor
+        .as_ref()
+        .is_some_and(|p| p.profile_type == 1 && p.localhost_ref.is_empty())
+    {
         security.apparmor = None;
     }
     if security != LinuxSandboxSecurityContext::default() {
-        return Err((tonic::Code::Unimplemented, "unsupported VM sandbox security context"));
+        return Err((
+            tonic::Code::Unimplemented,
+            "unsupported VM sandbox security context",
+        ));
     }
     Ok(())
 }
@@ -303,7 +360,9 @@ fn validate_vm_container(config: &ContainerConfig) -> Result<(), (tonic::Code, &
         || !config.cdi_devices.is_empty()
         || config.stop_signal != 0
     {
-        return Err(unsupported("VM guest does not support requested devices, stop signal or Windows configuration"));
+        return Err(unsupported(
+            "VM guest does not support requested devices, stop signal or Windows configuration",
+        ));
     }
     for mount in &config.mounts {
         if mount.propagation != MountPropagation::PropagationPrivate as i32
@@ -327,30 +386,82 @@ fn validate_vm_container(config: &ContainerConfig) -> Result<(), (tonic::Code, &
             ));
         }
     }
-    if config.envs.iter().any(|e| std::str::from_utf8(&e.value).is_err() || e.key.is_empty() || e.key.contains('=')) {
+    if config
+        .envs
+        .iter()
+        .any(|e| std::str::from_utf8(&e.value).is_err() || e.key.is_empty() || e.key.contains('='))
+    {
         return Err((tonic::Code::InvalidArgument, "invalid guest environment"));
     }
     if let Some(r) = config.linux.as_ref().and_then(|l| l.resources.as_ref()) {
-        if !(-1000..=1000).contains(&r.oom_score_adj) || r.memory_swap_limit_in_bytes != 0 || r.hugepage_limits.iter().any(|page| page.limit != 0 || !matches!(page.page_size.as_str(), "2MB" | "1GB"))
-            || r.unified.iter().any(|(k,v)| !matches!((k.as_str(),v.as_str()), ("memory.oom.group","1") | ("memory.swap.max" | "memory.low" | "memory.min","0")))
-            || !r.cpuset_cpus.is_empty() || !r.cpuset_mems.is_empty() {
-            return Err(unsupported("VM guest supports container CPU shares, period, quota and memory limit"));
+        if !(-1000..=1000).contains(&r.oom_score_adj)
+            || r.memory_swap_limit_in_bytes != 0
+            || r.hugepage_limits
+                .iter()
+                .any(|page| page.limit != 0 || !matches!(page.page_size.as_str(), "2MB" | "1GB"))
+            || r.unified.iter().any(|(k, v)| {
+                !matches!(
+                    (k.as_str(), v.as_str()),
+                    ("memory.oom.group", "1")
+                        | ("memory.swap.max" | "memory.low" | "memory.min", "0")
+                )
+            })
+            || !r.cpuset_cpus.is_empty()
+            || !r.cpuset_mems.is_empty()
+        {
+            return Err(unsupported(
+                "VM guest supports container CPU shares, period, quota and memory limit",
+            ));
         }
     }
-    let sc = config.linux.as_ref().and_then(|l| l.security_context.as_ref())
+    let sc = config
+        .linux
+        .as_ref()
+        .and_then(|l| l.security_context.as_ref())
         .ok_or_else(|| unsupported("VM containers require a private PID namespace"))?;
-    let ns = sc.namespace_options.as_ref().ok_or_else(|| unsupported("VM containers require an explicit container PID namespace"))?;
-    if ns.network != NamespaceMode::Pod as i32 || ns.pid != NamespaceMode::Container as i32 || ns.ipc != NamespaceMode::Pod as i32
-        || !ns.target_id.is_empty() || ns.userns_options.as_ref().is_some_and(|u| !u.uids.is_empty() || !u.gids.is_empty() || u.mode != NamespaceMode::Node as i32) {
-        return Err(unsupported("VM containers require private PID, shared Pod network and IPC, and unmapped IDs"));
+    let ns = sc
+        .namespace_options
+        .as_ref()
+        .ok_or_else(|| unsupported("VM containers require an explicit container PID namespace"))?;
+    if ns.network != NamespaceMode::Pod as i32
+        || ns.pid != NamespaceMode::Container as i32
+        || ns.ipc != NamespaceMode::Pod as i32
+        || !ns.target_id.is_empty()
+        || ns.userns_options.as_ref().is_some_and(|u| {
+            !u.uids.is_empty() || !u.gids.is_empty() || u.mode != NamespaceMode::Node as i32
+        })
+    {
+        return Err(unsupported(
+            "VM containers require private PID, shared Pod network and IPC, and unmapped IDs",
+        ));
     }
-    if sc.privileged || sc.selinux_options.is_some() || sc.capabilities.as_ref().is_some_and(|c| !c.add_ambient_capabilities.is_empty() || !c.add_capabilities.is_empty())
-        || !matches!(sc.supplemental_groups_policy, 0 | 1) {
-        return Err(unsupported("VM guest cannot apply the requested security configuration"));
+    if sc.privileged
+        || sc.selinux_options.is_some()
+        || sc.capabilities.as_ref().is_some_and(|c| {
+            !c.add_ambient_capabilities.is_empty() || !c.add_capabilities.is_empty()
+        })
+        || !matches!(sc.supplemental_groups_policy, 0 | 1)
+    {
+        return Err(unsupported(
+            "VM guest cannot apply the requested security configuration",
+        ));
     }
-    if sc.supplemental_groups.iter().copied().chain(sc.run_as_user.iter().chain(sc.run_as_group.iter()).map(|v| v.value))
-        .any(|id| u32::try_from(id).is_err()) {
-        return Err((tonic::Code::InvalidArgument, "guest user and group IDs must be unsigned 32-bit values"));
+    if sc
+        .supplemental_groups
+        .iter()
+        .copied()
+        .chain(
+            sc.run_as_user
+                .iter()
+                .chain(sc.run_as_group.iter())
+                .map(|v| v.value),
+        )
+        .any(|id| u32::try_from(id).is_err())
+    {
+        return Err((
+            tonic::Code::InvalidArgument,
+            "guest user and group IDs must be unsigned 32-bit values",
+        ));
     }
     Ok(())
 }
@@ -361,7 +472,10 @@ impl NautilusRuntimeService {
         let runc = &self._config.runtime.runc;
         recursive::supported()
             && (runc.driver != "exec"
-                || *self.external_rro.get_or_init(|| recursive::external_supported(&runc.path)).await)
+                || *self
+                    .external_rro
+                    .get_or_init(|| recursive::external_supported(&runc.path))
+                    .await)
     }
 
     async fn hidden_standalone_pods(&self, include: bool) -> Result<HashSet<String>, Status> {
@@ -379,19 +493,23 @@ impl NautilusRuntimeService {
             .collect())
     }
 
-    pub fn new(
-        config: Arc<Config>,
-        state_manager: Arc<StateManager>,
-    ) -> Self {
-        Self::with_images(config.clone(), state_manager, Arc::new(crate::storage::ImageManager::new(config)))
+    pub fn new(config: Arc<Config>, state_manager: Arc<StateManager>) -> Self {
+        Self::with_images(
+            config.clone(),
+            state_manager,
+            Arc::new(crate::storage::ImageManager::new(config)),
+        )
     }
 
-    pub fn with_images(config: Arc<Config>, state_manager: Arc<StateManager>, images: Arc<crate::storage::ImageManager>) -> Self {
+    pub fn with_images(
+        config: Arc<Config>,
+        state_manager: Arc<StateManager>,
+        images: Arc<crate::storage::ImageManager>,
+    ) -> Self {
         // Multi-sandbox routing is the backbone: every pod/container op goes
         // through a backend resolved by its runtime_handler.
-        let sandbox_registry = Arc::new(
-            SandboxRegistry::new(&config).expect("sandbox registry init failed"),
-        );
+        let sandbox_registry =
+            Arc::new(SandboxRegistry::new(&config).expect("sandbox registry init failed"));
 
         let container_manager = Arc::new(ContainerManager::new(
             config.clone(),
@@ -433,7 +551,9 @@ impl NautilusRuntimeService {
     }
 
     pub fn start_vm_readiness_probe(&self) {
-        if !self._config.runtime.sandboxes.vm_workloads_enabled || !self._config.runtime.runc.systemd_cgroup {
+        if !self._config.runtime.sandboxes.vm_workloads_enabled
+            || !self._config.runtime.runc.systemd_cgroup
+        {
             return;
         }
         let manager = self.pod_manager.clone();
@@ -443,12 +563,16 @@ impl NautilusRuntimeService {
             loop {
                 match manager.probe_workloads().await {
                     Ok(()) => {
-                        health.ready.store(true, std::sync::atomic::Ordering::Release);
+                        health
+                            .ready
+                            .store(true, std::sync::atomic::Ordering::Release);
                         delay = 5;
                         health.recheck.notified().await;
                     }
                     Err(error) => {
-                        health.ready.store(false, std::sync::atomic::Ordering::Release);
+                        health
+                            .ready
+                            .store(false, std::sync::atomic::Ordering::Release);
                         tracing::warn!(%error, delay, "VM handler readiness probe failed");
                         tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
                         delay = (delay * 2).min(60);
@@ -489,11 +613,22 @@ impl NautilusRuntimeService {
         if pod.status == PodStatus::Running || pod.runtime_handler == "vm" {
             self.pod_manager.stop_pod_locked(id, None).await?;
         }
-        let network = pod.network_namespace.zip(pod.netns_holder_pid).map(|(netns_path, holder_pid)| {
-            crate::network::PodNetInfo { netns_path, holder_pid, ip: pod.network_ip }
-        });
+        let network =
+            pod.network_namespace
+                .zip(pod.netns_holder_pid)
+                .map(|(netns_path, holder_pid)| crate::network::PodNetInfo {
+                    netns_path,
+                    holder_pid,
+                    ip: pod.network_ip,
+                });
         if pod.runtime_handler == "runc" {
-            self.release_pod_resources(id, network.as_ref(), pod.pidns_holder_pid, pod.ipc_holder_pid).await?;
+            self.release_pod_resources(
+                id,
+                network.as_ref(),
+                pod.pidns_holder_pid,
+                pod.ipc_holder_pid,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -540,10 +675,18 @@ impl NautilusRuntimeService {
         for cid in &pod.containers {
             match self.stats_response(cid).await {
                 Ok(s) => {
-                    if let Some(u) = s.cpu.as_ref().and_then(|cpu| cpu.usage_core_nano_seconds.as_ref()) {
+                    if let Some(u) = s
+                        .cpu
+                        .as_ref()
+                        .and_then(|cpu| cpu.usage_core_nano_seconds.as_ref())
+                    {
                         cpu_total = cpu_total.saturating_add(u.value);
                     }
-                    if let Some(w) = s.memory.as_ref().and_then(|mem| mem.working_set_bytes.as_ref()) {
+                    if let Some(w) = s
+                        .memory
+                        .as_ref()
+                        .and_then(|mem| mem.working_set_bytes.as_ref())
+                    {
                         mem_total = mem_total.saturating_add(w.value);
                     }
                     mem_usage = mem_usage
@@ -551,7 +694,11 @@ impl NautilusRuntimeService {
                         .map(|(total, usage)| total.saturating_add(usage.value));
                     containers.push(s);
                 }
-                Err(status) if matches!(status.code(), tonic::Code::NotFound | tonic::Code::FailedPrecondition) => {}
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::NotFound | tonic::Code::FailedPrecondition
+                    ) => {}
                 Err(_) => mem_usage = None,
             }
         }
@@ -591,7 +738,6 @@ impl NautilusRuntimeService {
             windows: None,
         })
     }
-
 }
 
 impl NautilusRuntimeService {
@@ -600,42 +746,54 @@ impl NautilusRuntimeService {
         req: RunPodSandboxRequest,
         standalone: bool,
     ) -> Result<Response<RunPodSandboxResponse>, Status> {
-        let config = req.config.ok_or_else(|| {
-            Status::invalid_argument("Pod sandbox config is required")
-        })?;
+        let config = req
+            .config
+            .ok_or_else(|| Status::invalid_argument("Pod sandbox config is required"))?;
 
         validate_user_namespace(
-            config.linux.as_ref()
+            config
+                .linux
+                .as_ref()
                 .and_then(|linux| linux.security_context.as_ref())
                 .and_then(|sc| sc.namespace_options.as_ref()),
         )
         .map_err(|(code, msg)| Status::new(code, msg))?;
 
-        let managed_vm = req.runtime_handler == "vm" && self._config.runtime.sandboxes.vm_workloads_enabled;
+        let managed_vm =
+            req.runtime_handler == "vm" && self._config.runtime.sandboxes.vm_workloads_enabled;
         if managed_vm {
             if !self._config.runtime.runc.systemd_cgroup {
-                return Err(Status::failed_precondition("VM workloads require the systemd cgroup driver"));
+                return Err(Status::failed_precondition(
+                    "VM workloads require the systemd cgroup driver",
+                ));
             }
-            validate_vm_pod(&config, &self._config).map_err(|(code,msg)| Status::new(code,msg))?;
+            validate_vm_pod(&config, &self._config)
+                .map_err(|(code, msg)| Status::new(code, msg))?;
         } else {
-            self.sandbox_registry.resolve(&req.runtime_handler).map_err(Status::from)?;
+            self.sandbox_registry
+                .resolve(&req.runtime_handler)
+                .map_err(Status::from)?;
         }
-        let metadata = config.metadata.ok_or_else(|| {
-            Status::invalid_argument("Pod metadata is required")
-        })?;
+        let metadata = config
+            .metadata
+            .ok_or_else(|| Status::invalid_argument("Pod metadata is required"))?;
 
         // Multi-sandbox routing: resolve the requested RuntimeClass handler up
         // front and reject unknown ones, per the CRI spec contract.
         let handler = self.sandbox_registry.canonical(&req.runtime_handler);
 
         let vm_resources = if handler == "vm" {
-            Some(crate::vm::resources::VmResources::from_cri(config.linux.as_ref()).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::Unsupported {
-                    Status::unimplemented(e.to_string())
-                } else {
-                    Status::invalid_argument(e.to_string())
-                }
-            })?)
+            Some(
+                crate::vm::resources::VmResources::from_cri(config.linux.as_ref()).map_err(
+                    |e| {
+                        if e.kind() == std::io::ErrorKind::Unsupported {
+                            Status::unimplemented(e.to_string())
+                        } else {
+                            Status::invalid_argument(e.to_string())
+                        }
+                    },
+                )?,
+            )
         } else {
             None
         };
@@ -690,35 +848,55 @@ impl NautilusRuntimeService {
         let pod_host_ipc = pod_ns.is_some_and(|n| n.ipc() as i32 == node_mode);
 
         let dns = config.dns_config.as_ref();
-        let pod_id = self.pod_manager.reserve_pod(crate::core::state::PodState {
-            attempt: metadata.attempt,
-            namespace: metadata.namespace,
-            name: metadata.name,
-            uid: metadata.uid,
-            standalone,
-            runtime_handler: handler.clone(),
-            sandbox_resources: matches!(handler.as_str(), "vm" | "runc").then(|| PodResources {
-                resources: config.linux.as_ref().and_then(|v| v.resources.clone()),
-                overhead: config.linux.as_ref().and_then(|v| v.overhead.clone()),
-            }),
-            labels: config.labels,
-            annotations: config.annotations,
-            log_directory: config.log_directory,
-            hostname: config.hostname,
-            dns_servers: dns.map(|d| d.servers.clone()).unwrap_or_default(),
-            dns_searches: dns.map(|d| d.searches.clone()).unwrap_or_default(),
-            dns_options: dns.map(|d| d.options.clone()).unwrap_or_default(),
-            privileged: config.linux.as_ref().and_then(|l| l.security_context.as_ref()).is_some_and(|sc| sc.privileged),
-            host_network: pod_host_network,
-            host_pid: pod_host_pid,
-            host_ipc: pod_host_ipc,
-            cgroup_parent: config.linux.as_ref().map(|l| l.cgroup_parent.clone()).unwrap_or_default(),
-            ..Default::default()
-        }).await.map_err(|e| Status::internal(format!("Failed to create pod: {}", e)))?;
+        let pod_id = self
+            .pod_manager
+            .reserve_pod(crate::core::state::PodState {
+                attempt: metadata.attempt,
+                namespace: metadata.namespace,
+                name: metadata.name,
+                uid: metadata.uid,
+                standalone,
+                runtime_handler: handler.clone(),
+                sandbox_resources: matches!(handler.as_str(), "vm" | "runc").then(|| {
+                    PodResources {
+                        resources: config.linux.as_ref().and_then(|v| v.resources.clone()),
+                        overhead: config.linux.as_ref().and_then(|v| v.overhead.clone()),
+                    }
+                }),
+                labels: config.labels,
+                annotations: config.annotations,
+                log_directory: config.log_directory,
+                hostname: config.hostname,
+                dns_servers: dns.map(|d| d.servers.clone()).unwrap_or_default(),
+                dns_searches: dns.map(|d| d.searches.clone()).unwrap_or_default(),
+                dns_options: dns.map(|d| d.options.clone()).unwrap_or_default(),
+                privileged: config
+                    .linux
+                    .as_ref()
+                    .and_then(|l| l.security_context.as_ref())
+                    .is_some_and(|sc| sc.privileged),
+                host_network: pod_host_network,
+                host_pid: pod_host_pid,
+                host_ipc: pod_host_ipc,
+                cgroup_parent: config
+                    .linux
+                    .as_ref()
+                    .map(|l| l.cgroup_parent.clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Failed to create pod: {}", e)))?;
 
         let _guard = self.pod_manager.operation_guard(&pod_id).await;
         // A concurrent removal can observe the initial Pending record first.
-        if self.pod_manager.get_pod_state(&pod_id).await.map_err(Status::from)?.is_none() {
+        if self
+            .pod_manager
+            .get_pod_state(&pod_id)
+            .await
+            .map_err(Status::from)?
+            .is_none()
+        {
             return Err(Status::aborted("sandbox removed during setup"));
         }
         if let Some(resources) = vm_resources {
@@ -731,9 +909,13 @@ impl NautilusRuntimeService {
             // the guard through completion and unwind an unclaimed result.
             tokio::spawn(async move {
                 let _guard = _guard;
-                let result = manager.create_vm_network_locked(&id, metadata.attempt, dns.as_ref(), &resources).await;
+                let result = manager
+                    .create_vm_network_locked(&id, metadata.attempt, dns.as_ref(), &resources)
+                    .await;
                 if result.is_ok() && !reply.is_closed() {
-                    if reply.send(Ok(())).is_ok() { return; }
+                    if reply.send(Ok(())).is_ok() {
+                        return;
+                    }
                     if let Err(e) = manager.rollback_vm_locked(&id).await {
                         tracing::warn!(pod_id=%id, %e, "unclaimed VM retained for cleanup");
                     }
@@ -747,14 +929,20 @@ impl NautilusRuntimeService {
                 let cleanup = manager.rollback_vm_locked(&id).await;
                 let error = match (result, cleanup) {
                     (Err(e), Ok(())) => Status::from(e),
-                    (Err(e), Err(other)) => Status::internal(format!("{e}; sandbox {id} cleanup failed: {other}")),
+                    (Err(e), Err(other)) => {
+                        Status::internal(format!("{e}; sandbox {id} cleanup failed: {other}"))
+                    }
                     (Ok(()), Err(e)) => Status::from(e),
                     (Ok(()), Ok(())) => Status::cancelled("VM request canceled"),
                 };
                 let _ = reply.send(Err(error));
             });
-            receive.await.map_err(|_| Status::internal("VM setup task stopped"))??;
-            return Ok(Response::new(RunPodSandboxResponse { pod_sandbox_id: pod_id }));
+            receive
+                .await
+                .map_err(|_| Status::internal("VM setup task stopped"))??;
+            return Ok(Response::new(RunPodSandboxResponse {
+                pod_sandbox_id: pod_id,
+            }));
         }
         let mut ipc_pid = None;
         let mut pause_pid = None;
@@ -782,24 +970,47 @@ impl NautilusRuntimeService {
                     }
                 }
                 if !ipc_scoped.is_empty() {
-                    ipc_pid = Some(crate::network::podnet::create_pod_ipcns(&pod_id, &ipc_scoped)
-                        .await.map_err(Status::from)?);
-                    self.pod_manager.set_pod_ipc(&pod_id, ipc_pid).await.map_err(Status::from)?;
+                    ipc_pid = Some(
+                        crate::network::podnet::create_pod_ipcns(&pod_id, &ipc_scoped)
+                            .await
+                            .map_err(Status::from)?,
+                    );
+                    self.pod_manager
+                        .set_pod_ipc(&pod_id, ipc_pid)
+                        .await
+                        .map_err(Status::from)?;
                 }
                 if !pod_host_pid {
-                    pause_pid = Some(crate::network::podnet::create_pod_pidns(&pod_id)
-                        .await.map_err(Status::from)?);
-                    self.pod_manager.set_pod_pidns(&pod_id, pause_pid).await.map_err(Status::from)?;
+                    pause_pid = Some(
+                        crate::network::podnet::create_pod_pidns(&pod_id)
+                            .await
+                            .map_err(Status::from)?,
+                    );
+                    self.pod_manager
+                        .set_pod_pidns(&pod_id, pause_pid)
+                        .await
+                        .map_err(Status::from)?;
                 }
                 if !pod_host_network {
-                    network = self.pod_net.reserve(&pod_id, &net_scoped).await.map_err(Status::from)?;
+                    network = self
+                        .pod_net
+                        .reserve(&pod_id, &net_scoped)
+                        .await
+                        .map_err(Status::from)?;
                 }
                 if let Some(info) = network.as_mut() {
-                    self.pod_manager.set_pod_network(&pod_id, &info.netns_path, "", info.holder_pid)
-                        .await.map_err(Status::from)?;
-                    self.pod_net.attach(&pod_id, info).await.map_err(Status::from)?;
-                    self.pod_manager.set_pod_network(&pod_id, &info.netns_path, &info.ip, info.holder_pid)
-                        .await.map_err(Status::from)?;
+                    self.pod_manager
+                        .set_pod_network(&pod_id, &info.netns_path, "", info.holder_pid)
+                        .await
+                        .map_err(Status::from)?;
+                    self.pod_net
+                        .attach(&pod_id, info)
+                        .await
+                        .map_err(Status::from)?;
+                    self.pod_manager
+                        .set_pod_network(&pod_id, &info.netns_path, &info.ip, info.holder_pid)
+                        .await
+                        .map_err(Status::from)?;
                     // Sandbox-level port publishing (CRI path): kubelet/critest
                     // declare mappings in the sandbox config, keyed to the pod.
                     let pm: Vec<crate::network::publish::PortMapping> = config
@@ -810,27 +1021,41 @@ impl NautilusRuntimeService {
                             host_ip: m.host_ip.clone(),
                             host_port: m.host_port as u16,
                             ctr_port: m.container_port as u16,
-                            proto: match crate::proto::runtime::v1::Protocol::try_from(m.protocol()) {
-                                Ok(crate::proto::runtime::v1::Protocol::Udp) => "udp".to_string(),
+                            proto: match m.protocol() {
+                                crate::proto::runtime::v1::Protocol::Udp => "udp".to_string(),
                                 _ => "tcp".to_string(),
                             },
                         })
                         .collect();
                     if !pm.is_empty() {
-                        crate::network::publish::apply(&info.ip, &pod_id, &pm).await
+                        crate::network::publish::apply(&info.ip, &pod_id, &pm)
+                            .await
                             .map_err(Status::from)?;
                     }
                 }
             }
-            self.pod_manager.start_pod_locked(&pod_id).await.map_err(Status::from)
-        }.await;
+            self.pod_manager
+                .start_pod_locked(&pod_id)
+                .await
+                .map_err(Status::from)
+        }
+        .await;
         if let Err(error) = setup {
-            self.release_pod_resources(&pod_id, network.as_ref(), pause_pid, ipc_pid).await.map_err(|cleanup| {
-                Status::internal(format!("{error}; sandbox {pod_id} retained for cleanup: {cleanup}"))
-            })?;
-            self.pod_manager.remove_pod_locked(&pod_id).await.map_err(|cleanup| {
-                Status::internal(format!("{error}; failed to remove incomplete sandbox {pod_id}: {cleanup}"))
-            })?;
+            self.release_pod_resources(&pod_id, network.as_ref(), pause_pid, ipc_pid)
+                .await
+                .map_err(|cleanup| {
+                    Status::internal(format!(
+                        "{error}; sandbox {pod_id} retained for cleanup: {cleanup}"
+                    ))
+                })?;
+            self.pod_manager
+                .remove_pod_locked(&pod_id)
+                .await
+                .map_err(|cleanup| {
+                    Status::internal(format!(
+                        "{error}; failed to remove incomplete sandbox {pod_id}: {cleanup}"
+                    ))
+                })?;
             return Err(error);
         }
 
@@ -879,13 +1104,13 @@ impl NautilusRuntimeService {
             .map_err(Status::from)?;
 
         // Inherit the sandbox backend from the pod this container joins.
-        let pod = self.pod_manager.get_pod_state(&req.pod_sandbox_id).await
+        let pod = self
+            .pod_manager
+            .get_pod_state(&req.pod_sandbox_id)
+            .await
             .map_err(Status::from)?
             .ok_or_else(|| {
-                Status::not_found(format!(
-                    "pod sandbox {} not found",
-                    req.pod_sandbox_id
-                ))
+                Status::not_found(format!("pod sandbox {} not found", req.pod_sandbox_id))
             })?;
 
         if pod.status != PodStatus::Running {
@@ -896,13 +1121,25 @@ impl NautilusRuntimeService {
             return Err(Status::unimplemented("WASI workloads do not support TTY"));
         }
         if pod.runtime_handler == "vm" {
-            validate_vm_container(&config).map_err(|(code,msg)| Status::new(code,msg))?;
+            validate_vm_container(&config).map_err(|(code, msg)| Status::new(code, msg))?;
         }
-        let strict_groups = if let Some(sc) = config.linux.as_ref().and_then(|l| l.security_context.as_ref()) {
+        let strict_groups = if let Some(sc) = config
+            .linux
+            .as_ref()
+            .and_then(|l| l.security_context.as_ref())
+        {
             validate_user_namespace(sc.namespace_options.as_ref())
                 .map_err(|(code, msg)| Status::new(code, msg))?;
-            if sc.supplemental_groups.iter().copied()
-                .chain(sc.run_as_user.iter().chain(&sc.run_as_group).map(|v| v.value))
+            if sc
+                .supplemental_groups
+                .iter()
+                .copied()
+                .chain(
+                    sc.run_as_user
+                        .iter()
+                        .chain(&sc.run_as_group)
+                        .map(|v| v.value),
+                )
                 .any(|id| !(0..i64::from(u32::MAX)).contains(&id))
             {
                 return Err(Status::invalid_argument("invalid Linux user or group ID"));
@@ -914,7 +1151,9 @@ impl NautilusRuntimeService {
             false
         };
         if strict_groups && matches!(pod.runtime_handler.as_str(), "wasi" | "wasm") {
-            return Err(Status::unimplemented("WASI does not have a Linux process identity"));
+            return Err(Status::unimplemented(
+                "WASI does not have a Linux process identity",
+            ));
         }
 
         // CRI resource constraints → backend-agnostic limits.
@@ -932,17 +1171,46 @@ impl NautilusRuntimeService {
                 oom_score_adj: r.oom_score_adj as i32,
                 native_disable_swap: false,
                 native_oom_group: None,
-                guest_unified: if pod.runtime_handler == "vm" { r.unified.clone() } else { Default::default() },
-                guest_no_hugepages: if pod.runtime_handler == "vm" { r.hugepage_limits.iter().map(|p| p.page_size.clone()).collect() } else { Vec::new() },
+                guest_unified: if pod.runtime_handler == "vm" {
+                    r.unified.clone()
+                } else {
+                    Default::default()
+                },
+                guest_no_hugepages: if pod.runtime_handler == "vm" {
+                    r.hugepage_limits
+                        .iter()
+                        .map(|p| p.page_size.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             });
 
         // CRI security context → per-container overrides.
         tracing::info!(
             has_linux = config.linux.is_some(),
-            has_secctx = config.linux.as_ref().and_then(|l| l.security_context.as_ref()).is_some(),
-            runas_uid = config.linux.as_ref().and_then(|l| l.security_context.as_ref()).and_then(|sc| sc.run_as_user.as_ref()).map(|v| v.value).unwrap_or(-1),
-            apparmor_ptype = config.linux.as_ref().and_then(|l| l.security_context.as_ref()).and_then(|sc| sc.apparmor.as_ref().map(|a| a.profile_type)),
-            apparmor_ref = config.linux.as_ref().and_then(|l| l.security_context.as_ref()).and_then(|sc| sc.apparmor.as_ref().map(|a| a.localhost_ref.clone())),
+            has_secctx = config
+                .linux
+                .as_ref()
+                .and_then(|l| l.security_context.as_ref())
+                .is_some(),
+            runas_uid = config
+                .linux
+                .as_ref()
+                .and_then(|l| l.security_context.as_ref())
+                .and_then(|sc| sc.run_as_user.as_ref())
+                .map(|v| v.value)
+                .unwrap_or(-1),
+            apparmor_ptype = config
+                .linux
+                .as_ref()
+                .and_then(|l| l.security_context.as_ref())
+                .and_then(|sc| sc.apparmor.as_ref().map(|a| a.profile_type)),
+            apparmor_ref = config
+                .linux
+                .as_ref()
+                .and_then(|l| l.security_context.as_ref())
+                .and_then(|sc| sc.apparmor.as_ref().map(|a| a.localhost_ref.clone())),
             "container security probe"
         );
         let security = config
@@ -1008,28 +1276,33 @@ impl NautilusRuntimeService {
                 run_as_gid: sc.run_as_group.as_ref().map(|v| v.value as u32),
                 run_as_name: sc.run_as_username.clone(),
                 supplemental_groups: sc.supplemental_groups.iter().map(|g| *g as u32).collect(),
-                add_capabilities: sc.capabilities.as_ref().map(|c| c.add_capabilities.clone()).unwrap_or_default(),
-                drop_capabilities: sc.capabilities.as_ref().map(|c| c.drop_capabilities.clone()).unwrap_or_default(),
+                add_capabilities: sc
+                    .capabilities
+                    .as_ref()
+                    .map(|c| c.add_capabilities.clone())
+                    .unwrap_or_default(),
+                drop_capabilities: sc
+                    .capabilities
+                    .as_ref()
+                    .map(|c| c.drop_capabilities.clone())
+                    .unwrap_or_default(),
                 privileged: sc.privileged,
                 masked_paths: sc.masked_paths.clone(),
                 readonly_paths: sc.readonly_paths.clone(),
                 host_network: sc
                     .namespace_options
                     .as_ref()
-                    .map(|n| n.network()
-                        == crate::proto::runtime::v1::NamespaceMode::Node)
+                    .map(|n| n.network() == crate::proto::runtime::v1::NamespaceMode::Node)
                     .unwrap_or(false),
                 host_pid: sc
                     .namespace_options
                     .as_ref()
-                    .map(|n| n.pid()
-                        == crate::proto::runtime::v1::NamespaceMode::Node)
+                    .map(|n| n.pid() == crate::proto::runtime::v1::NamespaceMode::Node)
                     .unwrap_or(false),
                 host_ipc: sc
                     .namespace_options
                     .as_ref()
-                    .map(|n| n.ipc()
-                        == crate::proto::runtime::v1::NamespaceMode::Node)
+                    .map(|n| n.ipc() == crate::proto::runtime::v1::NamespaceMode::Node)
                     .unwrap_or(false),
                 share_pod_pid: false, // resolved after the parse (mode defaults)
             });
@@ -1055,11 +1328,20 @@ impl NautilusRuntimeService {
         }
 
         // CRI validation: run_as_group without run_as_user must error.
-        if let Some(sc) = config.linux.as_ref().and_then(|l| l.security_context.as_ref()) {
+        if let Some(sc) = config
+            .linux
+            .as_ref()
+            .and_then(|l| l.security_context.as_ref())
+        {
             if sc.run_as_user.is_some() && !sc.run_as_username.is_empty() {
-                return Err(Status::invalid_argument("run_as_user and run_as_username are mutually exclusive"));
+                return Err(Status::invalid_argument(
+                    "run_as_user and run_as_username are mutually exclusive",
+                ));
             }
-            if sc.run_as_group.is_some() && sc.run_as_user.is_none() && sc.run_as_username.is_empty() {
+            if sc.run_as_group.is_some()
+                && sc.run_as_user.is_none()
+                && sc.run_as_username.is_empty()
+            {
                 return Err(Status::invalid_argument(
                     "run_as_group must not be specified without run_as_user or run_as_username",
                 ));
@@ -1148,7 +1430,9 @@ impl NautilusRuntimeService {
             let recursive = mount.recursive_read_only
                 && self.sandbox_registry.canonical(&pod.runtime_handler) == "runc"
                 && self.native_recursive_read_only().await;
-            volumes.push(mounts::from_cri(mount, &pod.runtime_handler, &self.images, recursive).await?);
+            volumes.push(
+                mounts::from_cri(mount, &pod.runtime_handler, &self.images, recursive).await?,
+            );
         }
         let image_ref = self
             .images
@@ -1252,7 +1536,9 @@ impl RuntimeService for NautilusRuntimeService {
                 }
             }
         });
-        receive.await.map_err(|_| Status::internal("sandbox setup task stopped"))?
+        receive
+            .await
+            .map_err(|_| Status::internal("sandbox setup task stopped"))?
     }
 
     async fn stop_pod_sandbox(
@@ -1271,19 +1557,34 @@ impl RuntimeService for NautilusRuntimeService {
         &self,
         request: Request<RemovePodSandboxRequest>,
     ) -> Result<Response<RemovePodSandboxResponse>, Status> {
-        let only_implicit_empty = request.metadata().contains_key("nautilus-if-implicit-empty");
+        let only_implicit_empty = request
+            .metadata()
+            .contains_key("nautilus-if-implicit-empty");
         let id = request.into_inner().pod_sandbox_id;
         let _guard = self.pod_manager.operation_guard(&id).await;
-        if let Some(pod) = self.pod_manager.get_pod_state(&id).await.map_err(Status::from)? {
-            if only_implicit_empty && (
-                pod.namespace != "ctl"
-                || pod.labels.get("nautilus.ctl").map(String::as_str) != Some("true")
-                || !self.container_manager.list_containers_in_pod(&id).await.map_err(Status::from)?.is_empty()
-            ) {
+        if let Some(pod) = self
+            .pod_manager
+            .get_pod_state(&id)
+            .await
+            .map_err(Status::from)?
+        {
+            if only_implicit_empty
+                && (pod.namespace != "ctl"
+                    || pod.labels.get("nautilus.ctl").map(String::as_str) != Some("true")
+                    || !self
+                        .container_manager
+                        .list_containers_in_pod(&id)
+                        .await
+                        .map_err(Status::from)?
+                        .is_empty())
+            {
                 return Ok(Response::new(RemovePodSandboxResponse {}));
             }
             self.stop_sandbox(&id).await?;
-            self.pod_manager.remove_pod_locked(&id).await.map_err(Status::from)?;
+            self.pod_manager
+                .remove_pod_locked(&id)
+                .await
+                .map_err(Status::from)?;
         }
         Ok(Response::new(RemovePodSandboxResponse {}))
     }
@@ -1293,9 +1594,14 @@ impl RuntimeService for NautilusRuntimeService {
         request: Request<PodSandboxStatusRequest>,
     ) -> Result<Response<PodSandboxStatusResponse>, Status> {
         let req = request.into_inner();
-        let pod = self.pod_manager.get_pod_state(&req.pod_sandbox_id).await
+        let pod = self
+            .pod_manager
+            .get_pod_state(&req.pod_sandbox_id)
+            .await
             .map_err(Status::from)?
-            .ok_or_else(|| Status::not_found(format!("pod sandbox {} not found", req.pod_sandbox_id)))?;
+            .ok_or_else(|| {
+                Status::not_found(format!("pod sandbox {} not found", req.pod_sandbox_id))
+            })?;
 
         let mut state = sandbox_state(&pod.status);
         let mut info = HashMap::new();
@@ -1308,15 +1614,23 @@ impl RuntimeService for NautilusRuntimeService {
                 );
             }
         }
-        if pod.runtime_handler == "vm" && (req.verbose || (pod.vm_attempt.is_some() && pod.status == PodStatus::Running)) {
+        if pod.runtime_handler == "vm"
+            && (req.verbose || (pod.vm_attempt.is_some() && pod.status == PodStatus::Running))
+        {
             let health = self.pod_manager.observe_vm(&pod).await;
-            if !matches!(health, Ok(Some(_))) { state = PodSandboxState::SandboxNotready; }
+            if !matches!(health, Ok(Some(_))) {
+                state = PodSandboxState::SandboxNotready;
+            }
             let details = match health {
                 Ok(Some(id)) => serde_json::json!({ "guestReachable": true, "bootId": id }),
                 Ok(None) => serde_json::json!({ "guestReachable": false }),
-                Err(error) => serde_json::json!({ "guestReachable": null, "error": error.to_string() }),
+                Err(error) => {
+                    serde_json::json!({ "guestReachable": null, "error": error.to_string() })
+                }
             };
-            if req.verbose { info.insert("nautilus.vm".into(), details.to_string()); }
+            if req.verbose {
+                info.insert("nautilus.vm".into(), details.to_string());
+            }
         }
 
         Ok(Response::new(PodSandboxStatusResponse {
@@ -1333,31 +1647,52 @@ impl RuntimeService for NautilusRuntimeService {
     ) -> Result<Response<ListPodSandboxResponse>, Status> {
         let include = includes_standalone(&request);
         let req = request.into_inner();
-        let pods = self.pod_manager.list_pods().await
+        let pods = self
+            .pod_manager
+            .list_pods()
+            .await
             .map_err(|e| Status::internal(format!("Failed to list pods: {}", e)))?;
 
         let filter = req.filter.as_ref();
-        let candidates = pods.into_iter().filter(|p| (include || !p.standalone) && filter.is_none_or(|f| {
-            (f.id.is_empty() || f.id == p.id) &&
-                f.label_selector.iter().all(|(k, v)| p.labels.get(k) == Some(v))
-        }));
-        let items = futures::stream::iter(candidates).map(|mut p| async move {
-            if p.vm_attempt.is_some() && p.status == PodStatus::Running &&
-                !matches!(self.pod_manager.observe_vm(&p).await, Ok(Some(_))) {
-                p.status = PodStatus::Unknown;
-            }
-            if !matches_sandbox_state(filter.and_then(|f| f.state.as_ref()), &p.status) {
-                return None;
-            }
-            Some(runtime::v1::PodSandbox {
-                id: p.id,
-                metadata: Some(PodSandboxMetadata { name: p.name, uid: p.uid, namespace: p.namespace,
-                    attempt: p.vm_attempt.as_ref().map_or(p.attempt, |a| a.attempt) }),
-                state: sandbox_state(&p.status) as i32,
-                created_at: p.created_at.timestamp_nanos_opt().unwrap_or(0),
-                labels: p.labels, annotations: p.annotations, runtime_handler: p.runtime_handler,
+        let candidates = pods.into_iter().filter(|p| {
+            (include || !p.standalone)
+                && filter.is_none_or(|f| {
+                    (f.id.is_empty() || f.id == p.id)
+                        && f.label_selector
+                            .iter()
+                            .all(|(k, v)| p.labels.get(k) == Some(v))
+                })
+        });
+        let items = futures::stream::iter(candidates)
+            .map(|mut p| async move {
+                if p.vm_attempt.is_some()
+                    && p.status == PodStatus::Running
+                    && !matches!(self.pod_manager.observe_vm(&p).await, Ok(Some(_)))
+                {
+                    p.status = PodStatus::Unknown;
+                }
+                if !matches_sandbox_state(filter.and_then(|f| f.state.as_ref()), &p.status) {
+                    return None;
+                }
+                Some(runtime::v1::PodSandbox {
+                    id: p.id,
+                    metadata: Some(PodSandboxMetadata {
+                        name: p.name,
+                        uid: p.uid,
+                        namespace: p.namespace,
+                        attempt: p.vm_attempt.as_ref().map_or(p.attempt, |a| a.attempt),
+                    }),
+                    state: sandbox_state(&p.status) as i32,
+                    created_at: p.created_at.timestamp_nanos_opt().unwrap_or(0),
+                    labels: p.labels,
+                    annotations: p.annotations,
+                    runtime_handler: p.runtime_handler,
+                })
             })
-        }).buffered(8).filter_map(futures::future::ready).collect().await;
+            .buffered(8)
+            .filter_map(futures::future::ready)
+            .collect()
+            .await;
 
         Ok(Response::new(ListPodSandboxResponse { items }))
     }
@@ -1384,14 +1719,28 @@ impl RuntimeService for NautilusRuntimeService {
     ) -> Result<Response<StartContainerResponse>, Status> {
         let req = request.into_inner();
 
-        let before = self.container_manager.get_container_state(&req.container_id).await.map_err(Status::from)?
+        let before = self
+            .container_manager
+            .get_container_state(&req.container_id)
+            .await
+            .map_err(Status::from)?
             .ok_or_else(|| Status::not_found("container not found"))?;
         let _guard = self.pod_manager.operation_guard(&before.pod_id).await;
-        if !self.pod_manager.get_pod_state(&before.pod_id).await.map_err(Status::from)?
-            .is_some_and(|pod| pod.status == PodStatus::Running) {
+        if !self
+            .pod_manager
+            .get_pod_state(&before.pod_id)
+            .await
+            .map_err(Status::from)?
+            .is_some_and(|pod| pod.status == PodStatus::Running)
+        {
             return Err(Status::failed_precondition("pod sandbox is not ready"));
         }
-        if let Some(c) = self.container_manager.get_container_state(&req.container_id).await.map_err(Status::from)? {
+        if let Some(c) = self
+            .container_manager
+            .get_container_state(&req.container_id)
+            .await
+            .map_err(Status::from)?
+        {
             self.policy
                 .enforce(&crate::policy::PolicyRequest {
                     hook: "start_container",
@@ -1417,7 +1766,7 @@ impl RuntimeService for NautilusRuntimeService {
         .await
         .map_err(|e| Status::internal(format!("container startup task stopped: {e}")))?;
         result.map_err(|e| Status::internal(format!("Failed to start container: {e}")))?;
-        
+
         Ok(Response::new(StartContainerResponse {}))
     }
 
@@ -1426,13 +1775,35 @@ impl RuntimeService for NautilusRuntimeService {
         request: Request<StopContainerRequest>,
     ) -> Result<Response<StopContainerResponse>, Status> {
         let req = request.into_inner();
-        let timeout = if req.timeout > 0 { Some(req.timeout as u64) } else { None };
+        let timeout = if req.timeout > 0 {
+            Some(req.timeout as u64)
+        } else {
+            None
+        };
 
-        if let Some(before) = self.container_manager.get_container_state(&req.container_id).await.map_err(Status::from)? {
+        if let Some(before) = self
+            .container_manager
+            .get_container_state(&req.container_id)
+            .await
+            .map_err(Status::from)?
+        {
             let _guard = self.pod_manager.operation_guard(&before.pod_id).await;
-            if self.container_manager.get_container_state(&req.container_id).await.map_err(Status::from)?
-                .is_some_and(|c| c.status == ContainerStatus::Running || c.vm.as_ref().is_some_and(|v| !v.preparing && !v.logs_complete)) {
-                self.container_manager.stop_container(&req.container_id, timeout).await.map_err(Status::from)?;
+            if self
+                .container_manager
+                .get_container_state(&req.container_id)
+                .await
+                .map_err(Status::from)?
+                .is_some_and(|c| {
+                    c.status == ContainerStatus::Running
+                        || c.vm
+                            .as_ref()
+                            .is_some_and(|v| !v.preparing && !v.logs_complete)
+                })
+            {
+                self.container_manager
+                    .stop_container(&req.container_id, timeout)
+                    .await
+                    .map_err(Status::from)?;
             }
         }
 
@@ -1443,27 +1814,63 @@ impl RuntimeService for NautilusRuntimeService {
         &self,
         request: Request<RemoveContainerRequest>,
     ) -> Result<Response<RemoveContainerResponse>, Status> {
-        let condition = match request.metadata().get("nautilus-remove-if").map(|v| v.as_encoded_bytes()) {
+        let condition = match request
+            .metadata()
+            .get("nautilus-remove-if")
+            .map(|v| v.as_encoded_bytes())
+        {
             None => None,
             Some(b"exited") => Some("exited"),
             Some(b"not-running") => Some("not-running"),
-            Some(_) => return Err(Status::invalid_argument("unknown container removal condition")),
+            Some(_) => {
+                return Err(Status::invalid_argument(
+                    "unknown container removal condition",
+                ))
+            }
         };
         let req = request.into_inner();
-        if let Some(before) = self.container_manager.get_container_state(&req.container_id).await.map_err(Status::from)? {
+        if let Some(before) = self
+            .container_manager
+            .get_container_state(&req.container_id)
+            .await
+            .map_err(Status::from)?
+        {
             let _guard = self.pod_manager.operation_guard(&before.pod_id).await;
-            if let Some(current) = self.container_manager.get_container_state(&req.container_id).await.map_err(Status::from)? {
+            if let Some(current) = self
+                .container_manager
+                .get_container_state(&req.container_id)
+                .await
+                .map_err(Status::from)?
+            {
                 let permitted = match condition {
                     Some("exited") => current.status == ContainerStatus::Stopped,
-                    Some("not-running") => !matches!(current.status, ContainerStatus::Running | ContainerStatus::Paused),
+                    Some("not-running") => !matches!(
+                        current.status,
+                        ContainerStatus::Running | ContainerStatus::Paused
+                    ),
                     _ => true,
                 };
                 if !permitted {
-                    return Err(Status::failed_precondition(format!("container {} is {:?}", current.id, current.status)));
+                    return Err(Status::failed_precondition(format!(
+                        "container {} is {:?}",
+                        current.id, current.status
+                    )));
                 }
-                self.container_manager.remove_container(&req.container_id).await.map_err(Status::from)?;
-                if self.pod_manager.get_pod_state(&before.pod_id).await.map_err(Status::from)?.is_some() {
-                    self.pod_manager.remove_container_from_pod(&before.pod_id, &req.container_id).await.map_err(Status::from)?;
+                self.container_manager
+                    .remove_container(&req.container_id)
+                    .await
+                    .map_err(Status::from)?;
+                if self
+                    .pod_manager
+                    .get_pod_state(&before.pod_id)
+                    .await
+                    .map_err(Status::from)?
+                    .is_some()
+                {
+                    self.pod_manager
+                        .remove_container_from_pod(&before.pod_id, &req.container_id)
+                        .await
+                        .map_err(Status::from)?;
                 }
             }
         }
@@ -1477,15 +1884,23 @@ impl RuntimeService for NautilusRuntimeService {
     ) -> Result<Response<ListContainersResponse>, Status> {
         let include = includes_standalone(&request);
         let req = request.into_inner();
-        
-        let mut containers = self.container_manager.list_containers().await.map_err(Status::from)?;
+
+        let mut containers = self
+            .container_manager
+            .list_containers()
+            .await
+            .map_err(Status::from)?;
         // Look up ownership after capturing the current container list.
         let hidden = self.hidden_standalone_pods(include).await?;
         containers.retain(|container| !hidden.contains(&container.pod_id));
-        let containers = self.container_manager.observed_containers(containers).await.map_err(Status::from)?;
-        
+        let containers = self
+            .container_manager
+            .observed_containers(containers)
+            .await
+            .map_err(Status::from)?;
+
         let mut filtered_containers = Vec::new();
-        
+
         for container in containers {
             let container_status = match container.status {
                 ContainerStatus::Created => runtime::v1::ContainerState::ContainerCreated,
@@ -1497,9 +1912,16 @@ impl RuntimeService for NautilusRuntimeService {
 
             if let Some(filter) = &req.filter {
                 if (!filter.id.is_empty() && container.id != filter.id)
-                    || (!filter.pod_sandbox_id.is_empty() && container.pod_id != filter.pod_sandbox_id)
-                    || filter.state.as_ref().is_some_and(|state| state.state != container_status as i32)
-                    || !filter.label_selector.iter().all(|(key, value)| container.labels.get(key) == Some(value))
+                    || (!filter.pod_sandbox_id.is_empty()
+                        && container.pod_id != filter.pod_sandbox_id)
+                    || filter
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.state != container_status as i32)
+                    || !filter
+                        .label_selector
+                        .iter()
+                        .all(|(key, value)| container.labels.get(key) == Some(value))
                 {
                     continue;
                 }
@@ -1528,7 +1950,7 @@ impl RuntimeService for NautilusRuntimeService {
                 annotations: container.annotations,
             });
         }
-        
+
         Ok(Response::new(ListContainersResponse {
             containers: filtered_containers,
         }))
@@ -1539,9 +1961,14 @@ impl RuntimeService for NautilusRuntimeService {
         request: Request<ContainerStatusRequest>,
     ) -> Result<Response<ContainerStatusResponse>, Status> {
         let req = request.into_inner();
-        let c = self.container_manager.observed_container(&req.container_id).await
+        let c = self
+            .container_manager
+            .observed_container(&req.container_id)
+            .await
             .map_err(Status::from)?
-            .ok_or_else(|| Status::not_found(format!("container {} not found", req.container_id)))?;
+            .ok_or_else(|| {
+                Status::not_found(format!("container {} not found", req.container_id))
+            })?;
 
         let image_id = self.images.container_image_id(&c).await;
         Ok(Response::new(ContainerStatusResponse {
@@ -1555,19 +1982,32 @@ impl RuntimeService for NautilusRuntimeService {
         request: Request<UpdateContainerResourcesRequest>,
     ) -> Result<Response<UpdateContainerResourcesResponse>, Status> {
         let req = request.into_inner();
-        let before = self.container_manager.get_container_state(&req.container_id).await?
-            .ok_or_else(|| Status::not_found(format!("container {} not found", req.container_id)))?;
-        let linux = req.linux.ok_or_else(|| Status::unimplemented("expected Linux resources"))?;
-        if req.windows.is_some() || linux.memory_swap_limit_in_bytes != 0
-            || !linux.cpuset_cpus.is_empty() || !linux.cpuset_mems.is_empty()
+        let before = self
+            .container_manager
+            .get_container_state(&req.container_id)
+            .await?
+            .ok_or_else(|| {
+                Status::not_found(format!("container {} not found", req.container_id))
+            })?;
+        let linux = req
+            .linux
+            .ok_or_else(|| Status::unimplemented("expected Linux resources"))?;
+        if req.windows.is_some()
+            || linux.memory_swap_limit_in_bytes != 0
+            || !linux.cpuset_cpus.is_empty()
+            || !linux.cpuset_mems.is_empty()
             || linux.hugepage_limits.iter().any(|limit| limit.limit != 0)
-            || linux.unified.iter().any(|(key, value)| !matches!(
-                (key.as_str(), value.as_str()),
-                ("memory.swap.max" | "memory.low" | "memory.min", "0")
-                    | ("memory.oom.group", "0" | "1")
-            ))
+            || linux.unified.iter().any(|(key, value)| {
+                !matches!(
+                    (key.as_str(), value.as_str()),
+                    ("memory.swap.max" | "memory.low" | "memory.min", "0")
+                        | ("memory.oom.group", "0" | "1")
+                )
+            })
         {
-            return Err(Status::unimplemented("unsupported live Linux resource setting"));
+            return Err(Status::unimplemented(
+                "unsupported live Linux resource setting",
+            ));
         }
         let guard = self.pod_manager.operation_guard(&before.pod_id).await;
         let manager = self.container_manager.clone();
@@ -1575,7 +2015,9 @@ impl RuntimeService for NautilusRuntimeService {
         tokio::spawn(async move {
             let _guard = guard;
             if before.sandbox_kind == "vm" {
-                manager.resize_guest_container(&req.container_id, linux).await
+                manager
+                    .resize_guest_container(&req.container_id, linux)
+                    .await
             } else {
                 // Kubelet also copies the process's OOM score into this request. Like
                 // containerd, this RPC changes cgroup controls, leaving that score alone.
@@ -1585,12 +2027,19 @@ impl RuntimeService for NautilusRuntimeService {
                     cpu_shares: linux.cpu_shares,
                     memory_limit_in_bytes: linux.memory_limit_in_bytes,
                     native_disable_swap: linux.unified.contains_key("memory.swap.max"),
-                    native_oom_group: linux.unified.get("memory.oom.group").map(|value| value == "1"),
+                    native_oom_group: linux
+                        .unified
+                        .get("memory.oom.group")
+                        .map(|value| value == "1"),
                     ..Default::default()
                 };
-                manager.resize_native_container(&req.container_id, patch).await
+                manager
+                    .resize_native_container(&req.container_id, patch)
+                    .await
             }
-        }).await.map_err(|e| Status::internal(format!("resource update task: {e}")))??;
+        })
+        .await
+        .map_err(|e| Status::internal(format!("resource update task: {e}")))??;
         Ok(Response::new(UpdateContainerResourcesResponse {}))
     }
 
@@ -1608,7 +2057,10 @@ impl RuntimeService for NautilusRuntimeService {
             .map_err(Status::from)?
         {
             if c.sandbox_kind == "vm" {
-                self.container_manager.reopen_guest_log(&c.id).await.map_err(Status::from)?;
+                self.container_manager
+                    .reopen_guest_log(&c.id)
+                    .await
+                    .map_err(Status::from)?;
             } else if let Some(path) = c.log_path {
                 let path = std::path::Path::new(&path);
                 if let Some(parent) = path.parent() {
@@ -1723,11 +2175,18 @@ impl RuntimeService for NautilusRuntimeService {
             "vm" => None,
             "runc" => {
                 if req.tty != c.tty || req.stdin && !c.open_stdin {
-                    return Err(Status::invalid_argument("attach streams do not match container stdin or TTY configuration"));
+                    return Err(Status::invalid_argument(
+                        "attach streams do not match container stdin or TTY configuration",
+                    ));
                 }
-                let init = c.pid
+                let init = c
+                    .pid
                     .and_then(|pid| crate::sandbox::runc_backend::init_io(&c.id, pid))
-                    .ok_or_else(|| Status::failed_precondition("daemon has no streams for this OCI init instance"))?;
+                    .ok_or_else(|| {
+                        Status::failed_precondition(
+                            "daemon has no streams for this OCI init instance",
+                        )
+                    })?;
                 Some(Arc::downgrade(&init))
             }
             "wasi" | "wasm" => {
@@ -1742,7 +2201,11 @@ impl RuntimeService for NautilusRuntimeService {
                 })?;
                 Some(Arc::downgrade(&init))
             }
-            _ => return Err(Status::unimplemented("init attach is unavailable for this runtime handler")),
+            _ => {
+                return Err(Status::unimplemented(
+                    "init attach is unavailable for this runtime handler",
+                ))
+            }
         };
         let url = crate::cri::streaming::attach_url(
             self.container_manager.clone(),
@@ -1780,8 +2243,16 @@ impl RuntimeService for NautilusRuntimeService {
                 req.pod_sandbox_id, pod.status
             )));
         }
-        let ports: Vec<u16> = req.port.into_iter().map(|n| u16::try_from(n).ok().filter(|p| *p > 0)
-            .ok_or_else(|| Status::invalid_argument("invalid forwarding port"))).collect::<Result<_,_>>()?;
+        let ports: Vec<u16> = req
+            .port
+            .into_iter()
+            .map(|n| {
+                u16::try_from(n)
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| Status::invalid_argument("invalid forwarding port"))
+            })
+            .collect::<Result<_, _>>()?;
         let url = crate::cri::streaming::port_forward_url(
             self.container_manager.clone(),
             self._state_manager.clone(),
@@ -1821,13 +2292,17 @@ impl RuntimeService for NautilusRuntimeService {
             !hidden.contains(&c.pod_id)
                 && (filter.id.is_empty() || filter.id == c.id)
                 && (filter.pod_sandbox_id.is_empty() || filter.pod_sandbox_id == c.pod_id)
-                && filter.label_selector.iter().all(|(k, v)| c.labels.get(k) == Some(v))
+                && filter
+                    .label_selector
+                    .iter()
+                    .all(|(k, v)| c.labels.get(k) == Some(v))
         });
         let stats = futures::stream::iter(matches)
             .map(|c| async move { self.stats_response(&c.id).await.ok() })
             .buffered(8)
             .filter_map(std::future::ready)
-            .collect().await;
+            .collect()
+            .await;
         Ok(Response::new(ListContainerStatsResponse { stats }))
     }
 
@@ -1835,9 +2310,20 @@ impl RuntimeService for NautilusRuntimeService {
         &self,
         request: Request<UpdateRuntimeConfigRequest>,
     ) -> Result<Response<UpdateRuntimeConfigResponse>, Status> {
-        if let Some(network) = request.into_inner().runtime_config.and_then(|config| config.network_config) {
-            if !network.pod_cidr.is_empty() && !self.pod_net.matches_pod_cidr(&network.pod_cidr).map_err(Status::from)? {
-                return Err(Status::failed_precondition("kubelet PodCIDR differs from the configured CNI allocation"));
+        if let Some(network) = request
+            .into_inner()
+            .runtime_config
+            .and_then(|config| config.network_config)
+        {
+            if !network.pod_cidr.is_empty()
+                && !self
+                    .pod_net
+                    .matches_pod_cidr(&network.pod_cidr)
+                    .map_err(Status::from)?
+            {
+                return Err(Status::failed_precondition(
+                    "kubelet PodCIDR differs from the configured CNI allocation",
+                ));
             }
         }
         Ok(Response::new(UpdateRuntimeConfigResponse {}))
@@ -1856,17 +2342,25 @@ impl RuntimeService for NautilusRuntimeService {
         };
         let mut names = self.sandbox_registry.list_handlers();
         names.insert(0, String::new());
-        if self.vm_ready.ready.load(std::sync::atomic::Ordering::Acquire) {
+        if self
+            .vm_ready
+            .ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             names.push("vm".into());
         }
         let recursive = self.native_recursive_read_only().await;
-        let handlers = names.into_iter().map(|name| rt::RuntimeHandler {
-            features: Some(rt::RuntimeHandlerFeatures {
-                recursive_read_only_mounts: recursive && self.sandbox_registry.canonical(&name) == "runc",
-                ..Default::default()
-            }),
-            name,
-        }).collect();
+        let handlers = names
+            .into_iter()
+            .map(|name| rt::RuntimeHandler {
+                features: Some(rt::RuntimeHandlerFeatures {
+                    recursive_read_only_mounts: recursive
+                        && self.sandbox_registry.canonical(&name) == "runc",
+                    ..Default::default()
+                }),
+                name,
+            })
+            .collect();
         Ok(Response::new(StatusResponse {
             // kubelet/crictl require BOTH conditions to consider the runtime
             // sane.
@@ -1879,7 +2373,9 @@ impl RuntimeService for NautilusRuntimeService {
                 ..Default::default()
             }),
             info: if request.into_inner().verbose {
-                [(super::AUTO_REMOVE_ANNOTATION.to_owned(), "true".to_owned())].into_iter().collect()
+                [(super::AUTO_REMOVE_ANNOTATION.to_owned(), "true".to_owned())]
+                    .into_iter()
+                    .collect()
             } else {
                 Default::default()
             },
@@ -1966,40 +2462,43 @@ impl RuntimeService for NautilusRuntimeService {
         } else {
             self._state_manager.subscribe_container_events()
         };
-        let stream = futures::stream::unfold(Some((receiver, self.images.clone())), |session| async {
-            let (mut receiver, images) = session?;
-            let event = match receiver.recv().await {
-                Ok(event) => event,
-                Err(RecvError::Closed) => return None,
-                Err(RecvError::Lagged(skipped)) => {
-                    let error = Status::resource_exhausted(format!("container event subscriber missed {skipped} events"));
-                    return Some((Err(error), None));
+        let stream =
+            futures::stream::unfold(Some((receiver, self.images.clone())), |session| async {
+                let (mut receiver, images) = session?;
+                let event = match receiver.recv().await {
+                    Ok(event) => event,
+                    Err(RecvError::Closed) => return None,
+                    Err(RecvError::Lagged(skipped)) => {
+                        let error = Status::resource_exhausted(format!(
+                            "container event subscriber missed {skipped} events"
+                        ));
+                        return Some((Err(error), None));
+                    }
+                };
+                let mut containers_statuses = Vec::with_capacity(event.containers.len());
+                for container in event.containers.iter().cloned() {
+                    let image_id = images.container_image_id(&container).await;
+                    containers_statuses.push(container_status(container, image_id));
                 }
-            };
-            let mut containers_statuses = Vec::with_capacity(event.containers.len());
-            for container in event.containers.iter().cloned() {
-                let image_id = images.container_image_id(&container).await;
-                containers_statuses.push(container_status(container, image_id));
-            }
-            let pod_sandbox_status = event.pod.clone().map(|pod| {
-                let state = sandbox_state(&pod.status);
-                pod_status(pod, state)
+                let pod_sandbox_status = event.pod.clone().map(|pod| {
+                    let state = sandbox_state(&pod.status);
+                    pod_status(pod, state)
+                });
+                let kind = match event.kind {
+                    ContainerEventKind::Created => ContainerEventType::ContainerCreatedEvent,
+                    ContainerEventKind::Started => ContainerEventType::ContainerStartedEvent,
+                    ContainerEventKind::Stopped => ContainerEventType::ContainerStoppedEvent,
+                    ContainerEventKind::Deleted => ContainerEventType::ContainerDeletedEvent,
+                };
+                let response = ContainerEventResponse {
+                    container_id: event.id.clone(),
+                    container_event_type: kind as i32,
+                    created_at: event.created_at,
+                    pod_sandbox_status,
+                    containers_statuses,
+                };
+                Some((Ok(response), Some((receiver, images))))
             });
-            let kind = match event.kind {
-                ContainerEventKind::Created => ContainerEventType::ContainerCreatedEvent,
-                ContainerEventKind::Started => ContainerEventType::ContainerStartedEvent,
-                ContainerEventKind::Stopped => ContainerEventType::ContainerStoppedEvent,
-                ContainerEventKind::Deleted => ContainerEventType::ContainerDeletedEvent,
-            };
-            let response = ContainerEventResponse {
-                container_id: event.id.clone(),
-                container_event_type: kind as i32,
-                created_at: event.created_at,
-                pod_sandbox_status,
-                containers_statuses,
-            };
-            Some((Ok(response), Some((receiver, images))))
-        });
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -2022,13 +2521,17 @@ impl RuntimeService for NautilusRuntimeService {
         let matches = pods.into_iter().filter(|p| {
             (include || !p.standalone)
                 && (filter.id.is_empty() || filter.id == p.id)
-                && filter.label_selector.iter().all(|(k, v)| p.labels.get(k) == Some(v))
+                && filter
+                    .label_selector
+                    .iter()
+                    .all(|(k, v)| p.labels.get(k) == Some(v))
         });
         let stats = futures::stream::iter(matches)
             .map(|p| async move { self.pod_stats_response(&p.id).await.ok() })
             .buffered(8)
             .filter_map(std::future::ready)
-            .collect().await;
+            .collect()
+            .await;
         Ok(Response::new(ListPodSandboxStatsResponse { stats }))
     }
 
@@ -2069,7 +2572,11 @@ impl RuntimeService for NautilusRuntimeService {
         use crate::proto::runtime::v1 as rt;
         Ok(Response::new(RuntimeConfigResponse {
             linux: Some(rt::LinuxRuntimeConfiguration {
-                cgroup_driver: if self._config.runtime.runc.systemd_cgroup { rt::CgroupDriver::Systemd } else { rt::CgroupDriver::Cgroupfs } as i32,
+                cgroup_driver: if self._config.runtime.runc.systemd_cgroup {
+                    rt::CgroupDriver::Systemd
+                } else {
+                    rt::CgroupDriver::Cgroupfs
+                } as i32,
             }),
         }))
     }
@@ -2126,7 +2633,9 @@ impl RuntimeService for NautilusRuntimeService {
         request: Request<StreamPodSandboxStatsRequest>,
     ) -> Result<Response<Self::StreamPodSandboxStatsStream>, Status> {
         let reply = self
-            .list_pod_sandbox_stats(request.map(|r| ListPodSandboxStatsRequest { filter: r.filter }))
+            .list_pod_sandbox_stats(
+                request.map(|r| ListPodSandboxStatsRequest { filter: r.filter }),
+            )
             .await?
             .into_inner();
         Ok(Response::new(batches(reply.stats, |pod_sandbox_stats| {
@@ -2144,9 +2653,12 @@ impl RuntimeService for NautilusRuntimeService {
             .list_pod_sandbox_metrics(request.map(|_| ListPodSandboxMetricsRequest {}))
             .await?
             .into_inner();
-        Ok(Response::new(batches(reply.pod_metrics, |pod_sandbox_metrics| {
-            StreamPodSandboxMetricsResponse { pod_sandbox_metrics }
-        })))
+        Ok(Response::new(batches(
+            reply.pod_metrics,
+            |pod_sandbox_metrics| StreamPodSandboxMetricsResponse {
+                pod_sandbox_metrics,
+            },
+        )))
     }
 
     async fn update_pod_sandbox_resources(
@@ -2247,7 +2759,11 @@ mod sandbox_status_tests {
     fn explicit_user_namespace_requests_never_fall_back_to_node_credentials() {
         let mut options = NamespaceOption::default();
         assert!(validate_user_namespace(Some(&options)).is_ok());
-        for mode in [NamespaceMode::Pod, NamespaceMode::Container, NamespaceMode::Target] {
+        for mode in [
+            NamespaceMode::Pod,
+            NamespaceMode::Container,
+            NamespaceMode::Target,
+        ] {
             options.userns_options = Some(UserNamespace {
                 mode: mode as i32,
                 ..Default::default()
@@ -2297,12 +2813,28 @@ mod sandbox_status_tests {
 
     #[test]
     fn sandbox_state_filter_matches_status_projection() {
-        for status in [PodStatus::Pending, PodStatus::Running, PodStatus::Succeeded, PodStatus::Failed, PodStatus::Unknown] {
-            let ready = PodSandboxStateValue { state: PodSandboxState::SandboxReady as i32 };
-            let not_ready = PodSandboxStateValue { state: PodSandboxState::SandboxNotready as i32 };
+        for status in [
+            PodStatus::Pending,
+            PodStatus::Running,
+            PodStatus::Succeeded,
+            PodStatus::Failed,
+            PodStatus::Unknown,
+        ] {
+            let ready = PodSandboxStateValue {
+                state: PodSandboxState::SandboxReady as i32,
+            };
+            let not_ready = PodSandboxStateValue {
+                state: PodSandboxState::SandboxNotready as i32,
+            };
             assert!(matches_sandbox_state(None, &status));
-            assert_eq!(matches_sandbox_state(Some(&ready), &status), status == PodStatus::Running);
-            assert_eq!(matches_sandbox_state(Some(&not_ready), &status), status != PodStatus::Running);
+            assert_eq!(
+                matches_sandbox_state(Some(&ready), &status),
+                status == PodStatus::Running
+            );
+            assert_eq!(
+                matches_sandbox_state(Some(&not_ready), &status),
+                status != PodStatus::Running
+            );
         }
     }
 }
@@ -2361,8 +2893,11 @@ mod container_event_tests {
                         ..Default::default()
                     }),
                     annotations: auto_remove
-                        .then(|| [(super::super::AUTO_REMOVE_ANNOTATION.into(), "true".into())]
-                            .into_iter().collect())
+                        .then(|| {
+                            [(super::super::AUTO_REMOVE_ANNOTATION.into(), "true".into())]
+                                .into_iter()
+                                .collect()
+                        })
                         .unwrap_or_default(),
                     image: Some(ImageSpec {
                         image: module.display().to_string(),
@@ -2484,27 +3019,44 @@ mod container_event_tests {
         let pod = create_wasi(&service, &kubernetes, &module, "kubernetes", false).await;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), kube_events.next())
-                .await.unwrap().unwrap().unwrap().container_id,
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .container_id,
             pod,
         );
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), cli_events.next())
-                .await.unwrap().unwrap().unwrap().container_id,
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .container_id,
             local,
         );
         let pods = service
             .list_pod_sandbox(Request::new(ListPodSandboxRequest::default()))
-            .await.unwrap().into_inner().items;
+            .await
+            .unwrap()
+            .into_inner()
+            .items;
         assert_eq!(pods.len(), 1);
         assert_eq!(pods[0].id, kubernetes);
         let containers = service
             .list_containers(Request::new(ListContainersRequest::default()))
-            .await.unwrap().into_inner().containers;
+            .await
+            .unwrap()
+            .into_inner()
+            .containers;
         assert_eq!(containers.len(), 1);
         assert_eq!(containers[0].id, pod);
         let visible = service
             .list_containers(standalone_request(ListContainersRequest::default()))
-            .await.unwrap().into_inner().containers;
+            .await
+            .unwrap()
+            .into_inner()
+            .containers;
         assert_eq!(visible.len(), 2);
         assert!(visible.iter().any(|item| item.id == local));
     }
@@ -2514,25 +3066,56 @@ mod container_event_tests {
         let (_tmp, service, module) = setup();
         service.start_auto_removal().await;
         let mut requested = wasi_pod_request();
-        requested.config.as_mut().unwrap().annotations.insert(
-            super::super::AUTO_REMOVE_ANNOTATION.into(), "true".into(),
-        );
-        let regular = service.run_pod_sandbox(Request::new(requested.clone()))
-            .await.unwrap().into_inner().pod_sandbox_id;
-        let automatic = service.run_pod_sandbox(standalone_request(requested))
-            .await.unwrap().into_inner().pod_sandbox_id;
+        requested
+            .config
+            .as_mut()
+            .unwrap()
+            .annotations
+            .insert(super::super::AUTO_REMOVE_ANNOTATION.into(), "true".into());
+        let regular = service
+            .run_pod_sandbox(Request::new(requested.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .pod_sandbox_id;
+        let automatic = service
+            .run_pod_sandbox(standalone_request(requested))
+            .await
+            .unwrap()
+            .into_inner()
+            .pod_sandbox_id;
         for pod in [&regular, &automatic] {
             let id = create_wasi(&service, pod, &module, "quick-exit", true).await;
-            service.start_container(Request::new(StartContainerRequest { container_id: id }))
-                .await.unwrap();
+            service
+                .start_container(Request::new(StartContainerRequest { container_id: id }))
+                .await
+                .unwrap();
         }
         tokio::time::timeout(Duration::from_secs(5), async {
-            while service.pod_manager.get_pod_state(&automatic).await.unwrap().is_some() {
+            while service
+                .pod_manager
+                .get_pod_state(&automatic)
+                .await
+                .unwrap()
+                .is_some()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
-        assert!(service.container_manager.list_containers_in_pod(&automatic).await.unwrap().is_empty());
-        assert!(service.pod_manager.get_pod_state(&regular).await.unwrap().is_some());
+        })
+        .await
+        .unwrap();
+        assert!(service
+            .container_manager
+            .list_containers_in_pod(&automatic)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(service
+            .pod_manager
+            .get_pod_state(&regular)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
@@ -2691,9 +3274,17 @@ mod implicit_cleanup_tests {
         let config = Arc::new(config);
         let state = Arc::new(StateManager::new(tmp.path().join("state")).unwrap());
         let registry = Arc::new(SandboxRegistry::new(&config).unwrap());
-        let containers = Arc::new(ContainerManager::new(config.clone(), state.clone(), registry.clone()));
+        let containers = Arc::new(ContainerManager::new(
+            config.clone(),
+            state.clone(),
+            registry.clone(),
+        ));
         let service = NautilusRuntimeService {
-            pod_manager: Arc::new(PodManager::new(config.clone(), state.clone(), containers.clone())),
+            pod_manager: Arc::new(PodManager::new(
+                config.clone(),
+                state.clone(),
+                containers.clone(),
+            )),
             container_manager: containers,
             sandbox_registry: registry,
             pod_net: Arc::new(PodNet::new(config.clone())),
@@ -2705,50 +3296,122 @@ mod implicit_cleanup_tests {
             _state_manager: state,
         };
         for (namespace, has_sibling, should_remove) in [
-            ("default", false, false), ("ctl", true, false), ("ctl", false, true),
+            ("default", false, false),
+            ("ctl", true, false),
+            ("ctl", false, true),
         ] {
-            let id = service.run_pod_sandbox(Request::new(RunPodSandboxRequest {
-                config: Some(PodSandboxConfig {
-                    metadata: Some(PodSandboxMetadata { namespace: namespace.into(), ..Default::default() }),
-                    labels: [("nautilus.ctl".into(), "true".into())].into_iter().collect(),
-                    ..Default::default()
-                }),
-                runtime_handler: "wasi".into(),
-            })).await.unwrap().into_inner().pod_sandbox_id;
+            let id = service
+                .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+                    config: Some(PodSandboxConfig {
+                        metadata: Some(PodSandboxMetadata {
+                            namespace: namespace.into(),
+                            ..Default::default()
+                        }),
+                        labels: [("nautilus.ctl".into(), "true".into())]
+                            .into_iter()
+                            .collect(),
+                        ..Default::default()
+                    }),
+                    runtime_handler: "wasi".into(),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .pod_sandbox_id;
             if has_sibling {
                 let module = tmp.path().join("sibling.wasm");
                 std::fs::write(&module, b"\0asm\x01\0\0\0").unwrap();
-                let cid = service.create_container(Request::new(CreateContainerRequest {
-                    pod_sandbox_id: id.clone(),
-                    config: Some(ContainerConfig {
-                        metadata: Some(ContainerMetadata { name: "sibling".into(), ..Default::default() }),
-                        image: Some(ImageSpec { image: module.display().to_string(), ..Default::default() }),
+                let cid = service
+                    .create_container(Request::new(CreateContainerRequest {
+                        pod_sandbox_id: id.clone(),
+                        config: Some(ContainerConfig {
+                            metadata: Some(ContainerMetadata {
+                                name: "sibling".into(),
+                                ..Default::default()
+                            }),
+                            image: Some(ImageSpec {
+                                image: module.display().to_string(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                })).await.unwrap().into_inner().container_id;
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .container_id;
                 // Model the state of a sibling restarted since the client's list snapshot.
-                let mut restarted = service._state_manager.get_container_state(&cid).await.unwrap().unwrap();
+                let mut restarted = service
+                    ._state_manager
+                    .get_container_state(&cid)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 restarted.id = uuid::Uuid::new_v4().to_string();
                 restarted.status = ContainerStatus::Running;
-                service._state_manager.save_container_state(&restarted).await.unwrap();
+                service
+                    ._state_manager
+                    .save_container_state(&restarted)
+                    .await
+                    .unwrap();
                 for condition in ["exited", "not-running"] {
-                    let mut rm = Request::new(RemoveContainerRequest { container_id: restarted.id.clone() });
-                    rm.metadata_mut().insert("nautilus-remove-if", tonic::metadata::MetadataValue::from_static(condition));
-                    assert_eq!(service.remove_container(rm).await.unwrap_err().code(), tonic::Code::FailedPrecondition);
+                    let mut rm = Request::new(RemoveContainerRequest {
+                        container_id: restarted.id.clone(),
+                    });
+                    rm.metadata_mut().insert(
+                        "nautilus-remove-if",
+                        tonic::metadata::MetadataValue::from_static(condition),
+                    );
+                    assert_eq!(
+                        service.remove_container(rm).await.unwrap_err().code(),
+                        tonic::Code::FailedPrecondition
+                    );
                 }
-                assert!(service._state_manager.get_container_state(&restarted.id).await.unwrap().is_some());
+                assert!(service
+                    ._state_manager
+                    .get_container_state(&restarted.id)
+                    .await
+                    .unwrap()
+                    .is_some());
             }
-            let mut conditional = Request::new(RemovePodSandboxRequest { pod_sandbox_id: id.clone() });
-            conditional.metadata_mut().insert("nautilus-if-implicit-empty", "true".parse().unwrap());
+            let mut conditional = Request::new(RemovePodSandboxRequest {
+                pod_sandbox_id: id.clone(),
+            });
+            conditional
+                .metadata_mut()
+                .insert("nautilus-if-implicit-empty", "true".parse().unwrap());
             service.remove_pod_sandbox(conditional).await.unwrap();
-            assert_eq!(service.pod_manager.get_pod_state(&id).await.unwrap().is_none(), should_remove);
+            assert_eq!(
+                service
+                    .pod_manager
+                    .get_pod_state(&id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                should_remove
+            );
             // Unconditional CRI removes a Running sandbox and its containers; repeat is a no-op.
             for _ in 0..2 {
-                service.remove_pod_sandbox(Request::new(RemovePodSandboxRequest { pod_sandbox_id: id.clone() })).await.unwrap();
+                service
+                    .remove_pod_sandbox(Request::new(RemovePodSandboxRequest {
+                        pod_sandbox_id: id.clone(),
+                    }))
+                    .await
+                    .unwrap();
             }
-            assert!(service.container_manager.list_containers_in_pod(&id).await.unwrap().is_empty());
-            assert!(service.pod_manager.get_pod_state(&id).await.unwrap().is_none());
+            assert!(service
+                .container_manager
+                .list_containers_in_pod(&id)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(service
+                .pod_manager
+                .get_pod_state(&id)
+                .await
+                .unwrap()
+                .is_none());
         }
     }
 }

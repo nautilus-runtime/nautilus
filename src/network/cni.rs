@@ -1,4 +1,4 @@
-use crate::core::{Result, Error};
+use crate::core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -75,7 +75,7 @@ impl CniPlugin {
             path: PathBuf::from(path),
         }
     }
-    
+
     pub async fn add_network(
         &self,
         config: &CniConfig,
@@ -85,7 +85,7 @@ impl CniPlugin {
     ) -> Result<CniResult> {
         let config_json = serde_json::to_string(config)
             .map_err(|e| Error::Network(format!("Failed to serialize CNI config: {}", e)))?;
-        
+
         let mut cmd = AsyncCommand::new(&self.path);
         cmd.env("CNI_COMMAND", "ADD")
             .env("CNI_CONTAINERID", container_id)
@@ -95,33 +95,38 @@ impl CniPlugin {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        
-        let mut child = cmd.spawn()
+
+        let mut child = cmd
+            .spawn()
             .map_err(|e| Error::Network(format!("Failed to spawn CNI plugin: {}", e)))?;
-        
+
         if let Some(stdin) = child.stdin.as_mut() {
             use tokio::io::AsyncWriteExt;
-            stdin.write_all(config_json.as_bytes()).await
+            stdin
+                .write_all(config_json.as_bytes())
+                .await
                 .map_err(|e| Error::Network(format!("Failed to write CNI config: {}", e)))?;
         }
-        
-        let output = child.wait_with_output().await
+
+        let output = child
+            .wait_with_output()
+            .await
             .map_err(|e| Error::Network(format!("CNI plugin execution failed: {}", e)))?;
-        
+
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::Network(format!("CNI plugin failed: {}", stderr)));
         }
-        
+
         let result_json = String::from_utf8(output.stdout)
             .map_err(|e| Error::Network(format!("Invalid CNI output: {}", e)))?;
-        
+
         let result: CniResult = serde_json::from_str(&result_json)
             .map_err(|e| Error::Network(format!("Failed to parse CNI result: {}", e)))?;
-        
+
         Ok(result)
     }
-    
+
     pub async fn del_network(
         &self,
         config: &CniConfig,
@@ -131,7 +136,7 @@ impl CniPlugin {
     ) -> Result<()> {
         let config_json = serde_json::to_string(config)
             .map_err(|e| Error::Network(format!("Failed to serialize CNI config: {}", e)))?;
-        
+
         let mut cmd = AsyncCommand::new(&self.path);
         cmd.env("CNI_COMMAND", "DEL")
             .env("CNI_CONTAINERID", container_id)
@@ -141,27 +146,32 @@ impl CniPlugin {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        
-        let mut child = cmd.spawn()
+
+        let mut child = cmd
+            .spawn()
             .map_err(|e| Error::Network(format!("Failed to spawn CNI plugin: {}", e)))?;
-        
+
         if let Some(stdin) = child.stdin.as_mut() {
             use tokio::io::AsyncWriteExt;
-            stdin.write_all(config_json.as_bytes()).await
+            stdin
+                .write_all(config_json.as_bytes())
+                .await
                 .map_err(|e| Error::Network(format!("Failed to write CNI config: {}", e)))?;
         }
-        
-        let output = child.wait_with_output().await
+
+        let output = child
+            .wait_with_output()
+            .await
             .map_err(|e| Error::Network(format!("CNI plugin execution failed: {}", e)))?;
-        
+
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::Network(format!("CNI plugin failed: {}", stderr)));
         }
-        
+
         Ok(())
     }
-    
+
     pub async fn check_network(
         &self,
         config: &CniConfig,
@@ -171,7 +181,7 @@ impl CniPlugin {
     ) -> Result<()> {
         let config_json = serde_json::to_string(config)
             .map_err(|e| Error::Network(format!("Failed to serialize CNI config: {}", e)))?;
-        
+
         let mut cmd = AsyncCommand::new(&self.path);
         cmd.env("CNI_COMMAND", "CHECK")
             .env("CNI_CONTAINERID", container_id)
@@ -181,24 +191,29 @@ impl CniPlugin {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        
-        let mut child = cmd.spawn()
+
+        let mut child = cmd
+            .spawn()
             .map_err(|e| Error::Network(format!("Failed to spawn CNI plugin: {}", e)))?;
-        
+
         if let Some(stdin) = child.stdin.as_mut() {
             use tokio::io::AsyncWriteExt;
-            stdin.write_all(config_json.as_bytes()).await
+            stdin
+                .write_all(config_json.as_bytes())
+                .await
                 .map_err(|e| Error::Network(format!("Failed to write CNI config: {}", e)))?;
         }
-        
-        let output = child.wait_with_output().await
+
+        let output = child
+            .wait_with_output()
+            .await
             .map_err(|e| Error::Network(format!("CNI plugin execution failed: {}", e)))?;
-        
+
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::Network(format!("CNI plugin failed: {}", stderr)));
         }
-        
+
         Ok(())
     }
 }

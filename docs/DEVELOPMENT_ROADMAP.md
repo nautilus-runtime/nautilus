@@ -12,26 +12,28 @@
 | CRI 指标 | 原生 OCI 和 VM 通过 kubelet 暴露 cAdvisor 兼容指标。VM 包含可归属的 guest 文件系统、进程和 Pod 网卡，设备 I/O 取决于 guest 的块设备。 [CRI 验证记录](CRITEST_RESULTS.md) |
 | 网络与安全 | 原生 OCI 支持 CNI、hostPort、seccomp 和 AppArmor。Pod VM 当前使用 IPv4 bridge 和 host-local CNI。Wasm 策略可在创建 Pod、创建容器和启动容器时检查请求。[架构](ARCHITECTURE.md) · [VM 设计](VM_RUNTIME.md) |
 
-默认 libcontainer 驱动完整未过滤的 `critest` v1.37.0 在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，结果为 **118 通过、0 失败、24 跳过**。同轮 Linux 串行 Rust 测试 164 通过、0 失败、8 项忽略。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
+默认 libcontainer 和外部 runc 分别运行完整未过滤的 `critest` v1.37.0，各自在同一隔离 Unix socket 上验证 RuntimeService 与 ImageService，各 **118 通过、0 失败、24 跳过**。同轮 Linux 串行 Rust 测试 171 通过、0 失败。常规测试忽略的 8 项均在特权环境单独通过。5 项可选基准测试在两个驱动上分别通过。Pod VM 流式恢复用上游 `crictl` 另行验证。两套测试的覆盖范围和历史 v1.31.1 基线均见[验证记录](CRITEST_RESULTS.md)。
 
-## 待完成工作
+## 后续能力与验收边界
 
-[CRI 功能跟踪 #36](https://github.com/nautilus-runtime/nautilus/issues/36) 及其子任务按后端定义验收条件。
+[CRI 功能跟踪 #36](https://github.com/nautilus-runtime/nautilus/issues/36) 及下列两个子任务已关闭。表中列出既有验收范围和需要另行设计的扩展。
 
 | 工作 | 剩余范围 |
 |---|---|
+| NRI 插件 | 13 项测试需要 NRI 服务与插件套接字。当前没有实现插件注册和生命周期回调。 |
+| Pod 用户命名空间 | 6 项测试需要用户命名空间、UID/GID 映射和挂载隔离。当前不声明支持，拒绝不支持的映射。 |
 | [资源原地调整 #41](https://github.com/nautilus-runtime/nautilus/issues/41) | 已验证原生 OCI 与固定容量 VM 中的容器限额调整、Pod 通知、回滚和 daemon 重启。VM 的 vCPU 与 RAM 热插拔、WASI 资源更新待评估。 |
 | [Checkpoint 与 Restore #42](https://github.com/nautilus-runtime/nautilus/issues/42) | 外部 runc 在同节点通过单容器取证、Pod 一致冻结、普通根目录与进程捕获和延迟启动验收。OverlayFS、外部卷、跨节点、VM 和 WASI 恢复尚未支持。 |
 
 2026-11-24 的 BusyBox OCI 对照中，预热串行创建加启动 P95 为 47.3 ms，四路并发为 92.2 ms。Pod VM 在单节点连续完成 6 波，每波 16 路并发启动与回收，共 96 个 Pod、960 次热 ExecSync，整波回收 P95 为 812 ms。长时间运行和容量上限仍待测量。[原生 OCI 测量](PERFORMANCE.md) · [Pod VM 测量](VM_AGENT_LOOP.md)
 
-2026 年 8 月还记录了 e2e 等待 `wait4` 偶发挂起、libcontainer 的 DEBUG 日志进入 exec 输出。后续复查应保留负载、日志级别和阻塞点，便于与近期的 VM streaming 及并发回收问题区分。
+2026 年 8 月还记录了 e2e 等待 `wait4` 偶发挂起、libcontainer 的 DEBUG 日志进入 exec 输出。本轮修复了可复现的并发 ExecSync 环境锁等待、终端启动失败泄漏和日志混入问题，详见[复验记录](CRITEST_RESULTS.md)。早期挂起缺少相同阻塞点的证据，无法确认根因一致。
 
 中长期候选方向包括 Wasm 策略的 WIT/component 接口、镜像签名与验签、镜像 GC、状态存储评估、机密计算和兼容性认证。GPU 透传单独跟踪，已有 CPU/KVM 数据的覆盖范围见 [VM 设计](VM_RUNTIME.md)。
 
 ## 验证要求
 
-按 [AGENTS.md](../AGENTS.md) 在 Linux 运行 `cargo fmt --check`、`cargo clippy --locked -- -D warnings` 和 `cargo test --locked`。2026-11-25 的严格 Clippy 检查仍有 29 项基线诊断，格式检查涉及 31 个基线文件。
+按 [AGENTS.md](../AGENTS.md) 在 Linux 运行 `cargo fmt --check`、`cargo clippy --locked -- -D warnings` 和 `cargo test --locked`。2026-12-14 已通过格式与严格 Clippy 检查。特权用例需要按场景选择 guest 镜像，详见[验证记录](CRITEST_RESULTS.md)。
 
 本轮稳定性验证覆盖 [VM 流式交互恢复](https://github.com/nautilus-runtime/nautilus/issues/65)、[16 路 VM Pod 并发回收](https://github.com/nautilus-runtime/nautilus/issues/66) 与 [CRI 日志轮转时保留新日志](https://github.com/nautilus-runtime/nautilus/issues/68)。各轮环境、结果及限制见[验证记录](CRITEST_RESULTS.md)。
 

@@ -113,7 +113,13 @@ pub(super) fn manifest_cache_path(config: &Config, reference: &Reference) -> Pat
     let safe: String = reference
         .whole()
         .chars()
-        .map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     dir.join(format!("{safe}.json"))
 }
@@ -219,7 +225,8 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<()> {
 fn verify_size(bytes: &[u8], expected: i64) -> Result<()> {
     if usize::try_from(expected) != Ok(bytes.len()) {
         return Err(Error::Image(format!(
-            "OCI descriptor size mismatch: expected {expected}, got {}", bytes.len()
+            "OCI descriptor size mismatch: expected {expected}, got {}",
+            bytes.len()
         )));
     }
     Ok(())
@@ -239,7 +246,10 @@ async fn pull_manifest(
         verify_size(&body, size)?;
     }
     verify_digest(&body, &reported_digest)?;
-    if let Some(expected) = reference.digest().filter(|expected| *expected != reported_digest) {
+    if let Some(expected) = reference
+        .digest()
+        .filter(|expected| *expected != reported_digest)
+    {
         verify_digest(&body, expected)?;
     }
     let manifest = serde_json::from_slice(&body)
@@ -249,9 +259,14 @@ async fn pull_manifest(
         OciManifest::ImageIndex(index) => (index.schema_version, index.media_type.as_deref()),
     };
     if schema != 2 || media_type.is_some_and(|media| !MANIFEST_MEDIA_TYPES.contains(&media)) {
-        return Err(Error::Image(format!("unsupported OCI manifest format for {reference}")));
+        return Err(Error::Image(format!(
+            "unsupported OCI manifest format for {reference}"
+        )));
     }
-    Ok((manifest, reference.digest().map_or(reported_digest, str::to_owned)))
+    Ok((
+        manifest,
+        reference.digest().map_or(reported_digest, str::to_owned),
+    ))
 }
 
 async fn pull_image_manifest(
@@ -265,13 +280,19 @@ async fn pull_image_manifest(
         OciManifest::ImageIndex(index) => {
             let entry = current_platform_resolver(&index.manifests)
                 .and_then(|digest| index.manifests.iter().find(|entry| entry.digest == digest))
-                .ok_or_else(|| Error::Image(format!("no image in {reference} matches this node")))?;
+                .ok_or_else(|| {
+                    Error::Image(format!("no image in {reference} matches this node"))
+                })?;
             let pinned = Reference::with_digest(
-                reference.registry().into(), reference.repository().into(), entry.digest.clone(),
+                reference.registry().into(),
+                reference.repository().into(),
+                entry.digest.clone(),
             );
             match pull_manifest(client, &pinned, auth, Some(entry.size)).await? {
                 (OciManifest::Image(image), digest) => Ok((image, digest)),
-                _ => Err(Error::Image(format!("expected an image manifest at {pinned}"))),
+                _ => Err(Error::Image(format!(
+                    "expected an image manifest at {pinned}"
+                ))),
             }
         }
     }
@@ -349,7 +370,11 @@ impl CachedImage {
             manifest_digest: manifest_digest.clone(),
         };
         let json = serde_json::to_vec(&cache_file)?;
-        let immutable = Reference::with_digest(reference.registry().to_owned(), reference.repository().to_owned(), manifest_digest.clone());
+        let immutable = Reference::with_digest(
+            reference.registry().to_owned(),
+            reference.repository().to_owned(),
+            manifest_digest.clone(),
+        );
         super::atomic_write(&manifest_cache_path(config, &immutable), &json).await?;
         if publish_ref && reference != &immutable {
             super::atomic_write(&manifest_cache_path(config, reference), &json).await?;
@@ -368,9 +393,7 @@ impl CachedImage {
         let cfg = self.config.config.as_ref();
         ImageWorkload {
             image_id: self.image_id.clone(),
-            entrypoint: cfg
-                .and_then(|c| c.entrypoint.clone())
-                .unwrap_or_default(),
+            entrypoint: cfg.and_then(|c| c.entrypoint.clone()).unwrap_or_default(),
             cmd: cfg.and_then(|c| c.cmd.clone()).unwrap_or_default(),
             env: cfg.and_then(|c| c.env.clone()).unwrap_or_default(),
             user: cfg.and_then(|c| c.user.clone()).unwrap_or_default(),
@@ -383,24 +406,36 @@ impl CachedImage {
 
 /// Make sure all layers of `image_ref` are present in the local cache.
 /// Callers that only need compressed layers can skip preparing a runtime snapshot.
-pub async fn prefetch_layers(config: &Config, image_ref: &str, auth: RegistryAuth) -> Result<String> {
+pub async fn prefetch_layers(
+    config: &Config,
+    image_ref: &str,
+    auth: RegistryAuth,
+) -> Result<String> {
     Ok(fetch_for_pull(config, image_ref, auth).await?.0)
 }
 
-async fn fetch_for_pull(config: &Config, image_ref: &str, auth: RegistryAuth) -> Result<(String, CachedImage)> {
+async fn fetch_for_pull(
+    config: &Config,
+    image_ref: &str,
+    auth: RegistryAuth,
+) -> Result<(String, CachedImage)> {
     let reference = resolve_ref(config, image_ref)?;
     if let Some(cached) = cached_for_pull(config, &reference).await? {
         return Ok((reference.whole(), cached));
     }
     let cached = CachedImage::fetch(config, &client(&reference), &reference, &auth, false).await?;
     let pinned = Reference::with_digest(
-        reference.registry().to_owned(), reference.repository().to_owned(), cached.manifest_digest.clone(),
+        reference.registry().to_owned(),
+        reference.repository().to_owned(),
+        cached.manifest_digest.clone(),
     );
     Ok((pinned.whole(), cached))
 }
 
 pub(super) async fn stage_pull(
-    config: &Config, image_ref: &str, auth: RegistryAuth,
+    config: &Config,
+    image_ref: &str,
+    auth: RegistryAuth,
 ) -> Result<(String, Option<super::snapshot::StagedTree>)> {
     let (pinned, cached) = fetch_for_pull(config, image_ref, auth).await?;
     if !config.storage.overlay.enabled {
@@ -410,20 +445,31 @@ pub(super) async fn stage_pull(
     let options = config.storage.overlay.mount_options.clone();
     let image_dir = config.storage.image_dir.clone();
     let staged = tokio::task::spawn_blocking(move || {
-        super::snapshot::stage_pull(&dir, &cached.snapshot_key()?, &options, |dst| cached.unpack(dst, &image_dir))
-    }).await.map_err(|e| Error::Storage(format!("stage rootfs snapshot: {e}")))??;
+        super::snapshot::stage_pull(&dir, &cached.snapshot_key()?, &options, |dst| {
+            cached.unpack(dst, &image_dir)
+        })
+    })
+    .await
+    .map_err(|e| Error::Storage(format!("stage rootfs snapshot: {e}")))??;
     Ok((pinned, Some(staged)))
 }
 
 /// After the index intent is durable, publish the downloaded immutable
 /// manifest under its requested reference. This operation can be replayed.
 pub(super) async fn publish_cached(
-    config: &Config, image_ref: &str, requested: &str, pinned: &str,
-    prepare_snapshot: bool, staged: Option<super::snapshot::StagedTree>, update: super::image::IndexGuard,
+    config: &Config,
+    image_ref: &str,
+    requested: &str,
+    pinned: &str,
+    prepare_snapshot: bool,
+    staged: Option<super::snapshot::StagedTree>,
+    update: super::image::IndexGuard,
 ) -> Result<ImageFacts> {
     let pinned = parse_ref(pinned)?;
     let requested = parse_ref(requested)?;
-    let cached = load_cached(config, &pinned).await.ok_or_else(|| Error::Image(format!("missing cached manifest for {pinned}")))?;
+    let cached = load_cached(config, &pinned)
+        .await
+        .ok_or_else(|| Error::Image(format!("missing cached manifest for {pinned}")))?;
     let facts = cached.facts(image_ref);
     let dir = config.storage.container_dir.clone();
     let overlay = config.storage.overlay.clone();
@@ -432,14 +478,19 @@ pub(super) async fn publish_cached(
         let _guard = update;
         if prepare_snapshot && overlay.enabled {
             super::snapshot::publish_pull(
-                &dir, &cached.snapshot_key()?, &overlay.mount_options, staged,
+                &dir,
+                &cached.snapshot_key()?,
+                &overlay.mount_options,
+                staged,
                 |dst| cached.unpack(dst, &image_dir),
             )?;
         } else {
             super::snapshot::retain(&dir, &facts.config_digest, &facts.manifest_digest)?;
         }
         Ok(facts)
-    }).await.map_err(|e| Error::Storage(format!("publish rootfs snapshot: {e}")))??;
+    })
+    .await
+    .map_err(|e| Error::Storage(format!("publish rootfs snapshot: {e}")))??;
     if requested != pinned {
         let data = tokio::fs::read(manifest_cache_path(config, &pinned)).await?;
         super::atomic_write(&manifest_cache_path(config, &requested), &data).await?;
@@ -458,18 +509,27 @@ async fn cached_for_pull(config: &Config, reference: &Reference) -> Result<Optio
 
 /// Capture both digests and publish the immutable alias from one read of
 /// the tag. Concurrent refreshes can replace that tag after we open it.
-async fn pin_cached_tag(config: &Config, reference: &Reference) -> Result<Option<(String, String)>> {
+async fn pin_cached_tag(
+    config: &Config,
+    reference: &Reference,
+) -> Result<Option<(String, String)>> {
     let json = match tokio::fs::read(manifest_cache_path(config, reference)).await {
         Ok(data) => data,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let Ok(old) = serde_json::from_slice::<CachedManifestFile>(&json) else { return Ok(None) };
+    let Ok(old) = serde_json::from_slice::<CachedManifestFile>(&json) else {
+        return Ok(None);
+    };
     let digest = reference.digest().unwrap_or(&old.manifest_digest);
     if digest.is_empty() || (!old.manifest_digest.is_empty() && old.manifest_digest != digest) {
         return Ok(None);
     }
-    let pinned = Reference::with_digest(reference.registry().to_owned(), reference.repository().to_owned(), digest.to_owned());
+    let pinned = Reference::with_digest(
+        reference.registry().to_owned(),
+        reference.repository().to_owned(),
+        digest.to_owned(),
+    );
     let alias = manifest_cache_path(config, &pinned);
     if reference != &pinned && !tokio::fs::try_exists(&alias).await? {
         super::atomic_write(&alias, &json).await?;
@@ -482,11 +542,17 @@ async fn pin_cached_tag(config: &Config, reference: &Reference) -> Result<Option
     Ok(Some((image_id, digest.to_owned())))
 }
 
-pub(super) async fn cached_manifest_for_id(config: &Config, image_ref: &str, id: &str) -> Result<Option<String>> {
+pub(super) async fn cached_manifest_for_id(
+    config: &Config,
+    image_ref: &str,
+    id: &str,
+) -> Result<Option<String>> {
     let reference = resolve_ref(config, image_ref)?;
-    Ok(pin_cached_tag(config, &reference).await?.and_then(|(config_digest, manifest_digest)| {
-        (config_digest == id).then_some(manifest_digest)
-    }))
+    Ok(pin_cached_tag(config, &reference)
+        .await?
+        .and_then(|(config_digest, manifest_digest)| {
+            (config_digest == id).then_some(manifest_digest)
+        }))
 }
 
 /// Registry-level facts derivable from the cached manifest/config without
@@ -517,7 +583,11 @@ pub(super) async fn cached_image_facts(config: &Config, image_ref: &str) -> Opti
 /// the docker-parity identity fields. Offline cache hits never need network;
 /// misses fetch with the given `auth` (Anonymous for status enrichment, the
 /// CRI credential set during PullImage).
-pub async fn image_facts(config: &Config, image_ref: &str, auth: RegistryAuth) -> Result<ImageFacts> {
+pub async fn image_facts(
+    config: &Config,
+    image_ref: &str,
+    auth: RegistryAuth,
+) -> Result<ImageFacts> {
     let reference = resolve_ref(config, image_ref)?;
     let cached = match load_cached(config, &reference).await {
         Some(c) => c,
@@ -551,8 +621,10 @@ impl CachedImage {
             "created": self.config.created.map(|c| c.to_rfc3339()),
             "size": dir_size(dst),
         });
-        let sidecar = image_dir.join(format!("{}.nmeta",
-            super::image::safe_image_name(&self.image_id)));
+        let sidecar = image_dir.join(format!(
+            "{}.nmeta",
+            super::image::safe_image_name(&self.image_id)
+        ));
         // Size is optional display metadata. Never expose a partial JSON file.
         if let Ok(mut file) = tempfile::NamedTempFile::new_in(image_dir) {
             if serde_json::to_writer(&mut file, &meta).is_ok() {
@@ -563,7 +635,12 @@ impl CachedImage {
     }
 
     fn facts(&self, image_ref: &str) -> ImageFacts {
-        let size = self.manifest.layers.iter().map(|d| d.size.max(0) as u64).sum::<u64>()
+        let size = self
+            .manifest
+            .layers
+            .iter()
+            .map(|d| d.size.max(0) as u64)
+            .sum::<u64>()
             + self.manifest.config.size.max(0) as u64;
         // A digest reference already names the manifest digest; legacy caches
         // that never stored it can still serve RepoDigests for such refs.
@@ -595,7 +672,9 @@ fn dir_size(root: &std::path::Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in rd.flatten() {
             let path = entry.path();
             match entry.file_type() {
@@ -668,14 +747,7 @@ async fn prepare_root_inner(
             // to be pulled (with credentials) beforehand — anonymous covers
             // public registries.
             let c = client(&reference);
-            CachedImage::fetch(
-                config,
-                &c,
-                &reference,
-                &RegistryAuth::Anonymous,
-                true,
-            )
-            .await?
+            CachedImage::fetch(config, &c, &reference, &RegistryAuth::Anonymous, true).await?
         }
     };
 
@@ -695,7 +767,9 @@ async fn prepare_root_inner(
             unpack(&root)?;
         }
         Ok(())
-    }).await.map_err(|e| Error::Runtime(format!("rootfs worker: {e}")))??;
+    })
+    .await
+    .map_err(|e| Error::Runtime(format!("rootfs worker: {e}")))??;
     Ok(workload)
 }
 
@@ -731,13 +805,28 @@ mod tests {
             image_id: String::new(),
             manifest_digest: manifest_digest.clone(),
         };
-        std::fs::write(manifest_cache_path(&cfg, &tag), serde_json::to_vec(&file).unwrap()).unwrap();
+        std::fs::write(
+            manifest_cache_path(&cfg, &tag),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
         assert!(cached_for_pull(&cfg, &tag).await.unwrap().is_none());
         let pinned = parse_ref(&format!("example.test/work@{manifest_digest}")).unwrap();
-        assert_eq!(cached_for_pull(&cfg, &pinned).await.unwrap().unwrap().manifest_digest, manifest_digest);
+        assert_eq!(
+            cached_for_pull(&cfg, &pinned)
+                .await
+                .unwrap()
+                .unwrap()
+                .manifest_digest,
+            manifest_digest
+        );
         let rootfs = dir.path().join("rootfs");
         std::fs::create_dir(&rootfs).unwrap();
-        materialize_rootfs(&cfg, &tag.whole(), &rootfs).await.unwrap();
-        materialize_rootfs(&cfg, &pinned.whole(), &rootfs).await.unwrap();
+        materialize_rootfs(&cfg, &tag.whole(), &rootfs)
+            .await
+            .unwrap();
+        materialize_rootfs(&cfg, &pinned.whole(), &rootfs)
+            .await
+            .unwrap();
     }
 }

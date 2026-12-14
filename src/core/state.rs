@@ -5,7 +5,7 @@ use sled::Db;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,7 +233,10 @@ impl PodContainers {
             }
         }
         if let Some(next) = next {
-            self.0.entry(next.pod_id.clone()).or_default().insert(next.id.clone());
+            self.0
+                .entry(next.pod_id.clone())
+                .or_default()
+                .insert(next.id.clone());
         }
     }
 }
@@ -388,7 +391,9 @@ impl StateManager {
         self.container_events.subscribe()
     }
 
-    pub(crate) fn subscribe_all_container_events(&self) -> broadcast::Receiver<Arc<ContainerEvent>> {
+    pub(crate) fn subscribe_all_container_events(
+        &self,
+    ) -> broadcast::Receiver<Arc<ContainerEvent>> {
         self.all_container_events.subscribe()
     }
 
@@ -453,13 +458,22 @@ impl StateManager {
             let mut pod_containers = pod_containers.lock().unwrap();
             pod_containers.update(prior.as_ref(), state.as_ref());
             if events.receiver_count() != 0 || all_container_events.receiver_count() != 0 {
-                let published = publish_container_events(&db, &pod_containers, &events, &all_container_events, prior.as_ref(), state.as_ref());
+                let published = publish_container_events(
+                    &db,
+                    &pod_containers,
+                    &events,
+                    &all_container_events,
+                    prior.as_ref(),
+                    state.as_ref(),
+                );
                 if let Err(error) = published {
                     tracing::warn!(%error, "could not read committed container event snapshot");
                 }
             }
             Ok(())
-        }).await.map_err(|e| crate::core::Error::Runtime(format!("container state commit task: {e}")))?
+        })
+        .await
+        .map_err(|e| crate::core::Error::Runtime(format!("container state commit task: {e}")))?
     }
 
     /// Commit one resize under the caller's Pod operation guard. Readers must
@@ -530,13 +544,13 @@ impl StateManager {
     pub async fn list_containers(&self) -> Result<Vec<ContainerState>> {
         let db = self.db.read().await;
         let mut containers = Vec::new();
-        
+
         for result in db.scan_prefix(b"container:") {
             let (_, value) = result?;
             let state: ContainerState = serde_json::from_slice(&value)?;
             containers.push(state);
         }
-        
+
         Ok(containers)
     }
 
@@ -544,13 +558,13 @@ impl StateManager {
     pub async fn list_pods(&self) -> Result<Vec<PodState>> {
         let db = self.db.read().await;
         let mut pods = Vec::new();
-        
+
         for result in db.scan_prefix(b"pod:") {
             let (_, value) = result?;
             let state: PodState = serde_json::from_slice(&value)?;
             pods.push(state);
         }
-        
+
         Ok(pods)
     }
 
@@ -581,7 +595,8 @@ impl StateManager {
     /// List containers in a specific pod
     pub async fn list_containers_in_pod(&self, pod_id: &str) -> Result<Vec<ContainerState>> {
         let containers = self.list_containers().await?;
-        Ok(containers.into_iter()
+        Ok(containers
+            .into_iter()
             .filter(|c| c.pod_id == pod_id)
             .collect())
     }
@@ -590,7 +605,7 @@ impl StateManager {
     pub async fn update_container_status(&self, id: &str, status: ContainerStatus) -> Result<()> {
         if let Some(mut state) = self.get_container_state(id).await? {
             state.status = status;
-            
+
             // Update timestamps based on status
             match state.status {
                 ContainerStatus::Running => {
@@ -603,7 +618,7 @@ impl StateManager {
                 }
                 _ => {}
             }
-            
+
             self.save_container_state(&state).await?;
         }
         Ok(())

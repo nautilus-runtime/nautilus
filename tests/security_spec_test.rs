@@ -68,8 +68,8 @@ fn runtime_default_installs_embedded_profile() {
 
 #[test]
 fn embedded_default_profile_is_valid_and_shaped() {
-    let v: Value = serde_json::from_str(DEFAULT_SECCOMP_PROFILE)
-        .expect("embedded profile must be valid JSON");
+    let v: Value =
+        serde_json::from_str(DEFAULT_SECCOMP_PROFILE).expect("embedded profile must be valid JSON");
     assert_eq!(v["defaultAction"], "SCMP_ACT_ERRNO");
     // The adopted moby-maintained profile mixes ALLOW entries with targeted
     // ERRNO/TRACE ones; every entry just needs a known action and names.
@@ -87,7 +87,10 @@ fn embedded_default_profile_is_valid_and_shaped() {
             "unknown seccomp action {action}"
         );
         assert!(
-            entry["names"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+            entry["names"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
             "every entry needs names"
         );
     }
@@ -172,7 +175,10 @@ fn unreadable_profile_fails_open_without_touching_spec() {
     let mut d = defaults();
     d.seccomp_profile_path = "/definitely/not/here.json".to_string();
     apply_security(&mut spec, None, &d);
-    assert!(spec["linux"].get("seccomp").is_none(), "no filter installed");
+    assert!(
+        spec["linux"].get("seccomp").is_none(),
+        "no filter installed"
+    );
 }
 
 #[test]

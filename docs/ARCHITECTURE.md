@@ -257,10 +257,11 @@ VM 和 WASI 不接受镜像卷。
 - Go 客户端 SPDY 请求流不带 `:path` 伪头 → 用 parse_upgrade_request +
   Connection::serve 自行拼装解析路径
 - 退出码走 error 流 metav1.Status JSON(空 EOF = 成功);v1 portforward 纯字节中继
-- 两个原生驱动的非终端 Exec 使用独立管道传递 stdin、stdout 和 stderr。外部驱动通过 `runc exec --detach --pid-file` 取得容器内命令对应的宿主 PID。断连时关闭退出结果接收端，负责 waitpid 的工作线程只向仍未回收的子进程发出 SIGKILL。外部 ExecSync 同样在超时后终止并回收该命令。
+- 两个原生驱动的非终端 Exec 使用独立管道传递 stdin、stdout 和 stderr。外部驱动通过 `runc exec --detach --pid-file` 取得容器内命令对应的宿主 PID。断连时关闭退出结果接收端，负责 waitpid 的工作线程只向仍未回收的子进程发出 SIGKILL。两个驱动的 ExecSync 均在超时或断连后终止并回收该命令。每次请求用两个匿名临时文件分别接收 stdout 和 stderr，各最多返回 16 MiB。命令退出后直接读取文件，无需等待后代关闭管道。
 
 - 原生 OCI Attach 的 token 绑定现有 init 实例。首个输出客户端最多回读每个通道最早的 16 KiB，随后接收实时输出。stdin 同时由一个客户端使用。断开连接释放其写入权，`stdinOnce` 同时关闭 pipe 写端或向 canonical PTY 发送 EOF 字符。
-- 原生 OCI Attach 要求 init 由当前 daemon 启动。两个驱动均支持管道和终端 Attach。libcontainer 的 Exec 仍使用管道。
+- 原生 OCI Attach 要求 init 由当前 daemon 启动。两个驱动的 Attach 和 Exec 均支持管道和真实 PTY。libcontainer 直接交付每次终端 Exec 的 PTY 主端。终端命令与普通命令沿用相同的身份、安全设置和 cgroup。
+- libcontainer 在单线程的 init 和 exec 子进程中用 libc 清空并重建 OCI 环境，避免等待其他线程持有的 Rust 环境变量锁。中间进程经 libc fork 创建，最终子进程仍通过 `CLONE_PARENT` 交由 daemon 回收。通知套接字通过 `/proc/self/fd` 下的目录描述符定位，启动时不切换 daemon 工作目录。创建 init 和 exec 进程时局部关闭构建器 tracing，工作负载输出无需再按时间戳过滤。
 - 外部 runc 为终端 init 和每次终端 Exec 分别创建 PTY。daemon 在权限为 0700 的临时目录内监听一次性 Unix socket，通过 `--console-socket` 接收一个 PTY 主端，校验描述符类型并设置 close-on-exec。init 的主端由原有 Attach 和日志通道管理，断开后仍可重连。Exec 的主端只属于该次命令。两者均合并 stdout 和 stderr，按客户端发送的宽高调整窗口。
 - WASI Preview 1 Attach 连接当前执行实例的异步管道。启用 stdin 后，模块可在连接前等待输入，`stdinOnce` 在客户端结束输入时交付 EOF。Attach 分开转发 stdout 和 stderr，并保留本地模块的原始日志及 OCI 打包模块的 CRI 日志格式。Stop 可以取消正在等待输入的任务。
 
@@ -340,8 +341,8 @@ VM 和 WASI 不接受镜像卷。
 
 | 层 | 工具/脚本 | 现状 |
 |---|---|---|
-| 单元/集成 | `cargo test`(6 套件 28 用例 + e2e 5) | 绿(e2e 偶发 wait4 挂起,待查) |
-| CRI 一致性 | critest v1.31.1(`scripts/critest_runner.sh` 等) | **96/0 全绿** |
+| 单元/集成 | `cargo test --locked` 串行运行，另跑 8 项特权测试 | 常规 171 通过，特权 8 通过 |
+| CRI 一致性 | [critest v1.37.0](CRITEST_RESULTS.md) | 两个原生驱动各 118 通过、0 失败、24 跳过 |
 | 端到端冒烟 | `scripts/verify_remote.sh`(13 断言)、`smoke_ctl.sh`/`smoke_workloads.sh` | ALL-P0-PASS |
 | 策略 demo | `examples/policy-deny-label` | POLICY-DENY-PASS |
 

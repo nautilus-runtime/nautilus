@@ -8,4 +8,10 @@ In `src/container/container_delete.rs`, retry an owned cgroup v2 directory that 
 
 In `src/process/container_{intermediate,main}_process.rs`, report a failed tenant setup through the main channel before InitReady. Skip the duplicate write to the unread notify pipe, close channel descriptors and reap both owned children before returning the error. This allows the PID namespace to exit after a denied ExecSync. After InitReady the main sender is closed and the notify pipe still carries exec errors. Check with `tests/native_security_acceptance.py`.
 
+A foreground tenant can exit before sending ExecFailed when its PTY closes during setup. Handle a broken init channel before InitReady with the same scoped cleanup. Check repeated failed terminal launches with `tests/native_exec_cgroup_acceptance.py`.
+
+In `src/notify_socket.rs`, bind and connect through a pinned directory descriptor under `/proc/self/fd`. Concurrent tenant launches must never change the daemon working directory. In `src/container/tenant_builder.rs`, unlink the used socket and reap an owned child if its startup notification fails.
+
+In `src/process/fork.rs`, use libc fork for the intermediate child so glibc resets allocator locks after a multithreaded fork. The single-threaded intermediate still creates the final process with `CLONE_PARENT`.
+
 Recheck these changes when updating libcontainer.
