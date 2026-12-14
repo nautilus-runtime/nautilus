@@ -18,7 +18,7 @@ use tokio::process::Command;
 use super::init_io::InitIo;
 use super::ResourceLimits;
 
-mod checkpoint;
+pub(crate) mod checkpoint;
 pub(crate) mod recursive;
 mod resize;
 
@@ -726,6 +726,7 @@ impl RuncBackend {
         bundle: &Path,
         args: &[&str],
         what: &str,
+        stdout: std::process::Stdio,
         stderr: std::process::Stdio,
     ) -> Result<()> {
         use std::process::Stdio;
@@ -739,7 +740,7 @@ impl RuncBackend {
             .arg(&log_path)
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(stderr);
 
         let status = cmd
@@ -1109,20 +1110,6 @@ impl RuncBackend {
             .map_err(|e| Error::Runtime(format!("write config.json: {e}")))?;
         Ok(super::ProcessUser { uid, gid, groups })
     }
-
-    /// Read a field from `runc state` JSON (exec driver only; libcontainer has
-    /// its own state store).
-    async fn state_field(&self, id: &str, field: &str) -> Result<Option<serde_json::Value>> {
-        let mut cmd = Command::new(self.config.runtime.runc.path.clone());
-        cmd.args(["state", id]);
-        let out = match self.run_capture(cmd, &format!("runc state {id}")).await {
-            Ok(o) => o,
-            Err(_) => return Ok(None), // not found / already gone
-        };
-        let v: serde_json::Value = serde_json::from_str(&out)
-            .map_err(|e| Error::Runtime(format!("parse runc state: {e}")))?;
-        Ok(v.get(field).cloned())
-    }
 }
 
 /// OOM attribution state for the last-started runc containers:
@@ -1315,6 +1302,9 @@ impl SandboxBackend for RuncBackend {
             return Err(Error::Runtime("native init TTY requires the libcontainer driver".into()));
         }
         let bundle = self.bundle_dir(&spec.id);
+        if self.check_pod_checkpoint().is_ok() {
+            self.ensure_checkpoint_key().await?;
+        }
         crate::storage::snapshot::begin(&bundle)?;
         let result = async {
             fs::create_dir(bundle.join("rootfs")).await?;
@@ -1332,6 +1322,9 @@ impl SandboxBackend for RuncBackend {
     }
 
     async fn start(&self, spec: &WorkloadSpec) -> Result<StartOutcome> {
+        if self.bundle_dir(&spec.id).join("restore-required").try_exists()? && self.driver() != Driver::Exec {
+            return Err(Error::Precondition("restored workloads require the original runc driver".into()));
+        }
         match self.driver() {
             Driver::Libcontainer => self.start_libcontainer(spec).await,
             Driver::Exec => self.start_exec(spec).await,
@@ -1873,33 +1866,31 @@ impl RuncBackend {
     async fn start_exec(&self, spec: &WorkloadSpec) -> Result<StartOutcome> {
         let bundle = self.bundle_dir(&spec.id);
 
-        // CRIU cannot resolve an inherited host log file in the init's mount
-        // namespace. Drain stderr outside the temporary rootfs view so the
-        // logger never pins the mount. runc writes its own diagnostics via --log.
-        let (mut reader, writer) = std::io::pipe()?;
-        let mut log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(bundle.join("runc.log"))?;
-        std::thread::Builder::new().spawn(move || {
-            if let Err(error) = std::io::copy(&mut reader, &mut log) {
-                tracing::warn!(%error, "runc stderr logger failed");
-            }
-        })?;
+        // Inherit pipes, not host log files. CRIU reconnects external pipe
+        // descriptors to the new CRI logger on restore.
+        let (out, stdout) = std::io::pipe()?;
+        let (err, stderr) = std::io::pipe()?;
+        let pidfile = bundle.join("init.pid");
+        let pid_path = pidfile.clone();
         let backend = self.clone();
         let id = spec.id.clone();
         tokio::task::spawn_blocking(move || {
             crate::storage::snapshot::with_view(&bundle, || {
+                if bundle.join("restore-required").try_exists()? {
+                    return backend.restore_process(&bundle, &id, stdout.into(), stderr.into());
+                }
                 backend.run_runc_lifecycle(
                     &bundle,
-                    &["create", "-b", &bundle.to_string_lossy(), &id],
+                    &["create", "--pid-file", &pid_path.to_string_lossy(), "-b", &bundle.to_string_lossy(), &id],
                     "runc create",
-                    writer.into(),
+                    stdout.into(),
+                    stderr.into(),
                 )?;
                 backend.run_runc_lifecycle(
                     &bundle,
                     &["start", &id],
                     "runc start",
+                    std::process::Stdio::null(),
                     std::process::Stdio::null(),
                 )
             })
@@ -1907,11 +1898,16 @@ impl RuncBackend {
         .await
         .map_err(|e| Error::Runtime(format!("runc view worker: {e}")))??;
 
-        let pid = self
-            .state_field(&spec.id, "pid")
-            .await?
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
+        let pid = fs::read_to_string(pidfile).await?.trim().parse::<u32>()
+            .ok().filter(|p| *p > 0)
+            .ok_or_else(|| Error::Runtime("invalid runc init PID".into()))?;
+        let io = Arc::new(InitIo::new(pid, None, None, false));
+        let log = spec.output_dir.join(&spec.log_relpath);
+        for (stream, reader) in [("stdout", out), ("stderr", err)] {
+            let fd = std::os::fd::OwnedFd::from(reader);
+            Self::spawn_output_logger(Arc::new(fd.into()), &log, stream, io.clone());
+        }
+        init_ios().lock().unwrap().insert(spec.id.clone(), io);
 
         tracing::info!(container_id = %spec.id, pid, "runc container started");
         Ok(StartOutcome::Detached { pid })

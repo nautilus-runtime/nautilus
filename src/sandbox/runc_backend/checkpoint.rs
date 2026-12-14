@@ -1,4 +1,6 @@
 //! Process checkpoints for containers owned by the external runc driver.
+pub(crate) mod pod;
+
 use super::{cgroup_v2_member, Driver, RuncBackend};
 use crate::core::state::{ContainerState, ContainerStatus};
 use crate::core::{Error, Result};

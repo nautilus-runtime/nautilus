@@ -1,4 +1,5 @@
 mod auto_remove;
+mod checkpoint;
 mod metrics;
 mod mounts;
 mod stats;
@@ -836,7 +837,15 @@ impl NautilusRuntimeService {
 
     #[allow(clippy::result_large_err)] // Keep the CRI status type across the deadline.
     async fn create_workload(&self, req: CreateContainerRequest) -> Result<String, Status> {
-        let _guard = self.pod_manager.operation_guard(&req.pod_sandbox_id).await;
+        let guard = self.pod_manager.operation_guard(&req.pod_sandbox_id).await;
+        self.create_locked(req, Arc::new(guard)).await
+    }
+
+    async fn create_locked(
+        &self,
+        req: CreateContainerRequest,
+        _guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<String, Status> {
         let config = req
             .config
             .ok_or_else(|| Status::invalid_argument("Container config is required"))?;
@@ -2161,16 +2170,16 @@ impl RuntimeService for NautilusRuntimeService {
 
     async fn checkpoint_pod(
         &self,
-        _request: Request<CheckpointPodRequest>,
+        request: Request<CheckpointPodRequest>,
     ) -> Result<Response<CheckpointPodResponse>, Status> {
-        Err(Status::unimplemented("pod checkpoint/restore is out of scope for now"))
+        self.capture_pod(request).await
     }
 
     async fn restore_pod(
         &self,
-        _request: Request<RestorePodRequest>,
+        request: Request<RestorePodRequest>,
     ) -> Result<Response<RestorePodResponse>, Status> {
-        Err(Status::unimplemented("pod checkpoint/restore is out of scope for now"))
+        self.prepare_restore(request).await
     }
 }
 
