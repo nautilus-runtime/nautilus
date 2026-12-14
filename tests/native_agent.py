@@ -24,6 +24,7 @@ def main():
     for name in ("daemon", "client", "cache"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--driver", choices=["libcontainer", "exec"], required=True)
+    parser.add_argument("--plugin", type=Path)
     args = parser.parse_args()
     bridge = "ar" + uuid.uuid4().hex[:10]
     unit = "transfer-" + bridge
@@ -102,6 +103,11 @@ def main():
                 wait_empty(5)
                 # No CNI dependency for a standalone session with no external network.
                 (base / "plugins/bridge").unlink()
+                if args.plugin:
+                    from native_nri import plugin, send
+                    with plugin(base, args.plugin.resolve(), "conflict"):
+                        reject("nri", *start, pinned, "true")
+                    wait_empty(5)
                 begin = time.monotonic()
                 cid = run(*start, "--env", "PRIVATE=AUDIT_SECRET_MARKER", pinned, "sh", "-ec",
                           "echo persists >/workspace/token; exec sleep 120")
@@ -130,6 +136,10 @@ def main():
                         raise AssertionError("session reached host listener")
                     except BlockingIOError:
                         pass
+                if args.plugin:
+                    with plugin(base, args.plugin.resolve(), "memory", sync=f"SYNC {cid} 100663296") as peer:
+                        send(peer, "update", cid, "FAILED 1")
+                        send(peer, "evict", cid, "ERROR")
                 assert execute("cat /sys/fs/cgroup/memory.max") == "100663296"
                 assert execute("cat /sys/fs/cgroup/cpu.max") == "50000 100000"
                 reject("agent", *cri, "update", "--memory", "134217728", cid)

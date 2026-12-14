@@ -1,7 +1,10 @@
 //! Optional, local NRI lifecycle plugins for native OCI workloads.
 //! The registration write lock spans snapshot and Synchronize. A concurrent
 //! publication either appears in that snapshot or reaches the new plugin.
+mod resources;
 mod wire;
+use crate::cri::NautilusRuntimeService;
+use crate::sandbox::ResourceLimits;
 // The upstream schema includes unused mutation messages and prefixed enum names.
 #[allow(dead_code, clippy::enum_variant_names)]
 mod api {
@@ -65,7 +68,11 @@ impl Drop for Listener {
 }
 
 impl StateManager {
-    pub async fn listen_nri(self: &Arc<Self>, path: &Path) -> Result<Listener> {
+    pub async fn listen_nri(
+        self: &Arc<Self>,
+        path: &Path,
+        runtime: NautilusRuntimeService,
+    ) -> Result<Listener> {
         if !path.is_absolute() || self.nri.get().is_some() {
             return Err(Error::Config(
                 "expected one absolute NRI socket path".into(),
@@ -113,10 +120,11 @@ impl StateManager {
                     continue;
                 };
                 let state = state.clone();
+                let runtime = runtime.clone();
                 while peers.try_join_next().is_some() {}
                 peers.spawn(async move {
                     let _slot = slot;
-                    if let Err(e) = serve(&state, Wire::new(socket)).await {
+                    if let Err(e) = serve(&state, Wire::new(socket), runtime).await {
                         tracing::warn!(%e, "NRI plugin disconnected");
                     }
                 });
@@ -202,16 +210,37 @@ async fn register(state: &StateManager, wire: &mut Wire) -> Result<mpsc::Receive
 
 // One owner per connection. A cancelled caller never leaves half a ttrpc
 // response in the stream for the next request.
-async fn serve(state: &StateManager, mut wire: Wire) -> Result<()> {
+async fn serve(
+    state: &StateManager,
+    mut wire: Wire,
+    runtime: NautilusRuntimeService,
+) -> Result<()> {
     let mut calls = register(state, &mut wire).await?;
+    // An eviction may synchronously emit StopContainer back to this peer.
+    // Keep serving callbacks, and leave accepted work running on disconnect.
+    let mut pending: Option<tokio::task::JoinHandle<(u32, UpdateResult)>> = None;
     loop {
         tokio::select! {
             ready = wire.readable() => {
                 ready?;
                 match timeout(TIMEOUT, wire.unsolicited()).await.map_err(io::Error::other)? {
                     Err(e) if e.kind()==io::ErrorKind::UnexpectedEof => return Ok(()),
-                    result => result?,
+                    Ok(Some((id,req))) => {
+                        if pending.is_some() {
+                            timeout(TIMEOUT, wire.respond_update(id,Err("NRI update already in progress"))).await.map_err(io::Error::other)??;
+                        } else {
+                            let runtime = runtime.clone();
+                            pending = Some(tokio::spawn(async move { (id,apply(&runtime,req).await) }));
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(e) => return Err(e.into()),
                 }
+            }
+            result = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
+                pending=None;
+                let (id,response) = result.map_err(io::Error::other)?;
+                timeout(TIMEOUT, wire.respond_update(id,response)).await.map_err(io::Error::other)??;
             }
             call = calls.recv() => {
                 let Some(call) = call else {return Ok(())};
@@ -221,6 +250,49 @@ async fn serve(state: &StateManager, mut wire: Wire) -> Result<()> {
             }
         }
     }
+}
+
+type UpdateResult = std::result::Result<api::UpdateContainersResponse, &'static str>;
+
+async fn apply(
+    runtime: &NautilusRuntimeService,
+    req: api::UpdateContainersRequest,
+) -> UpdateResult {
+    // The API has no failed-evictions field. Accept a single eviction on its own.
+    if !req.evict.is_empty() {
+        if req.evict.len() != 1 || !req.update.is_empty() {
+            return Err("send one NRI eviction separately");
+        }
+        let id = &req.evict[0].container_id;
+        runtime.nri_change(id, None).await.map_err(|e| {
+            tracing::warn!(%e,container_id=%id,"NRI eviction failed");
+            "NRI eviction failed"
+        })?;
+        return Ok(Default::default());
+    }
+    let mut ids = std::collections::HashSet::new();
+    if req.update.len() > 64
+        || req
+            .update
+            .iter()
+            .any(|u| u.container_id.is_empty() || !ids.insert(&u.container_id))
+    {
+        return Err("NRI update requires at most 64 unique container IDs");
+    }
+    let mut failed = Vec::new();
+    for u in req.update {
+        let result = match resources::update(&u) {
+            Ok(patch) => runtime.nri_change(&u.container_id, Some(patch)).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            tracing::warn!(%e,container_id=%u.container_id,"NRI update failed");
+            if !u.ignore_failure {
+                failed.push(u);
+            }
+        }
+    }
+    Ok(api::UpdateContainersResponse { failed })
 }
 
 fn native(p: &PodState) -> bool {
@@ -269,6 +341,10 @@ fn container(c: &ContainerState) -> api::Container {
             config_digest: c.image_id.clone(),
             ..Default::default()
         }),
+        linux: Some(api::LinuxContainer {
+            resources: c.resources.as_ref().map(resources::encode),
+            ..Default::default()
+        }),
         pid: c.pid.unwrap_or_default(),
         created_at: c.created_at.timestamp_nanos_opt().unwrap_or_default(),
         started_at: c
@@ -291,6 +367,22 @@ fn container(c: &ContainerState) -> api::Container {
 }
 
 impl Plugin {
+    fn subscribed(&self, event: Event) -> bool {
+        !self.tx.is_closed() && self.events & (1 << (event as i32 - 1)) != 0
+    }
+    async fn admission<R: Message + Default>(
+        &self,
+        method: &'static str,
+        req: impl Message,
+    ) -> Result<R> {
+        timeout(TIMEOUT, self.call(method, req.encode_to_vec()))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|r| r)
+            .and_then(|bytes| R::decode(&*bytes).map_err(io::Error::other))
+            .map_err(|e| Error::Runtime(format!("NRI {} {method}: {e}", self.name)))
+    }
+
     async fn call(&self, method: &'static str, data: Vec<u8>) -> io::Result<Vec<u8>> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -312,12 +404,9 @@ impl Plugins {
         method: &'static str,
         request: impl Message,
     ) -> Result<()> {
-        let admission = matches!(
-            event,
-            Event::RunPodSandbox | Event::CreateContainer | Event::StartContainer
-        );
+        let admission = matches!(event, Event::RunPodSandbox | Event::StartContainer);
         for plugin in &self.0 {
-            if plugin.tx.is_closed() || plugin.events & (1 << (event as i32 - 1)) == 0 {
+            if !plugin.subscribed(event) {
                 continue;
             }
             let result = timeout(TIMEOUT, plugin.call(method, request.encode_to_vec()))
@@ -325,15 +414,6 @@ impl Plugins {
                 .map_err(io::Error::other)
                 .and_then(|r| r);
             let result = result.and_then(|bytes| {
-                if event == Event::CreateContainer {
-                    let r = api::CreateContainerResponse::decode(&*bytes)?;
-                    if r.adjust.is_some() || !r.update.is_empty() || !r.evict.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "NRI container adjustments, updates and evictions are not supported",
-                        ));
-                    }
-                }
                 if event == Event::StopContainer
                     && !api::StopContainerResponse::decode(&*bytes)?
                         .update
@@ -400,17 +480,80 @@ impl Plugins {
         )
         .await
     }
-    pub(crate) async fn create(&self, p: &PodState, c: &ContainerState) -> Result<()> {
-        self.dispatch(
-            Event::CreateContainer,
-            "CreateContainer",
-            api::CreateContainerRequest {
+    pub(crate) async fn create(&self, p: &PodState, c: &mut ContainerState) -> Result<()> {
+        let mut claimed = crate::sandbox::ResourceLimits::default();
+        for plugin in &self.0 {
+            if !plugin.subscribed(Event::CreateContainer) {
+                continue;
+            }
+            let req = api::CreateContainerRequest {
                 pod: Some(pod(p)),
                 container: Some(container(c)),
-            },
-        )
-        .await
+            };
+            let reply = plugin.admission("CreateContainer", req).await?;
+            resources::adjustment(reply, &mut claimed)
+                .map_err(|e| Error::Runtime(format!("NRI {} CreateContainer: {e}", plugin.name)))?;
+            if !claimed.is_empty() {
+                if p.agent_expires_at.is_some() {
+                    return Err(Error::Precondition(
+                        "NRI cannot adjust fixed agent limits".into(),
+                    ));
+                }
+                let limits = c.resources.get_or_insert_default();
+                *limits = limits.with_resize(&claimed)?;
+            }
+        }
+        Ok(())
     }
+    pub(crate) async fn update(
+        &self,
+        p: &PodState,
+        c: &ContainerState,
+        mut patch: ResourceLimits,
+    ) -> Result<ResourceLimits> {
+        let mut claimed = ResourceLimits::default();
+        let old = c.resources.clone().unwrap_or_default();
+        for plugin in self
+            .0
+            .iter()
+            .filter(|p| p.subscribed(Event::UpdateContainer))
+        {
+            let req = api::UpdateContainerRequest {
+                pod: Some(pod(p)),
+                container: Some(container(c)),
+                linux_resources: Some(resources::encode(&old.with_resize(&patch)?)),
+            };
+            let reply: api::UpdateContainerResponse =
+                plugin.admission("UpdateContainer", req).await?;
+            if !reply.evict.is_empty()
+                || reply.update.len() > 1
+                || reply.update.iter().any(|u| u.container_id != c.id)
+            {
+                return Err(Error::Runtime(
+                    "NRI update hook may only adjust the target".into(),
+                ));
+            }
+            if let Some(u) = reply.update.first() {
+                resources::claim(&mut claimed, resources::update(u)?)?;
+                patch = patch.with_resize(&claimed)?;
+            }
+        }
+        Ok(patch)
+    }
+
+    pub(crate) async fn post_update(&self, p: &PodState, c: &ContainerState) {
+        let _ = self
+            .dispatch(
+                Event::PostUpdateContainer,
+                "PostUpdateContainer",
+                api::PostUpdateContainerRequest {
+                    pod: Some(pod(p)),
+                    container: Some(container(c)),
+                },
+            )
+            .await;
+    }
+
     pub(crate) async fn committed(
         &self,
         p: &PodState,
@@ -462,7 +605,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn adjustment_is_rejected_and_unsubscribed_hooks_are_skipped() {
+    async fn unsubscribed_hooks_are_skipped() {
         let (tx, mut rx) = mpsc::channel(1);
         let plugins = Plugins(vec![Plugin {
             name: "test".into(),
@@ -479,25 +622,6 @@ mod tests {
             .await
             .unwrap();
         assert!(rx.try_recv().is_err());
-        let task = tokio::spawn(async move {
-            let call = rx.recv().await.unwrap();
-            assert_eq!(call.method, "CreateContainer");
-            let response = api::CreateContainerResponse {
-                adjust: Some(Default::default()),
-                ..Default::default()
-            };
-            call.reply.send(Ok(response.encode_to_vec())).unwrap();
-        });
-        let err = plugins
-            .dispatch(
-                Event::CreateContainer,
-                "CreateContainer",
-                api::CreateContainerRequest::default(),
-            )
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("adjustments"));
-        task.await.unwrap();
     }
 
     #[tokio::test]

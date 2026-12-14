@@ -1,4 +1,4 @@
-use super::{Driver, RuncBackend};
+use super::RuncBackend;
 use crate::core::state::{NativeResizeControl as Control, NativeResizeValue};
 use crate::core::{Error, Result};
 use crate::sandbox::ResourceLimits;
@@ -9,11 +9,9 @@ use std::time::{Duration, Instant};
 
 impl RuncBackend {
     fn resize_cgroup(&self, id: &str, pid: u32) -> Result<LiveResize> {
-        if self.driver() != Driver::Libcontainer
-            || !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file()
-        {
+        if !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
             return Err(Error::Experimental(
-                "live OCI resize requires libcontainer and cgroup v2".into(),
+                "live OCI resize requires cgroup v2".into(),
             ));
         }
         let (path, systemd) = self.workload_cgroup_v2_owner(id, pid).ok_or_else(|| {

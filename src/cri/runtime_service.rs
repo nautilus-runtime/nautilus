@@ -638,6 +638,40 @@ impl NautilusRuntimeService {
 }
 
 impl NautilusRuntimeService {
+    // Called on a dedicated task so losing the NRI connection cannot interrupt
+    // cgroup rollback. A missing patch denotes eviction, never removal.
+    pub(crate) async fn nri_change(
+        &self,
+        id: &str,
+        patch: Option<crate::sandbox::ResourceLimits>,
+    ) -> crate::core::Result<()> {
+        use crate::core::Error;
+        let missing = || Error::Container("NRI requires a native OCI container".into());
+        let manager = &self.container_manager;
+        let before = manager
+            .get_container_state(id)
+            .await?
+            .filter(|c| c.sandbox_kind == "runc")
+            .ok_or_else(missing)?;
+        let _guard = self.pod_manager.operation_guard(&before.pod_id).await;
+        self.reject_agent_resize(&before.pod_id).await?;
+        if let Some(limits) = patch {
+            return manager.resize_native_container(id, limits).await;
+        }
+        match manager
+            .get_container_state(id)
+            .await?
+            .ok_or_else(missing)?
+            .status
+        {
+            ContainerStatus::Stopped => Ok(()),
+            ContainerStatus::Running => manager.stop_container(id, Some(0)).await,
+            _ => Err(Error::Precondition(
+                "NRI eviction requires a running or stopped container".into(),
+            )),
+        }
+    }
+
     pub async fn recover_workloads(&self) -> crate::core::Result<()> {
         self.container_manager.recover_native_resizes().await?;
         self.container_manager.recover_native_workloads().await?;
@@ -2296,6 +2330,7 @@ impl RuntimeService for NautilusRuntimeService {
         let guard = self.pod_manager.operation_guard(&before.pod_id).await;
         let manager = self.container_manager.clone();
         self.reject_agent_resize(&before.pod_id).await?;
+        let state = self._state_manager.clone();
         // Finish the state commit or rollback even if the CRI client times out.
         tokio::spawn(async move {
             let _guard = guard;
@@ -2318,9 +2353,39 @@ impl RuntimeService for NautilusRuntimeService {
                         .map(|value| value == "1"),
                     ..Default::default()
                 };
+                if before.sandbox_kind != "runc" || state.nri.get().is_none() {
+                    return manager
+                        .resize_native_container(&req.container_id, patch)
+                        .await;
+                }
+                // Refresh after acquiring the Pod guard. Release the plugin read
+                // lock before the resize, which publishes its own rollback record.
+                let current = manager
+                    .get_container_state(&req.container_id)
+                    .await?
+                    .ok_or_else(|| crate::core::Error::Container("missing NRI target".into()))?;
+                let pod = state
+                    .get_pod_state(&current.pod_id)
+                    .await?
+                    .ok_or_else(|| crate::core::Error::Pod("missing NRI pod".into()))?;
+                let patch = state
+                    .plugins()
+                    .await
+                    .expect("NRI initialized")
+                    .update(&pod, &current, patch)
+                    .await?;
                 manager
                     .resize_native_container(&req.container_id, patch)
-                    .await
+                    .await?;
+                if let Ok(Some(updated)) = manager.get_container_state(&req.container_id).await {
+                    state
+                        .plugins()
+                        .await
+                        .expect("NRI initialized")
+                        .post_update(&pod, &updated)
+                        .await;
+                }
+                Ok(())
             }
         })
         .await

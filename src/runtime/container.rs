@@ -360,10 +360,11 @@ impl ContainerManager {
         container_state.initial_user = prepared.user;
         if let Err(error) = self
             .state_manager
-            .save_container_state(&container_state)
+            .publish_container(&mut container_state)
             .await
         {
             backend.remove(&container_id).await?;
+            self.cleanup_output(&container_id).await;
             return Err(error);
         }
 
@@ -1054,6 +1055,20 @@ impl ContainerManager {
         Ok(())
     }
 
+    async fn cleanup_output(&self, container_id: &str) {
+        // Best-effort cleanup of the output capture directory.
+        let output_dir = self
+            ._config
+            .storage
+            .container_dir
+            .join(format!("{}-out", container_id));
+        if tokio::fs::try_exists(&output_dir).await.unwrap_or(false) {
+            if let Err(e) = tokio::fs::remove_dir_all(&output_dir).await {
+                tracing::warn!(container_id = %container_id, error = %e, "failed to clean output dir");
+            }
+        }
+    }
+
     /// Remove a container and release backend resources.
     pub async fn remove_container(&self, container_id: &str) -> Result<()> {
         let container_state = self
@@ -1073,17 +1088,7 @@ impl ContainerManager {
         let backend = self.backend_for(&container_state)?;
         backend.remove(container_id).await?;
 
-        // Best-effort cleanup of the output capture directory.
-        let output_dir = self
-            ._config
-            .storage
-            .container_dir
-            .join(format!("{}-out", container_id));
-        if tokio::fs::try_exists(&output_dir).await.unwrap_or(false) {
-            if let Err(e) = tokio::fs::remove_dir_all(&output_dir).await {
-                tracing::warn!(container_id = %container_id, error = %e, "failed to clean output dir");
-            }
-        }
+        self.cleanup_output(container_id).await;
 
         // Serialize deletion with the exit watchers so they cannot reinsert a removed workload.
         {

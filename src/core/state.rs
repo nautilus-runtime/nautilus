@@ -467,6 +467,28 @@ impl StateManager {
         Uuid::new_v4().to_string()
     }
 
+    /// Keep the registration barrier across admission, publication and notification.
+    /// The caller caches this same, possibly adjusted, state after the commit.
+    pub(crate) async fn publish_container(&self, state: &mut ContainerState) -> Result<()> {
+        if state.sandbox_kind == "runc" {
+            if let Some(plugins) = self.plugins().await {
+                let pod = self
+                    .get_pod_state(&state.pod_id)
+                    .await?
+                    .ok_or_else(|| crate::core::Error::Container("missing NRI pod".into()))?;
+                plugins.create(&pod, state).await?;
+                self.commit_container(&state.id, Some(state)).await?;
+                plugins
+                    .committed(&pod, state, ContainerEventKind::Created)
+                    .await;
+                return Ok(());
+            }
+        }
+        self.commit_container(&state.id, Some(state))
+            .await
+            .map(drop)
+    }
+
     /// Save container state to database
     pub async fn save_container_state(&self, state: &ContainerState) -> Result<()> {
         self.write_container(&state.id, Some(state)).await
@@ -504,11 +526,6 @@ impl StateManager {
             return self.commit_container(id, state).await.map(|_| ());
         };
         let pod = self.get_pod_state(&changed.pod_id).await?;
-        if let Some(pod) = pod.as_ref() {
-            if prior.is_none() && changed.status == ContainerStatus::Created {
-                plugins.create(pod, changed).await?;
-            }
-        }
         let committed_prior = self.commit_container(id, state).await?;
         if let Some(pod) = pod {
             for kind in container_event_kinds(committed_prior.as_ref(), state) {

@@ -174,7 +174,7 @@ impl Wire {
             Reply {
                 status: Some(Status {
                     code: 12,
-                    message: "unsolicited NRI updates are unsupported".into(),
+                    message: "unsupported NRI request or nested callback".into(),
                 }),
                 payload: vec![],
             },
@@ -182,9 +182,42 @@ impl Wire {
         .await
     }
 
-    pub async fn unsolicited(&mut self) -> io::Result<()> {
+    pub async fn unsolicited(
+        &mut self,
+    ) -> io::Result<Option<(u32, super::api::UpdateContainersRequest)>> {
         let pkt = self.read().await?;
-        self.reject(pkt).await
+        if pkt.channel == RUNTIME && pkt.kind == REQUEST {
+            let req = Request::decode(&pkt.body[..])?;
+            if req.service == "nri.pkg.api.v1alpha1.Runtime" && req.method == "UpdateContainers" {
+                return Ok(Some((
+                    pkt.id,
+                    super::api::UpdateContainersRequest::decode(&*req.payload)?,
+                )));
+            }
+        }
+        self.reject(pkt).await?;
+        Ok(None)
+    }
+
+    pub async fn respond_update(
+        &mut self,
+        id: u32,
+        response: Result<super::api::UpdateContainersResponse, &'static str>,
+    ) -> io::Result<()> {
+        let reply = match response {
+            Ok(r) => Reply {
+                status: None,
+                payload: r.encode_to_vec(),
+            },
+            Err(message) => Reply {
+                status: Some(Status {
+                    code: 9,
+                    message: message.into(),
+                }),
+                payload: Vec::new(),
+            },
+        };
+        self.send(RUNTIME, id, RESPONSE, reply).await
     }
 
     pub async fn call(&mut self, method: &str, payload: Vec<u8>) -> io::Result<Reply> {
@@ -261,7 +294,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reject_unmatched_response_and_unsolicited_mutations() {
+    async fn reject_unmatched_response_and_unknown_requests() {
         let (tx, rx) = UnixStream::pair().unwrap();
         let mut peer = Wire::new(tx);
         let mut wire = Wire::new(rx);
