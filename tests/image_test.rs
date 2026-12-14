@@ -50,8 +50,12 @@ async fn test_image_status() {
 
 #[tokio::test]
 async fn test_filesystem_info() {
-    let config = Arc::new(Config::default());
-    let image_manager = ImageManager::new(config);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.storage.image_dir = dir.path().join("images");
+    config.storage.container_dir = dir.path().join("containers");
+    let image_manager = ImageManager::new(Arc::new(config));
+    image_manager.initialize().await.unwrap();
 
     // Test filesystem info
     let result = image_manager.get_fs_info().await;

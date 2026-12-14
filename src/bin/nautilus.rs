@@ -1631,17 +1631,24 @@ async fn cmd_info(r: &mut RClient, i: &mut IClient) -> Result<(), String> {
         .await
         .map_err(status)?
         .into_inner();
-    if let Some(f) = fs.image_filesystems.first() {
-        let mp = f
-            .fs_id
-            .as_ref()
-            .map(|x| x.mountpoint.clone())
-            .unwrap_or_default();
-        println!("ImageFS mountpoint: {}", mp);
-        println!(
-            "ImageFS used: {}",
-            human_size(f.used_bytes.as_ref().map(|v| v.value).unwrap_or(0))
-        );
+    for (kind, filesystems) in [
+        ("ImageFS", fs.image_filesystems),
+        ("ContainerFS", fs.container_filesystems),
+    ] {
+        for f in filesystems {
+            let mp = f.fs_id.map(|id| id.mountpoint).unwrap_or_default();
+            let bytes = f
+                .used_bytes
+                .map(|v| human_size(v.value))
+                .unwrap_or_else(|| "unknown".into());
+            let inodes = f
+                .inodes_used
+                .map(|v| v.value.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            println!("{kind} mountpoint: {mp}");
+            println!("{kind} used: {bytes}");
+            println!("{kind} inodes: {inodes}");
+        }
     }
     Ok(())
 }

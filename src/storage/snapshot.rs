@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
-const STORE: &str = ".snapshots-v1";
+pub(super) const STORE: &str = ".snapshots-v1";
 const PIN: &str = "snapshot.v1";
 const OWNER: &str = ".nautilus-bundle-v1";
 pub(crate) const VM_READONLY_ROOT: &str = ".vm-readonly-root";

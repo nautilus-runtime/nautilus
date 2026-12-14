@@ -4,6 +4,29 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-05 验证
+
+2026-12-14 在 pro6000 的两台隔离 VM 上验证 `cfb7a8c`，daemon SHA-256 为 `2b56763973339b62879161697ea31284ea047f15ca4215603526245e9a5b163b`。Linux `6.8.0-149-generic`，systemd、cgroup v2。沿用 NT-04 的镜像、NRI 和用户映射配置。critest v1.37.0 未过滤，seed 41，两端点共用每台机器的独立 socket。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+两份 Ginkgo 报告与 NT-04 各条目一致，跳过 5 项可选基准，结束时 daemon 均无残留子进程。Linux 格式与严格 Clippy 通过，串行测试 184 通过、0 失败、8 忽略。
+
+[ImageFsInfo 专项](../tests/native_image_fs.py) 使用 crictl v1.37.0 和固定 BusyBox 镜像，在共享设备和容器目录单独挂载 tmpfs 两种布局下，逐项核对独立的 lstat 结果。测试包含 64 MiB 稀疏文件、硬链接、指向目录外的符号链接和快照固定链接。两个驱动得到相同结果。
+
+| 场景 | 已分配字节 | inode |
+|---|---:|---:|
+| 旧版 `347e58c` 同盘 CRI 报告 | 137161930 | 0 |
+| 修复后同盘镜像与快照 | 4251648 | 41 |
+| 分盘镜像缓存 | 2977792 | 12 |
+| 分盘不可变快照 | 1183744 | 29 |
+| 分盘容器目录独占部分 | 8192 | 2 |
+
+运行期间移开镜像目录，两个计数均返回缺失值，移回后无需重启即恢复原值。测试结束已卸载临时文件系统。
+
 ## NT-04 验证
 
 2026-12-14 在 pro6000 的两台隔离 VM 上验证 `347e58c`，daemon SHA-256 为 `0f588270bdc4e61937375f5a89cdfc1b70a36c0744aa914a03ffd55b06830adc`。Linux `6.8.0-149-generic`、systemd、cgroup v2，沿用 NT-02 的固定镜像、NRI 和用户映射配置。critest v1.37.0 全量未过滤，seed 41，每台机器的两个端点共用本机独立 socket。
