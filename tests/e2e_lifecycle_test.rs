@@ -1,6 +1,9 @@
 //! End-to-end lifecycle tests for Nautilus CRI
 //! Tests the complete lifecycle of pods, containers, and images
 
+#[path = "fixtures/registry.rs"]
+mod registry;
+
 use nautilus::core::config::{ContainerConfig, PodConfig};
 use nautilus::core::{Config, StateManager};
 use nautilus::cri::{NautilusImageService, NautilusRuntimeService};
@@ -132,7 +135,9 @@ async fn test_e2e_container_lifecycle() {
 
     // Test container creation
     let container_id = format!("test-container-{}", Uuid::new_v4());
-    let container_config = create_test_container_config(&container_id, &test_env.temp_dir);
+    let registry = registry::serve().await;
+    let container_config =
+        create_test_container_config(&container_id, &test_env.temp_dir, &registry.image);
 
     let create_result = test_env
         .container_manager
@@ -154,61 +159,33 @@ async fn test_e2e_container_lifecycle() {
         )
         .await;
 
-    match create_result {
-        Ok(_) => {
-            println!("✓ Container created successfully: {}", container_id);
-        }
-        Err(e) => panic!("container creation failed: {e}"),
-    }
-
-    // Test container status query
-    let status_result = test_env
-        .container_manager
-        .get_container_state(&container_id)
-        .await;
-    assert!(status_result.is_ok());
-
-    if let Ok(Some(container_state)) = status_result {
-        assert_eq!(container_state.id, container_id);
-        assert_eq!(container_state.pod_id, pod_id);
-        println!("✓ Container status verified: {:?}", container_state.status);
-    }
-
-    // Test container listing
-    let containers = test_env
-        .container_manager
+    let id = create_result.expect("create OCI container");
+    let manager = &test_env.container_manager;
+    let state = manager.get_container_state(&id).await.unwrap().unwrap();
+    assert_eq!(state.id, id);
+    assert_eq!(state.pod_id, pod_id);
+    assert_eq!(state.image_id, registry.id);
+    assert!(manager
         .list_containers()
         .await
-        .unwrap_or_default();
-    let found_container = containers.iter().find(|c| c.id == container_id);
-    if found_container.is_some() {
-        println!("✓ Container found in listing");
-    }
-
-    // Test listing containers in pod
-    let pod_containers = test_env
-        .container_manager
+        .unwrap()
+        .iter()
+        .any(|c| c.id == id));
+    assert!(manager
         .list_containers_in_pod(&pod_id)
         .await
-        .unwrap_or_default();
-    let found_in_pod = pod_containers.iter().find(|c| c.id == container_id);
-    if found_in_pod.is_some() {
-        println!("✓ Container found in pod listing");
-    }
-
-    // Cleanup - remove container first, then pod
-    let container_remove_result = test_env
-        .container_manager
-        .remove_container(&container_id)
-        .await;
-    if container_remove_result.is_ok() {
-        println!("✓ Container removed successfully");
-    }
-
-    let pod_remove_result = test_env.pod_manager.remove_pod(&pod_id).await;
-    if pod_remove_result.is_ok() {
-        println!("✓ Pod removed successfully");
-    }
+        .unwrap()
+        .iter()
+        .any(|c| c.id == id));
+    let bundle = test_env._config.storage.container_dir.join(&id);
+    assert_eq!(
+        std::fs::read(bundle.join("rootfs/fixture")).unwrap(),
+        b"test image\n"
+    );
+    manager.remove_container(&id).await.unwrap();
+    assert!(manager.get_container_state(&id).await.unwrap().is_none());
+    assert!(!bundle.exists());
+    test_env.pod_manager.remove_pod(&pod_id).await.unwrap();
 }
 
 /// E2E test for image lifecycle
@@ -216,87 +193,56 @@ async fn test_e2e_container_lifecycle() {
 async fn test_e2e_image_lifecycle() {
     let test_env = setup_test_environment().await;
 
-    // Test image listing
-    let list_result = test_env.image_manager.list_images(None).await;
-    match list_result {
-        Ok(images) => {
-            println!("✓ Image listing successful: {} images found", images.len());
-
-            // If we have images, test status query for the first one
-            if let Some(first_image) = images.first() {
-                let status_result = test_env
-                    .image_manager
-                    .get_image_status(&first_image.id)
-                    .await;
-                match status_result {
-                    Ok(Some(_status)) => {
-                        println!("✓ Image status query successful for: {}", first_image.id);
-                    }
-                    Ok(None) => panic!("image status returned None for {}", first_image.id),
-                    Err(e) => panic!("image status query failed: {e}"),
-                }
-            }
-        }
-        Err(e) => panic!("image listing failed: {e}"),
-    }
-
-    // Test filesystem info
-    let fs_result = test_env.image_manager.get_fs_info().await;
-    match fs_result {
-        Ok((total, used)) => {
-            println!("✓ Filesystem info: {} total, {} used", total, used);
-            assert!(total >= used, "Total space should be >= used space");
-        }
-        Err(e) => panic!("filesystem info failed: {e}"),
-    }
-
-    // Test image pull (this will likely fail in test environment)
-    let test_image = "alpine:latest";
-    let pull_result = ImageService::pull_image(
-        &*test_env.image_service,
-        tonic::Request::new(nautilus::proto::runtime::v1::PullImageRequest {
-            image: Some(nautilus::proto::runtime::v1::ImageSpec {
-                image: test_image.to_string(),
-                user_specified_image: test_image.to_string(),
-                annotations: HashMap::new(),
-                runtime_handler: String::new(),
-                image_ref: String::new(),
+    assert!(test_env
+        .image_manager
+        .list_images(None)
+        .await
+        .unwrap()
+        .is_empty());
+    let (capacity, used) = test_env.image_manager.get_fs_info().await.unwrap();
+    assert!(capacity >= used);
+    let registry = registry::serve().await;
+    let test_image = &registry.image;
+    use nautilus::proto::runtime::v1 as rt;
+    let image_ref = test_env
+        .image_service
+        .pull_image(tonic::Request::new(rt::PullImageRequest {
+            image: Some(rt::ImageSpec {
+                image: test_image.clone(),
+                ..Default::default()
             }),
-            auth: None,
-            sandbox_config: None,
-        }),
-    )
-    .await;
-
-    match pull_result {
-        Ok(response) => {
-            let image_ref = response.into_inner().image_ref;
-            println!("✓ Image pulled successfully: {}", image_ref);
-
-            // Test image removal
-            let remove_result = ImageService::remove_image(
-                &*test_env.image_service,
-                tonic::Request::new(nautilus::proto::runtime::v1::RemoveImageRequest {
-                    image: Some(nautilus::proto::runtime::v1::ImageSpec {
-                        image: image_ref.clone(),
-                        user_specified_image: image_ref.clone(),
-                        annotations: HashMap::new(),
-                        runtime_handler: String::new(),
-                        image_ref: String::new(),
-                    }),
-                }),
-            )
-            .await;
-
-            match remove_result {
-                Ok(_) => {
-                    println!("✓ Image removed successfully: {}", image_ref);
-                }
-                Err(e) => panic!("image removal failed: {e}"),
-            }
-        }
-        Err(e) => panic!("image pull failed: {e}"),
-    }
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .image_ref;
+    assert_eq!(image_ref, registry.id);
+    let images = test_env.image_manager.list_images(None).await.unwrap();
+    assert_eq!(images.len(), 1);
+    let status = test_env
+        .image_manager
+        .get_image_status(test_image)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.image_id, registry.id);
+    test_env
+        .image_service
+        .remove_image(tonic::Request::new(rt::RemoveImageRequest {
+            image: Some(rt::ImageSpec {
+                image: image_ref,
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+    assert!(test_env
+        .image_manager
+        .get_image_status(test_image)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// Test state persistence across restarts
@@ -503,6 +449,8 @@ async fn setup_test_environment() -> TestEnvironment {
     config.runtime.state_dir = state_dir.clone();
     config.network.cni_config_dir = temp_dir.path().join("cni");
     config.network.cni_bin_dir = temp_dir.path().join("plugins");
+    config.storage.overlay.enabled = false;
+    config.runtime.runc.root = temp_dir.path().join("runc");
     config.storage.root_dir = temp_dir.path().join("storage");
     config.storage.image_dir = temp_dir.path().join("images");
     config.storage.container_dir = temp_dir.path().join("containers");
@@ -574,11 +522,15 @@ fn create_test_pod_config(pod_name: &str, temp_dir: &TempDir) -> PodConfig {
     }
 }
 
-fn create_test_container_config(container_id: &str, temp_dir: &TempDir) -> ContainerConfig {
+fn create_test_container_config(
+    container_id: &str,
+    temp_dir: &TempDir,
+    image: &str,
+) -> ContainerConfig {
     ContainerConfig {
         id: container_id.to_string(),
         name: "test-container".to_string(),
-        image: "alpine:latest".to_string(),
+        image: image.to_owned(),
         command: vec!["/bin/sh".to_string()],
         args: vec!["-c".to_string(), "sleep 30".to_string()],
         working_dir: "/".to_string(),
