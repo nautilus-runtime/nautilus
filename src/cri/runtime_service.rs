@@ -1,3 +1,4 @@
+mod agent;
 mod auto_remove;
 mod checkpoint;
 mod metrics;
@@ -404,6 +405,7 @@ struct VmReadiness {
 pub struct NautilusRuntimeService {
     _config: Arc<Config>,
     _state_manager: Arc<StateManager>,
+    agent_timers: Arc<std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>>,
     workspace_gate: Arc<tokio::sync::Mutex<()>>,
     vm_ready: Arc<VmReadiness>,
     external_rro: Arc<tokio::sync::OnceCell<bool>>,
@@ -621,6 +623,7 @@ impl NautilusRuntimeService {
             _config: config.clone(),
             _state_manager: state_manager,
             images,
+            agent_timers: Default::default(),
             workspace_gate: Default::default(),
             vm_ready: Default::default(),
             external_rro: Default::default(),
@@ -697,10 +700,15 @@ impl NautilusRuntimeService {
         pause_pid: Option<i32>,
         ipc_pid: Option<i32>,
         mapped: bool,
+        isolated: bool,
     ) -> crate::core::Result<()> {
         crate::network::publish::remove(pod_id).await;
         if let Some(info) = network {
-            self.pod_net.teardown(pod_id, info).await?;
+            if isolated {
+                PodNet::release_isolated(info).await?;
+            } else {
+                self.pod_net.teardown(pod_id, info).await?;
+            }
             self.pod_manager.clear_pod_network(pod_id).await?;
         }
         if pause_pid.is_some() {
@@ -741,6 +749,7 @@ impl NautilusRuntimeService {
                 pod.pidns_holder_pid,
                 pod.ipc_holder_pid,
                 pod.userns.is_some(),
+                pod.agent_expires_at.is_some(),
             )
             .await?;
         }
@@ -864,6 +873,11 @@ impl NautilusRuntimeService {
             .config
             .ok_or_else(|| Status::invalid_argument("Pod sandbox config is required"))?;
 
+        let agent_expires_at = self.agent_deadline(
+            &config,
+            standalone,
+            &self.sandbox_registry.canonical(&req.runtime_handler),
+        )?;
         let userns = validate_user_namespace(
             config
                 .linux
@@ -1006,6 +1020,7 @@ impl NautilusRuntimeService {
                 name: metadata.name,
                 uid: metadata.uid,
                 standalone,
+                agent_expires_at,
                 runtime_handler: handler.clone(),
                 sandbox_resources: matches!(handler.as_str(), "vm" | "runc").then(|| {
                     PodResources {
@@ -1157,17 +1172,26 @@ impl NautilusRuntimeService {
                         .map_err(Status::from)?;
                 }
                 if !pod_host_network {
-                    network = self
-                        .pod_net
-                        .reserve(&pod_id, &net_scoped, userns.is_some())
-                        .await
-                        .map_err(Status::from)?;
+                    network = if agent_expires_at.is_some() {
+                        self.pod_net.reserve_isolated(&pod_id, &[], false).await?
+                    } else {
+                        self.pod_net
+                            .reserve(&pod_id, &net_scoped, userns.is_some())
+                            .await?
+                    };
                 }
                 if let Some(info) = network.as_mut() {
                     self.pod_manager
                         .set_pod_network(&pod_id, &info.netns_path, "", info.holder_pid)
                         .await
                         .map_err(Status::from)?;
+                    if agent_expires_at.is_some() {
+                        return self
+                            .pod_manager
+                            .start_pod_locked(&pod_id)
+                            .await
+                            .map_err(Status::from);
+                    }
                     self.pod_net
                         .attach(&pod_id, info)
                         .await
@@ -1212,6 +1236,7 @@ impl NautilusRuntimeService {
                 pause_pid,
                 ipc_pid,
                 userns.is_some(),
+                agent_expires_at.is_some(),
             )
             .await
             .map_err(|cleanup| {
@@ -1230,6 +1255,9 @@ impl NautilusRuntimeService {
             return Err(error);
         }
 
+        if let Some(end) = agent_expires_at {
+            self.watch_agent(pod_id.clone(), end);
+        }
         Ok(Response::new(RunPodSandboxResponse {
             pod_sandbox_id: pod_id,
         }))
@@ -1257,7 +1285,7 @@ impl NautilusRuntimeService {
         req: CreateContainerRequest,
         _guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<String, Status> {
-        let config = req
+        let mut config = req
             .config
             .ok_or_else(|| Status::invalid_argument("Container config is required"))?;
 
@@ -1267,7 +1295,7 @@ impl NautilusRuntimeService {
             .ok_or_else(|| Status::invalid_argument("Container metadata is required"))?;
         let image = config
             .image
-            .as_ref()
+            .clone()
             .ok_or_else(|| Status::invalid_argument("Container image is required"))?;
 
         // P1b: in-process policy gate before any resource work.
@@ -1299,6 +1327,7 @@ impl NautilusRuntimeService {
             return Err(Status::failed_precondition("pod sandbox is not ready"));
         }
 
+        self.constrain_agent(&pod, &mut config).await?;
         if matches!(pod.runtime_handler.as_str(), "wasi" | "wasm") && config.tty {
             return Err(Status::unimplemented("WASI workloads do not support TTY"));
         }
@@ -1837,6 +1866,7 @@ impl RuntimeService for NautilusRuntimeService {
                 .await
                 .map_err(Status::from)?;
         }
+        self.forget_agent(&id);
         self.images.retry_retirements();
         Ok(Response::new(RemovePodSandboxResponse {}))
     }
@@ -1981,15 +2011,13 @@ impl RuntimeService for NautilusRuntimeService {
             .map_err(Status::from)?
             .ok_or_else(|| Status::not_found("container not found"))?;
         let _guard = self.pod_manager.operation_guard(&before.pod_id).await;
-        if !self
+        let pod = self
             .pod_manager
             .get_pod_state(&before.pod_id)
-            .await
-            .map_err(Status::from)?
-            .is_some_and(|pod| pod.status == PodStatus::Running)
-        {
-            return Err(Status::failed_precondition("pod sandbox is not ready"));
-        }
+            .await?
+            .filter(|pod| pod.status == PodStatus::Running)
+            .ok_or_else(|| Status::failed_precondition("pod sandbox is not ready"))?;
+        self.check_agent_image(&pod, &before.image).await?;
         if let Some(c) = self
             .container_manager
             .get_container_state(&req.container_id)
@@ -2267,6 +2295,7 @@ impl RuntimeService for NautilusRuntimeService {
         }
         let guard = self.pod_manager.operation_guard(&before.pod_id).await;
         let manager = self.container_manager.clone();
+        self.reject_agent_resize(&before.pod_id).await?;
         // Finish the state commit or rollback even if the CRI client times out.
         tokio::spawn(async move {
             let _guard = guard;
@@ -2644,9 +2673,12 @@ impl RuntimeService for NautilusRuntimeService {
                 ..Default::default()
             }),
             info: if request.into_inner().verbose {
-                [(super::AUTO_REMOVE_ANNOTATION.to_owned(), "true".to_owned())]
-                    .into_iter()
-                    .collect()
+                let mut info =
+                    HashMap::from([(super::AUTO_REMOVE_ANNOTATION.to_owned(), "true".to_owned())]);
+                if self._config.agent.is_some() {
+                    info.insert(super::AGENT_ANNOTATION.into(), "true".into());
+                }
+                info
             } else {
                 Default::default()
             },
@@ -2966,6 +2998,7 @@ impl RuntimeService for NautilusRuntimeService {
         };
         let manager = self.pod_manager.clone();
         let guard = manager.operation_guard(&id).await;
+        self.reject_agent_resize(&id).await?;
         // Keep the lock through both the sled commit and cache publication if
         // kubelet disconnects after the write has started.
         tokio::spawn(async move {
@@ -3648,6 +3681,7 @@ mod implicit_cleanup_tests {
             pod_net: Arc::new(PodNet::new(config.clone())),
             policy: Arc::new(crate::policy::PolicyEngine::new(&config)),
             images: Arc::new(crate::storage::ImageManager::new(config.clone())),
+            agent_timers: Default::default(),
             workspace_gate: Default::default(),
             vm_ready: Default::default(),
             external_rro: Default::default(),

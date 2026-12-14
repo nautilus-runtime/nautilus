@@ -15,6 +15,7 @@ pub struct Config {
     pub metrics: MetricsConfig,
     pub tracing: Option<TracingConfig>,
     pub cdi: Option<CdiConfig>,
+    pub agent: Option<AgentConfig>,
     pub environment: EnvironmentConfig,
     pub proxy: ProxyConfig,
     pub registry: RegistryConfig,
@@ -31,6 +32,15 @@ pub struct CdiConfig {
     pub spec_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub allowed_hooks: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    pub allowed_images: Vec<String>,
+    pub cpu_millis: i64,
+    pub memory_bytes: i64,
+    pub timeout_secs: i64,
 }
 
 /// In-process Wasm policy engine configuration.
@@ -628,6 +638,7 @@ impl Default for Config {
             metrics: MetricsConfig::default(),
             tracing: None,
             cdi: None,
+            agent: None,
             debug: DebugConfig {
                 enable_pprof: false,
                 pprof_address: "localhost:6060".to_string(),
@@ -774,6 +785,29 @@ impl Config {
                     "metrics.listen requires a loopback address and a non-zero port".into(),
                 ),
             ));
+        }
+        if let Some(policy) = &self.agent {
+            let valid = |image: &String| {
+                image.rsplit_once("@sha256:").is_some_and(|(repo, digest)| {
+                    self.registry
+                        .verification
+                        .as_ref()
+                        .is_some_and(|v| v.keys.contains_key(repo))
+                        && digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                })
+            };
+            if !self.runtime.runc.systemd_cgroup
+                || !(10..=1_000_000).contains(&policy.cpu_millis)
+                || policy.memory_bytes < 4 << 20
+                || !(1..=86400).contains(&policy.timeout_secs)
+                || policy.allowed_images.is_empty()
+                || !policy.allowed_images.iter().all(valid)
+            {
+                return Err(("agent",crate::Error::Config("agent requires systemd, positive bounded resource limits, a timeout and trusted pinned images".into())));
+            }
         }
         if let Some(cdi) = &self.cdi {
             if cdi.spec_dirs.is_empty()

@@ -111,6 +111,9 @@ struct RunArgs {
     /// Override the image entrypoint
     #[arg(long)]
     entrypoint: Option<String>,
+    /// Run a detached, time-limited, offline OCI session with daemon agent policy
+    #[arg(long,requires_all=["workspace","detach"])]
+    agent: bool,
     /// Mount a named, detached workspace read-write at /workspace
     #[arg(long)]
     workspace: Option<String>,
@@ -333,6 +336,7 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
                 entrypoint,
                 workdir,
                 workspace,
+                agent,
                 detach,
                 interactive,
                 tty,
@@ -360,6 +364,7 @@ async fn dispatch(cli: Cli) -> Result<u8, String> {
                 entrypoint,
                 workdir,
                 mounts,
+                agent,
                 detach,
                 attach::Options {
                     stdin: interactive,
@@ -650,6 +655,7 @@ async fn cmd_run(
     entrypoint: Option<String>,
     workdir: Option<String>,
     mounts: Vec<nautilus::proto::runtime::v1::Mount>,
+    agent: bool,
     detach: bool,
     attach: attach::Options,
     rm: bool,
@@ -659,7 +665,19 @@ async fn cmd_run(
     let is_vm = runtime == "vm";
     let is_wasi = matches!(runtime.as_str(), "wasm" | "wasi");
     attach.validate(&runtime)?;
-    let auto_remove = detach && rm;
+    if agent
+        && (!matches!(runtime.as_str(), "" | "runc")
+            || !publish.is_empty()
+            || cpus.is_some()
+            || memory.is_some()
+            || cpuset_cpus.is_some())
+    {
+        return Err(
+            "agent sessions require native OCI without published ports or resource overrides"
+                .into(),
+        );
+    }
+    let auto_remove = detach && (rm || agent);
     if is_vm && !publish.is_empty() {
         return Err("the VM runtime does not support --publish".into());
     }
@@ -671,6 +689,15 @@ async fn cmd_run(
             .await
             .map_err(status)?
             .into_inner();
+        if agent
+            && capabilities
+                .info
+                .get(nautilus::cri::AGENT_ANNOTATION)
+                .map(String::as_str)
+                != Some("true")
+        {
+            return Err("agent sessions are unavailable on this daemon".into());
+        }
         if is_vm
             && !capabilities
                 .runtime_handlers
@@ -759,7 +786,10 @@ async fn cmd_run(
         && (image.starts_with("file://")
             || image.starts_with('/')
             || std::path::Path::new(&image).is_file());
-    if !is_local_module && matches!(runtime.as_str(), "" | "runc" | "vm" | "wasi" | "wasm") {
+    if !agent
+        && !is_local_module
+        && matches!(runtime.as_str(), "" | "runc" | "vm" | "wasi" | "wasm")
+    {
         if let Some(resolved) = ensure_image(i, &image, is_wasi).await? {
             image = resolved;
         }
@@ -769,7 +799,7 @@ async fn cmd_run(
         pid: NamespaceMode::Container as i32,
         ..Default::default()
     };
-    let auto_remove_annotations: std::collections::HashMap<String, String> = if auto_remove {
+    let mut auto_remove_annotations: std::collections::HashMap<String, String> = if auto_remove {
         [(
             nautilus::cri::AUTO_REMOVE_ANNOTATION.to_string(),
             "true".to_string(),
@@ -779,6 +809,9 @@ async fn cmd_run(
     } else {
         Default::default()
     };
+    if agent {
+        auto_remove_annotations.insert(nautilus::cri::AGENT_ANNOTATION.into(), "true".into());
+    }
     // For VM workloads the sandbox receives the CPU and RAM limits at boot.
     let pod = PodSandboxConfig {
         metadata: Some(PodSandboxMetadata {

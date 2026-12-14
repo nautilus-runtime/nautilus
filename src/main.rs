@@ -206,6 +206,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|e| std::io::Error::other(format!("Failed to initialize image service: {}", e)))?;
 
+    runtime_service.recover_agent_timers().await?;
     runtime_service.start_auto_removal().await;
 
     // Setup socket

@@ -4,6 +4,19 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-20 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `31f78b9`。Linux 格式与严格 Clippy 通过，串行测试 208 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与NT-19逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[Agent 会话专项](../tests/native_agent.py) 在旧版确认缺少 --agent。新版用独立 P-256 密钥签署平台 manifest，拒绝标签、错误密钥、缺工作区、资源覆盖和端口发布。节点删除测试 bridge 插件后仍能启动无外网会话。只有 lo、路由表为空，宿主本地可连接的测试端口在容器中无法连接。验证根目录不可写、工作区可写、NoNewPrivs 为 1、CapEff 为 0。读取 cgroup 确认 memory.max 为 100663296 字节，cpu.max 为 50000 100000，CRI 调整请求被拒绝。
+
+早期脚本在重启后未等 socket 就绪就删除了运行目录。按测试容器 ID 确认并清理两台节点对应的进程、命名空间、挂载和外部 runc 记录。修正后按 CRI Version 恢复再继续，异常保留状态目录。最终 libcontainer 和外部 runc 从提交 12 秒会话到清场分别用时 12.29 和 12.34 秒，含中途重启 daemon。自然退出也触发清理，工作区能在新会话中复用。审计日志覆盖准入、拒绝、到期和删除，没有环境变量测试标记。两台节点随后通过完整 CRI 与清场验证。
+
 ## NT-19 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，测试 `4129d3b`。Linux 格式与严格 Clippy 通过，串行测试 207 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与NT-17逐项一致，跳过 5 项可选基准。
