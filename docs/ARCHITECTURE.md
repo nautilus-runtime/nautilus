@@ -179,7 +179,8 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
 - CNI 执行器:按 chain 顺序 exec 插件;conflist 顶层 name/cniVersion 注入;
   loopback 用 `CNI_IFNAME=lo`,其余 eth0;ADD 结果 IP 写入
   PodSandboxStatus.network.ip;Stop 级联 DEL + 杀 holder + umount(MNT_DETACH)。
-- conf_dir 为空时生成默认 `10-nautilus.conflist`(loopback+bridge+host-local,
+- 原生 OCI 的 CRI Status 每次按文件名顺序检查首份 CNI 配置、插件和 IPAM 的执行权限。探测不写配置，也不运行 ADD。缺少依赖或配置解析失败时，NetworkReady 返回 false 和原因。普通 Pod 返回 Unavailable，显式 hostNetwork 仍可创建。修复后下次请求重新检查。默认使用外部 runc 时，RuntimeReady 还检查其可执行文件。
+- conf_dir 为空时在首次使用网络时生成默认 `10-nautilus.conflist`(loopback+bridge+host-local,
   ipMasq=false 避免 iptables 依赖)。
 - hostPort:loopback forwarder(沙箱与流式路径共享 helper)。
 
@@ -281,7 +282,7 @@ VM 和 WASI 不接受镜像卷。
 - [Pod 用户命名空间](#pod-用户命名空间)默认关闭。未映射的 Pod 可省略配置或使用不带映射的 `NODE`。不支持的显式映射会被拒绝。
 - 原生 OCI capability 名统一使用 `CAP_` 前缀。按请求从所有已有集合移除指定权限，
   再将普通新增权限写入 effective、permitted 和 bounding。普通新增不扩大 inheritable
-  或 ambient。privileged 沙箱透传给无 security_context 的容器（全 caps）。
+  或 ambient。沙箱的 privileged 仅表示许可。容器必须单独申请特权，沙箱未许可时返回 PermissionDenied。省略安全上下文的普通容器保持默认权限。
 - noNewPrivileges/readonly rootfs:配置默认 + CRI 请求级覆盖
   (LinuxContainerSecurityContext → ContainerState → WorkloadSpec → OCI spec)。
 - 基线伪文件系统:/proc procfs、/dev tmpfs、/sys sysfs ro。

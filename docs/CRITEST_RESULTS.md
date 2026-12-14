@@ -4,6 +4,21 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-01 和 NT-03 验证
+
+2026-12-14 在 pro6000 的两台隔离 VM 验证 `058c2e1`。daemon SHA-256 为 `9bccad203c2673db2ee660207081af333d9935f1e79455c71c17c661cd27469b`。Linux `6.8.0-149-generic`，systemd、cgroup v2，沿用下节 NRI、用户映射和固定镜像配置。每台 VM 的运行时与镜像端点使用同一个独立 Unix socket。完整运行 critest v1.37.0，seed 41，无过滤。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+与 #115 的两份 Ginkgo 报告按用例名称和源码位置逐项比对，142 项状态完全相同。5 项为需另行开启的基准测试，本轮未重跑。两次结束时 daemon 均无残留子进程。
+
+[专项脚本](../tests/native_pod_contract.py) 使用 crictl v1.37.0，仅操作一次性节点中的独立插件目录、配置和运行时链接。旧版 `8170bef` 在两种驱动上均复现普通容器继承特权、丢失 noNewPrivileges 及错误就绪报告。两种驱动修复后均通过混合 Pod、显式及省略特权申请、缺少 bridge 或 host-local、配置损坏、hostNetwork、外部运行时缺失和在线修复检查。结束时 Pod 和容器列表均为空。
+
+Linux 格式检查与严格 Clippy 通过。串行 Rust 测试 179 通过、0 失败、8 忽略。忽略项需要独立环境，本轮未计为通过。
+
 ## 2026-12-14 原生 OCI 的 Pod 用户命名空间与 ID 映射挂载
 
 运行时代码 `a49394b`，daemon SHA-256 为 `197becb81709f05cf9599d1bdff9040f5e88418250ddca6023c692f6adc7cdbe`。
@@ -827,7 +842,7 @@ youki 0.8.0 通过 27 项库测试、13 项 OCI 安全配置测试和 2 项集�
   (Bevisy/youki rev 25338b60 起 tenant 保留 seccomp/maskedPaths/readonlyPaths/rootfsPropagation)
 - runc-CLI exec 读不了 libcontainer 0.7 的 state(工厂 panic) — 不能用作 exec 退路
 - cap 名须 CAP_ 前缀;adds 须进全部五个 capability set,否则 drop_privileges 报错
-- privileged 沙箱必须把 privileged 透传给无 security_context 的容器
+- 旧版对 privileged 的继承行为已由 [NT-01](#nt-01-和-nt-03-验证) 修正。
 
 ## 2026-08-27 fork-engine 方案(82/14)
 
