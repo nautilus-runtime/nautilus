@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-13 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `6098a2f`，Linux 格式与严格 Clippy 通过，串行测试 198 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket。完整未过滤回归与 NT-12 逐项一致，跳过 5 个可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+旧版 CLI 无 image-usage。[内容回收专项](../tests/native_content_gc.py) 加 `--client` 在两台节点比较预览前后的路径、inode、长度、修改时间与分配块数，确认未改变镜像文件。多标签只解绑时可回收量为 0。两个独立镜像共享 729088 字节的层时，删除一个预估与实际释放均为 20480 字节。仅剩独占镜像时两者均为 745472 字节。工作负载及镜像卷持有引用时保留内容。并发拉取、故障后重启重试和最终清场通过。对账只计镜像目录的普通文件分配块，快照、容器写层和目录元数据另计。
+
 ## NT-12 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `ea591c4`，Linux 格式与严格 Clippy 通过，串行测试 198 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket。默认关闭验签的完整未过滤回归与 NT-11 逐项一致，跳过 5 个可选基准。
