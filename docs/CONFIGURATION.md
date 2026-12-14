@@ -86,3 +86,27 @@ listen = "127.0.0.1:9323"
 | vm | launch、remove。包含就绪探针，不能直接作为业务 Pod 数 |
 
 `outcome` 仅使用 ok、error 和 cancelled。标签不携带请求参数、工作负载 ID、路径、镜像或错误文本。不同组件的耗时可能嵌套，不能直接相加。
+
+## OpenTelemetry 调用链
+
+```toml
+[tracing]
+endpoint = "http://127.0.0.1:4318/v1/traces"
+sample_ratio = 0.05
+```
+
+省略此节或采样率为 0 时关闭。与 Prometheus 独立启用。采样率在 0 至 1 之间，每个 CRI 请求在入口随机决定是否采样。清单解析、存储、CNI 和 VM 启动继承所处请求的上下文。后台定时操作没有 CRI 父请求时不单独导出。使用本地生成的标识，只发送固定操作名、耗时对应的时间戳、结果、服务名称与版本。不会向收集端复制请求元数据、参数或原始错误。
+
+指定完整 [OTLP/HTTP JSON](https://opentelemetry.io/docs/specs/otlp/) 接收地址。明文 HTTP 只允许回环 IP，其他目标需 HTTPS。不接受内嵌凭据、查询串或片段，不跟随重定向，不使用代理。异步队列最多 512 个 span，单批最多 64 个，发送限时 2 秒。失败批次丢弃并退避 1 秒，队列满时舍弃新 span。停机不等待导出，可能丢失末尾记录。
+
+## 离线诊断
+
+```sh
+nautilusd --config /etc/nautilus/nautilus.toml --check-config
+nautilusd --config /etc/nautilus/nautilus.toml --doctor
+```
+
+两条命令均在服务启动前输出 JSON，成功时退出码为 0。可用 `--socket` 覆盖监听路径。`effective` 仅展示允许公开的生效参数、开关和计数，省略路径、任意字符串、凭据、URL 与解析错误原文。`failures` 列出需检查的配置字段或依赖，修正后重新运行。
+
+- `--check-config` 使用启动校验器（含配置引用的本地文件检查），额外提示未知驱动、不匹配的默认 handler 和非绝对 socket 路径。
+- `--doctor` 还检查外部 runc、systemd 目录、策略文件、CNI 链及 IPAM 插件。请求启用 VM 时检查 KVM、TUN、VMM 和启动资源。检查只读取本地状态，不执行插件或引导 guest。实际可用性仍需 CRI 验收。

@@ -1,4 +1,5 @@
 //! Optional, process-local operation histograms. Never label by caller input.
+use crate::telemetry;
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -27,6 +28,7 @@ struct Timer {
     operation: &'static str,
     start: Instant,
     finished: bool,
+    span: Option<telemetry::Span>,
 }
 
 impl Timer {
@@ -36,6 +38,7 @@ impl Timer {
             operation,
             start: Instant::now(),
             finished: false,
+            span: telemetry::begin(component),
         }
     }
 
@@ -44,6 +47,15 @@ impl Timer {
             return;
         }
         self.finished = true;
+        if let Some(span) = self.span.take() {
+            telemetry::record(
+                span,
+                self.component,
+                self.operation,
+                outcome,
+                self.start.elapsed(),
+            );
+        }
         if let Some(metrics) = METRICS.get() {
             metrics
                 .with_label_values(&[self.component, self.operation, outcome])
@@ -69,11 +81,11 @@ pub(crate) async fn observe<T, E>(
     operation: &'static str,
     work: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    if METRICS.get().is_none() {
+    if METRICS.get().is_none() && !telemetry::enabled() {
         return work.await;
     }
     let mut timer = Timer::new(component, operation);
-    let result = work.await;
+    let result = telemetry::scope(timer.span.as_ref().map(|s| s.ctx), work).await;
     timer.finish(if result.is_ok() { "ok" } else { "error" });
     result
 }
@@ -105,7 +117,7 @@ where
             return Box::pin(self.0.call(req));
         };
         let mut timer = Timer::new("cri", name);
-        let response = self.0.call(req);
+        let response = telemetry::scope(timer.span.as_ref().map(|s| s.ctx), self.0.call(req));
         Box::pin(async move {
             let res = response.await.inspect_err(|_| timer.finish("error"))?;
             // gRPC may return an immediate error or finish a stream in trailers.

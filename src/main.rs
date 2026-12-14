@@ -58,6 +58,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                 .default_value("info"),
         )
         .arg(
+            Arg::new("check-config")
+                .long("check-config")
+                .action(clap::ArgAction::SetTrue)
+                .conflicts_with_all(["doctor", "dump-config"])
+                .help("Validate configuration and print a redacted JSON summary without starting"),
+        )
+        .arg(
+            Arg::new("doctor")
+                .long("doctor")
+                .action(clap::ArgAction::SetTrue)
+                .conflicts_with("dump-config")
+                .help(
+                    "Validate configuration and inspect local node dependencies without starting",
+                ),
+        )
+        .arg(
             Arg::new("dump-config")
                 .long("dump-config")
                 .value_name("FILE")
@@ -70,6 +86,31 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = nautilus::Config::default();
         nautilus::Config::to_file(&cfg, path)?;
         eprintln!("Default configuration written to {path}");
+        return Ok(());
+    }
+
+    let explicit_path = matches.get_one::<String>("config");
+    let config_path = explicit_path
+        .map(String::as_str)
+        .unwrap_or("/etc/nautilus/config.toml");
+    let mut loaded = Config::from_file(config_path);
+    let fallback = explicit_path.is_none()
+        && matches!(&loaded,Err(nautilus::Error::Io(e)) if e.kind()==std::io::ErrorKind::NotFound);
+    if fallback {
+        loaded = Ok(Config::default());
+    }
+    let doctor = matches.get_flag("doctor");
+    if doctor || matches.get_flag("check-config") {
+        let mut report = nautilus::diagnostics::report(
+            loaded,
+            matches.get_one::<String>("socket").map(String::as_str),
+            doctor,
+        );
+        report["used_defaults"] = fallback.into();
+        println!("{report}");
+        if report["ok"] != true {
+            std::process::exit(1);
+        }
         return Ok(());
     }
 
@@ -89,22 +130,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Starting {} v{}", APP_NAME, nautilus::VERSION);
 
-    let explicit_path = matches.get_one::<String>("config");
-    let config_path = explicit_path
-        .map(String::as_str)
-        .unwrap_or("/etc/nautilus/config.toml");
-    let config = match Config::from_file(config_path) {
-        Ok(config) => {
-            info!("Loaded configuration from {}", config_path);
-            config
+    let config = loaded.map_err(|e| format!("Failed to load config from {config_path}: {e}"))?;
+    info!(
+        "Using configuration from {}",
+        if fallback {
+            "built-in defaults"
+        } else {
+            config_path
         }
-        Err(nautilus::Error::Io(e))
-            if explicit_path.is_none() && e.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Config::default()
-        }
-        Err(e) => return Err(format!("Failed to load config from {config_path}: {e}").into()),
-    };
+    );
 
     // Validate configuration
     if let Err(e) = config.validate() {
@@ -131,6 +165,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         });
 
     let _metrics = nautilus::metrics::serve(config.metrics.listen).await?;
+    let tracing_enabled = nautilus::telemetry::start(config.tracing.as_ref())?;
     // Initialize state manager
     let state_dir = &config.runtime.state_dir;
     fs::create_dir_all(state_dir)?;
@@ -201,10 +236,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let server = Server::builder()
         .layer(
             tower::ServiceBuilder::new().option_layer(
-                config_arc
-                    .metrics
-                    .listen
-                    .map(|_| nautilus::metrics::RpcLayer),
+                (tracing_enabled || config_arc.metrics.listen.is_some())
+                    .then_some(nautilus::metrics::RpcLayer),
             ),
         )
         .add_service(RuntimeServiceServer::new(runtime_service))

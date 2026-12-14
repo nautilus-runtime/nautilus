@@ -1,5 +1,6 @@
 pub mod core;
 pub mod cri;
+pub mod diagnostics;
 pub mod metrics;
 pub mod network;
 mod nri;
@@ -8,6 +9,7 @@ pub mod proto;
 pub mod runtime;
 pub mod sandbox;
 pub mod storage;
+pub mod telemetry;
 pub mod vm;
 
 // Re-export commonly used types

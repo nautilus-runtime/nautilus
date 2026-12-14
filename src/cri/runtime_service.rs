@@ -1056,7 +1056,7 @@ impl NautilusRuntimeService {
             let (reply, receive) = tokio::sync::oneshot::channel();
             // A canceled RPC must not abandon an in-flight CNI plugin. Keep
             // the guard through completion and unwind an unclaimed result.
-            tokio::spawn(async move {
+            tokio::spawn(crate::telemetry::inherit(async move {
                 let _guard = _guard;
                 let result = manager
                     .create_vm_network_locked(&id, metadata.attempt, dns.as_ref(), &resources)
@@ -1085,7 +1085,7 @@ impl NautilusRuntimeService {
                     (Ok(()), Ok(())) => Status::cancelled("VM request canceled"),
                 };
                 let _ = reply.send(Err(error));
-            });
+            }));
             receive
                 .await
                 .map_err(|_| Status::internal("VM setup task stopped"))??;
@@ -1669,7 +1669,7 @@ impl NautilusRuntimeService {
         let (reply, receive) = tokio::sync::oneshot::channel();
         // Blocking rootfs preparation can outlive the RPC. Keep the Pod locked
         // until the container is linked or an unclaimed result is removed.
-        tokio::spawn(async move {
+        tokio::spawn(crate::telemetry::inherit(async move {
             let _guard = _guard;
             let _content = content;
             let result = async {
@@ -1719,7 +1719,7 @@ impl NautilusRuntimeService {
                     tracing::warn!(%container_id, %error, "unclaimed container cleanup failed");
                 }
             }
-        });
+        }));
         receive
             .await
             .map_err(|_| Status::internal("container creation task stopped"))?
@@ -1750,7 +1750,7 @@ impl RuntimeService for NautilusRuntimeService {
         // Keep cleanup alive if a client leaves during admission or a standalone run.
         let runtime = self.clone();
         let (reply, receive) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        tokio::spawn(crate::telemetry::inherit(async move {
             let result = runtime.run_sandbox(req, standalone).await;
             if let Err(Ok(response)) = reply.send(result) {
                 let id = response.into_inner().pod_sandbox_id;
@@ -1763,7 +1763,7 @@ impl RuntimeService for NautilusRuntimeService {
                     tracing::warn!(pod_id = %id, %error, "unclaimed sandbox retained for cleanup");
                 }
             }
-        });
+        }));
         receive
             .await
             .map_err(|_| Status::internal("sandbox setup task stopped"))?

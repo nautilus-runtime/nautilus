@@ -13,6 +13,7 @@ pub struct Config {
     pub debug: DebugConfig,
     #[serde(default)]
     pub metrics: MetricsConfig,
+    pub tracing: Option<TracingConfig>,
     pub environment: EnvironmentConfig,
     pub proxy: ProxyConfig,
     pub registry: RegistryConfig,
@@ -386,6 +387,13 @@ impl Default for SecurityConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracingConfig {
+    pub endpoint: String,
+    pub sample_ratio: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsConfig {
@@ -609,6 +617,7 @@ impl Default for Config {
             },
             security: SecurityConfig::default(),
             metrics: MetricsConfig::default(),
+            tracing: None,
             debug: DebugConfig {
                 enable_pprof: false,
                 pprof_address: "localhost:6060".to_string(),
@@ -732,36 +741,54 @@ impl Config {
 
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
+        self.validate_detailed().map_err(|(_, error)| error)
+    }
+
+    // Return a stable field name separately from errors which may contain
+    // administrator-provided values. The offline report prints only the name.
+    pub(crate) fn validate_detailed(
+        &self,
+    ) -> std::result::Result<(), (&'static str, crate::core::Error)> {
         if self
             .metrics
             .listen
             .is_some_and(|addr| !addr.ip().is_loopback() || addr.port() == 0)
         {
-            return Err(crate::core::Error::Config(
-                "metrics.listen requires a loopback address and a non-zero port".into(),
+            return Err((
+                "metrics.listen",
+                crate::core::Error::Config(
+                    "metrics.listen requires a loopback address and a non-zero port".into(),
+                ),
             ));
         }
-        crate::storage::pull::hosts::validate(self)?;
-        crate::storage::pull::signature::validate(self)?;
+        crate::telemetry::validate(self.tracing.as_ref()).map_err(|e| ("tracing", e))?;
+        crate::storage::pull::hosts::validate(self).map_err(|e| ("registry.hosts", e))?;
+        crate::storage::pull::signature::validate(self)
+            .map_err(|e| ("registry.verification", e))?;
         // Validate runtime configuration
         if self.runtime.max_containers == 0 {
-            return Err(crate::core::Error::Config(
-                "max_containers must be greater than 0".to_string(),
+            return Err((
+                "runtime.max_containers",
+                crate::core::Error::Config("max_containers must be greater than 0".to_string()),
             ));
         }
 
         if self.runtime.worker_threads == 0 {
-            return Err(crate::core::Error::Config(
-                "worker_threads must be greater than 0".to_string(),
+            return Err((
+                "runtime.worker_threads",
+                crate::core::Error::Config("worker_threads must be greater than 0".to_string()),
             ));
         }
 
         // Validate paths exist
         if !self.runtime.runc.path.exists() {
-            return Err(crate::core::Error::Config(format!(
-                "runc binary not found at {:?}",
-                self.runtime.runc.path
-            )));
+            return Err((
+                "runtime.runc.path",
+                crate::core::Error::Config(format!(
+                    "runc binary not found at {:?}",
+                    self.runtime.runc.path
+                )),
+            ));
         }
 
         // Missing CNI bins only degrade pod networking.
@@ -774,44 +801,57 @@ impl Config {
         }
 
         // Validate storage configuration
-        self.storage.image_limit()?;
+        self.storage
+            .image_limit()
+            .map_err(|e| ("storage.max_image_size", e))?;
         if self.storage.gc.enable {
-            self.storage.gc.retry_interval()?;
+            self.storage
+                .gc
+                .retry_interval()
+                .map_err(|e| ("storage.gc.interval", e))?;
         }
         let overlay = &self.storage.overlay;
         let limit = overlay.writable_layer_limit_bytes;
         if limit != 0
             && (!overlay.enabled || !limit.is_multiple_of(1024) || limit > i64::MAX as u64)
         {
-            return Err(crate::core::Error::Config(
+            return Err(("storage.overlay.writable_layer_limit_bytes",crate::core::Error::Config(
                 "writable_layer_limit_bytes requires OverlayFS and a positive multiple of 1024 within the kernel quota range"
                     .into(),
-            ));
+            )));
         }
         if self.storage.gc_threshold < 0.0 || self.storage.gc_threshold > 1.0 {
-            return Err(crate::core::Error::Config(
-                "gc_threshold must be between 0.0 and 1.0".to_string(),
+            return Err((
+                "storage.gc_threshold",
+                crate::core::Error::Config("gc_threshold must be between 0.0 and 1.0".to_string()),
             ));
         }
 
         // Validate CRI configuration
-        self.cri.request_timeout()?;
+        self.cri
+            .request_timeout()
+            .map_err(|e| ("cri.request_timeout", e))?;
         if self.cri.max_concurrent_streams == 0 {
-            return Err(crate::core::Error::Config(
-                "max_concurrent_streams must be greater than 0".to_string(),
+            return Err((
+                "cri.max_concurrent_streams",
+                crate::core::Error::Config(
+                    "max_concurrent_streams must be greater than 0".to_string(),
+                ),
             ));
         }
 
         // Validate limits configuration
         if self.limits.max_open_files == 0 {
-            return Err(crate::core::Error::Config(
-                "max_open_files must be greater than 0".to_string(),
+            return Err((
+                "limits.max_open_files",
+                crate::core::Error::Config("max_open_files must be greater than 0".to_string()),
             ));
         }
 
         if self.limits.max_processes == 0 {
-            return Err(crate::core::Error::Config(
-                "max_processes must be greater than 0".to_string(),
+            return Err((
+                "limits.max_processes",
+                crate::core::Error::Config("max_processes must be greater than 0".to_string()),
             ));
         }
 

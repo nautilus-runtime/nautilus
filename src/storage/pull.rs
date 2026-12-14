@@ -423,7 +423,12 @@ impl CachedImage {
         publish_ref: bool,
     ) -> Result<Self> {
         let client = Transport::new(config, requested, reference, auth)?;
-        let (manifest, manifest_digest, body) = pull_image_manifest(&client, reference).await?;
+        let (manifest, manifest_digest, body) = crate::metrics::observe(
+            "storage",
+            "resolve",
+            pull_image_manifest(&client, reference),
+        )
+        .await?;
 
         signature::admit(config, requested, &manifest_digest).await?;
         check_size(config, &manifest)?;
@@ -574,7 +579,12 @@ pub(super) async fn stage_pull(
     auth: RegistryAuth,
 ) -> Result<(String, Option<super::snapshot::StagedTree>)> {
     let (pinned, cached) = fetch_for_pull(config, image_ref, auth).await?;
-    stage_cached(lease, config, pinned, cached).await
+    crate::metrics::observe(
+        "storage",
+        "stage",
+        stage_cached(lease, config, pinned, cached),
+    )
+    .await
 }
 
 async fn stage_cached(
