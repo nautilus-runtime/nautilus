@@ -40,13 +40,19 @@ impl PodNet {
 
     /// Set up a standalone sandbox. The CRI service persists the reservation
     /// between these steps so a failed cleanup can also be retried after restart.
-    pub async fn setup(&self, pod_id: &str, sysctls: &[(String, String)]) -> Result<Option<PodNetInfo>> {
+    pub async fn setup(
+        &self,
+        pod_id: &str,
+        sysctls: &[(String, String)],
+    ) -> Result<Option<PodNetInfo>> {
         let Some(mut info) = self.reserve(pod_id, sysctls).await? else {
             return Ok(None);
         };
         if let Err(error) = self.attach(pod_id, &mut info).await {
             self.teardown(pod_id, &info).await.map_err(|cleanup| {
-                Error::Network(format!("{error}; sandbox {pod_id} cleanup failed: {cleanup}"))
+                Error::Network(format!(
+                    "{error}; sandbox {pod_id} cleanup failed: {cleanup}"
+                ))
             })?;
             return Err(error);
         }
@@ -55,7 +61,11 @@ impl PodNet {
 
     /// Allocate the namespace independently so its teardown handle can be
     /// persisted before even the first CNI plugin allocates resources.
-    pub async fn reserve(&self, pod_id: &str, sysctls: &[(String, String)]) -> Result<Option<PodNetInfo>> {
+    pub async fn reserve(
+        &self,
+        pod_id: &str,
+        sysctls: &[(String, String)],
+    ) -> Result<Option<PodNetInfo>> {
         if !self.available() {
             tracing::warn!(bin_dir = %self.config.network.cni_bin_dir.display(), "CNI unavailable; using host network");
             return Ok(None);
@@ -69,14 +79,20 @@ impl PodNet {
     }
 
     pub async fn attach(&self, pod_id: &str, info: &mut PodNetInfo) -> Result<()> {
-        let result = self.cni_chain("ADD", pod_id, &info.netns_path, None).await?;
+        let result = self
+            .cni_chain("ADD", pod_id, &info.netns_path, None)
+            .await?;
         info.ip = extract_first_ip(&result).unwrap_or_default();
         Ok(())
     }
 
     pub async fn teardown(&self, pod_id: &str, info: &PodNetInfo) -> Result<()> {
         let path = Path::new(&info.netns_path);
-        let netns = if path.try_exists()? { info.netns_path.as_str() } else { "" };
+        let netns = if path.try_exists()? {
+            info.netns_path.as_str()
+        } else {
+            ""
+        };
         let ip = (!info.ip.is_empty()).then_some(info.ip.as_str());
         self.cni_chain("DEL", pod_id, netns, ip).await?;
         release_namespace(path, "net", Some(info.holder_pid)).await
@@ -86,7 +102,11 @@ impl PodNet {
 
     /// Fork a holder process into a fresh network namespace and publish it at
     /// `<netns_dir>/<pod_id>` via bind-mount (`ip netns add` semantics).
-    async fn create_netns(&self, pod_id: &str, sysctls: &[(String, String)]) -> Result<NetnsHandle> {
+    async fn create_netns(
+        &self,
+        pod_id: &str,
+        sysctls: &[(String, String)],
+    ) -> Result<NetnsHandle> {
         let base = self.netns_dir();
         tokio::fs::create_dir_all(&base)
             .await
@@ -122,7 +142,16 @@ impl PodNet {
     ) -> Result<serde_json::Value> {
         let chain = self.load_chain(false)?;
         let prev = prev_ip.map(|ip| serde_json::json!({ "ips": [ { "address": ip } ] }));
-        Self::run_chain(&self.config.network.cni_bin_dir, chain, command, pod_id, netns_path, prev, None).await
+        Self::run_chain(
+            &self.config.network.cni_bin_dir,
+            chain,
+            command,
+            pod_id,
+            netns_path,
+            prev,
+            None,
+        )
+        .await
     }
 
     pub(super) async fn run_chain(
@@ -157,14 +186,8 @@ impl PodNet {
             if let Some(p) = &prev {
                 conf["prevResult"] = p.clone();
             }
-            let result = invoke_plugin(
-                bin_dir,
-                &ptype,
-                command,
-                pod_id,
-                netns_path,
-                &conf, lease,
-            ).await;
+            let result =
+                invoke_plugin(bin_dir, &ptype, command, pod_id, netns_path, &conf, lease).await;
             if command == "DEL" {
                 if let Err(error) = result {
                     delete_error = Some(error);
@@ -183,7 +206,9 @@ impl PodNet {
                     for (plugin, config) in attempted.into_iter().rev() {
                         if let Err(cleanup) = invoke_plugin(
                             bin_dir, &plugin, "DEL", pod_id, netns_path, &config, lease,
-                        ).await {
+                        )
+                        .await
+                        {
                             tracing::warn!(%pod_id, %plugin, %cleanup, "CNI rollback failed");
                         }
                     }
@@ -215,8 +240,15 @@ impl PodNet {
                 return Ok(false);
             }
             if let Some(ranges) = ranges {
-                let valid = ranges.as_array().is_some_and(|sets| !sets.is_empty() && sets.iter().all(|set|
-                    set.as_array().is_some_and(|group| !group.is_empty() && group.iter().all(|range| range["subnet"] == cidr))));
+                let valid = ranges.as_array().is_some_and(|sets| {
+                    !sets.is_empty()
+                        && sets.iter().all(|set| {
+                            set.as_array().is_some_and(|group| {
+                                !group.is_empty()
+                                    && group.iter().all(|range| range["subnet"] == cidr)
+                            })
+                        })
+                });
                 if !valid {
                     return Ok(false);
                 }
@@ -226,7 +258,10 @@ impl PodNet {
         Ok(matched)
     }
 
-    pub(super) fn load_chain(&self, require_config: bool) -> Result<(String, String, Vec<serde_json::Value>)> {
+    pub(super) fn load_chain(
+        &self,
+        require_config: bool,
+    ) -> Result<(String, String, Vec<serde_json::Value>)> {
         use std::fs;
 
         let dir = PathBuf::from(&self.config.network.cni_config_dir);
@@ -245,15 +280,26 @@ impl PodNet {
         files.sort();
 
         for f in files {
-            let config = fs::read_to_string(&f).map_err(Error::from)
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).map_err(Error::from));
+            let config = fs::read_to_string(&f)
+                .map_err(Error::from)
+                .and_then(|text| {
+                    serde_json::from_str::<serde_json::Value>(&text).map_err(Error::from)
+                });
             let v = match config {
                 Ok(v) => v,
                 Err(e) if require_config => return Err(e),
                 Err(_) => continue,
             };
-            let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("nautilus").to_owned();
-            let version = v.get("cniVersion").and_then(|n| n.as_str()).unwrap_or("1.0.0").to_owned();
+            let name = v
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("nautilus")
+                .to_owned();
+            let version = v
+                .get("cniVersion")
+                .and_then(|n| n.as_str())
+                .unwrap_or("1.0.0")
+                .to_owned();
             let plugins = if let Some(plugins) = v.get("plugins").and_then(|p| p.as_array()) {
                 plugins.clone()
             } else {
@@ -263,7 +309,10 @@ impl PodNet {
         }
 
         if require_config {
-            return Err(Error::Network(format!("no usable VM CNI configuration in {}", dir.display())));
+            return Err(Error::Network(format!(
+                "no usable VM CNI configuration in {}",
+                dir.display()
+            )));
         }
 
         // No usable configuration: generate the default loopback+bridge list.
@@ -329,8 +378,7 @@ fn fork_netns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
                 close(go_r).ok();
                 // Wait until the child has actually entered the new netns.
                 let mut buf = [0u8; 1];
-                read(rdy_r, &mut buf)
-                    .map_err(|e| Error::Network(format!("handshake: {e}")))?;
+                read(rdy_r, &mut buf).map_err(|e| Error::Network(format!("handshake: {e}")))?;
                 // mount(2) MS_BIND needs the target to exist (ip netns add
                 // touches it too).
                 std::fs::File::create(&dst)
@@ -424,7 +472,10 @@ fn close_out_inherited_fds() {
         }
         // Older kernels may lack close_range. Avoid allocating or taking libc
         // directory locks after forking the multithreaded daemon.
-        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
             libc::_exit(1);
         }
@@ -438,7 +489,9 @@ fn close_out_inherited_fds() {
 fn park_namespace_holder() -> ! {
     close_out_inherited_fds();
     loop {
-        unsafe { libc::pause(); }
+        unsafe {
+            libc::pause();
+        }
     }
 }
 
@@ -467,9 +520,7 @@ fn fork_pidns_holder(dst: &Path) -> Result<i32> {
                 // Every arm diverges (parks forever or exits), so this
                 // match never yields and the Child arm needs no tail value.
                 match fork() {
-                    Ok(ForkResult::Child) => {
-                        park_namespace_holder()
-                    }
+                    Ok(ForkResult::Child) => park_namespace_holder(),
                     Ok(ForkResult::Parent { child }) => {
                         let msg = format!("{}\n", child.as_raw());
                         let _ = write(rdy_w, msg.as_bytes());
@@ -504,10 +555,7 @@ fn fork_pidns_holder(dst: &Path) -> Result<i32> {
                     .ok_or_else(|| Error::Network("pidns handshake: no pid".into()))?;
                 std::fs::File::create(&dst)
                     .map_err(|e| Error::Network(format!("touch {}: {e}", dst.display())))?;
-                mount_bind(
-                    &PathBuf::from(format!("/proc/{}/ns/pid", pause_pid)),
-                    &dst,
-                )?;
+                mount_bind(&PathBuf::from(format!("/proc/{}/ns/pid", pause_pid)), &dst)?;
                 write(go_w, &[1]).map_err(|e| Error::Network(format!("release: {e}")))?;
                 close(go_w).ok();
                 // Reap the creator.
@@ -522,20 +570,27 @@ fn fork_pidns_holder(dst: &Path) -> Result<i32> {
 /// A retry may encounter a reused pid or a handle already unmounted.
 async fn release_namespace(path: &Path, kind: &'static str, holder: Option<i32>) -> Result<()> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || release_namespace_blocking(&path, kind, holder)).await
+    tokio::task::spawn_blocking(move || release_namespace_blocking(&path, kind, holder))
+        .await
         .map_err(|e| Error::Network(format!("namespace cleanup worker: {e}")))?
 }
 
 fn release_namespace_blocking(path: &Path, kind: &str, holder: Option<i32>) -> Result<()> {
+    use nix::{
+        errno::Errno,
+        mount::{umount2, MntFlags},
+    };
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::MetadataExt;
-    use nix::{errno::Errno, mount::{umount2, MntFlags}};
 
     let handle = match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(pid) = holder {
                 if Path::new(&format!("/proc/{pid}/ns/{kind}")).try_exists()? {
-                    return Err(Error::Network(format!("missing namespace handle {} for live pid {pid}", path.display())));
+                    return Err(Error::Network(format!(
+                        "missing namespace handle {} for live pid {pid}",
+                        path.display()
+                    )));
                 }
             }
             return Ok(());
@@ -544,7 +599,9 @@ fn release_namespace_blocking(path: &Path, kind: &str, holder: Option<i32>) -> R
     };
     if let Some(pid) = holder {
         if pid <= 1 {
-            return Err(Error::Network(format!("invalid {kind} namespace holder {pid}")));
+            return Err(Error::Network(format!(
+                "invalid {kind} namespace holder {pid}"
+            )));
         }
         // Bind signals to this incarnation of the pid. Check the namespace
         // identity before sending anything to a surviving process.
@@ -553,18 +610,31 @@ fn release_namespace_blocking(path: &Path, kind: &str, holder: Option<i32>) -> R
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             match std::fs::metadata(format!("/proc/{pid}/ns/{kind}")) {
                 Ok(ns) if ns.ino() == handle.ino() && ns.dev() == handle.dev() => {
-                    let rc = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(),
-                        libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) };
+                    let rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            fd.as_raw_fd(),
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0,
+                        )
+                    };
                     if rc < 0 && Errno::last() != Errno::ESRCH {
                         return Err(std::io::Error::last_os_error().into());
                     }
-                    let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    let mut poll = libc::pollfd {
+                        fd: fd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
                     let exited = unsafe { libc::poll(&mut poll, 1, 1000) };
                     if exited < 0 {
                         return Err(std::io::Error::last_os_error().into());
                     }
                     if exited == 0 {
-                        return Err(Error::Network(format!("{kind} namespace holder {pid} has not exited")));
+                        return Err(Error::Network(format!(
+                            "{kind} namespace holder {pid} has not exited"
+                        )));
                     }
                     // Reap holders forked directly by the daemon; pidns init
                     // and holders inherited from a prior daemon have another parent.
@@ -661,16 +731,11 @@ async fn invoke_plugin(
     if stdout.trim().is_empty() {
         return Ok(serde_json::Value::Null);
     }
-    serde_json::from_str(&stdout)
-        .map_err(|e| Error::Network(format!("parse {ptype} result: {e}")))
+    serde_json::from_str(&stdout).map_err(|e| Error::Network(format!("parse {ptype} result: {e}")))
 }
 
 fn extract_first_ip(result: &serde_json::Value) -> Option<String> {
-    let addr = result
-        .get("ips")?
-        .get(0)?
-        .get("address")?
-        .as_str()?;
+    let addr = result.get("ips")?.get(0)?.get("address")?.as_str()?;
     Some(addr.split('/').next().unwrap_or(addr).to_string())
 }
 
@@ -699,8 +764,7 @@ fn fork_ipcns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
                 close(rdy_w).ok();
                 close(go_r).ok();
                 let mut buf = [0u8; 1];
-                read(rdy_r, &mut buf)
-                    .map_err(|e| Error::Network(format!("handshake: {e}")))?;
+                read(rdy_r, &mut buf).map_err(|e| Error::Network(format!("handshake: {e}")))?;
                 std::fs::File::create(&dst)
                     .map_err(|e| Error::Network(format!("touch {}: {e}", dst.display())))?;
                 mount_bind(
@@ -718,7 +782,10 @@ fn fork_ipcns_holder(dst: &Path, sysctls: &[(String, String)]) -> Result<i32> {
                 if unshare(CloneFlags::CLONE_NEWIPC).is_err() {
                     exit(1);
                 }
-                if !sysctls.is_empty() && crate::network::sysctl::apply_sysctls(Path::new("/proc/sys"), &sysctls).is_err() {
+                if !sysctls.is_empty()
+                    && crate::network::sysctl::apply_sysctls(Path::new("/proc/sys"), &sysctls)
+                        .is_err()
+                {
                     exit(1);
                 }
                 if write(rdy_w, &[1]).is_err() {
@@ -805,7 +872,8 @@ mod rollback_tests {
     fn missing_handle_keeps_a_live_holder_for_retry() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
-        let error = release_namespace_blocking(&missing, "net", Some(std::process::id() as i32)).unwrap_err();
+        let error = release_namespace_blocking(&missing, "net", Some(std::process::id() as i32))
+            .unwrap_err();
         assert!(error.to_string().contains("missing namespace handle"));
         release_namespace_blocking(&missing, "net", Some(i32::MAX)).unwrap();
     }
@@ -823,8 +891,12 @@ mod rollback_tests {
             net.matches_pod_cidr(cidr).unwrap()
         };
         assert!(test(serde_json::json!({"type":"host-local","subnet":cidr})));
-        assert!(test(serde_json::json!({"type":"host-local","ranges":[[{"subnet":cidr}]]})));
-        assert!(!test(serde_json::json!({"type":"host-local","subnet":"10.24.0.0/24","ranges":[[{"subnet":cidr}]]})));
+        assert!(test(
+            serde_json::json!({"type":"host-local","ranges":[[{"subnet":cidr}]]})
+        ));
+        assert!(!test(
+            serde_json::json!({"type":"host-local","subnet":"10.24.0.0/24","ranges":[[{"subnet":cidr}]]})
+        ));
         assert!(!test(serde_json::json!({"type":"dhcp"})));
     }
 
@@ -834,20 +906,29 @@ mod rollback_tests {
         let mut config = Config::default();
         config.network.cni_bin_dir = tmp.path().into();
         config.network.cni_config_dir = tmp.path().into();
-        std::fs::write(tmp.path().join("chain.conflist"),
-            r#"{"name":"test","plugins":[{"type":"first"},{"type":"second"},{"type":"third"}]}"#).unwrap();
+        std::fs::write(
+            tmp.path().join("chain.conflist"),
+            r#"{"name":"test","plugins":[{"type":"first"},{"type":"second"},{"type":"third"}]}"#,
+        )
+        .unwrap();
         for plugin in ["first", "second", "third"] {
             let path = tmp.path().join(plugin);
-            std::fs::write(&path, r#"#!/bin/sh
+            std::fs::write(
+                &path,
+                r#"#!/bin/sh
 cat >/dev/null
 echo "$CNI_COMMAND ${0##*/}" >> "$CNI_PATH/calls"
 [ "$CNI_COMMAND ${0##*/}" != "ADD second" ]
-"#).unwrap();
+"#,
+            )
+            .unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let net = PodNet::new(Arc::new(config));
         assert!(net.cni_chain("ADD", "pod", "", None).await.is_err());
-        assert_eq!(std::fs::read_to_string(tmp.path().join("calls")).unwrap(),
-            "ADD first\nADD second\nDEL second\nDEL first\n");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("calls")).unwrap(),
+            "ADD first\nADD second\nDEL second\nDEL first\n"
+        );
     }
 }

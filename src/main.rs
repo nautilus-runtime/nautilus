@@ -77,7 +77,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Starting {} v{}", APP_NAME, nautilus::VERSION);
 
     let explicit_path = matches.get_one::<String>("config");
-    let config_path = explicit_path.map(String::as_str).unwrap_or("/etc/nautilus/config.toml");
+    let config_path = explicit_path
+        .map(String::as_str)
+        .unwrap_or("/etc/nautilus/config.toml");
     let config = match Config::from_file(config_path) {
         Ok(config) => {
             info!("Loaded configuration from {}", config_path);
@@ -104,16 +106,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Override socket path from command line
-    let socket_path = matches.get_one::<String>("socket").cloned().unwrap_or_else(|| {
-        config.cri.listen_address.trim_start_matches("unix://").to_owned()
-    });
-    
+    let socket_path = matches
+        .get_one::<String>("socket")
+        .cloned()
+        .unwrap_or_else(|| {
+            config
+                .cri
+                .listen_address
+                .trim_start_matches("unix://")
+                .to_owned()
+        });
+
     // Initialize state manager
     let state_dir = &config.runtime.state_dir;
     fs::create_dir_all(state_dir)?;
     let db_path = state_dir.join("state.db");
     let state_manager = Arc::new(StateManager::new(db_path)?);
-    
+
     info!("State manager initialized at {:?}", state_dir);
 
     nautilus::storage::snapshot::recover(&config.storage.container_dir, &state_manager).await?;
@@ -135,14 +144,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         image_service.image_manager(),
     );
     runtime_service.recover_workloads().await?;
-    
+
     // Initialize network manager
     let network_manager = NetworkManager::new(config_arc.clone());
-    network_manager.initialize().await
-        .map_err(|e| std::io::Error::other(format!("Failed to initialize network manager: {}", e)))?;
+    network_manager.initialize().await.map_err(|e| {
+        std::io::Error::other(format!("Failed to initialize network manager: {}", e))
+    })?;
 
     // Initialize image service
-    image_service.initialize().await
+    image_service
+        .initialize()
+        .await
         .map_err(|e| std::io::Error::other(format!("Failed to initialize image service: {}", e)))?;
 
     runtime_service.start_vm_readiness_probe();
@@ -163,7 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // containers). Match containerd/CRI-O convention: 0660 root:root —
     // kubelet runs as root; unrelated local users must not reach it.
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660))?;
-    
+
     // Start gRPC server
     let server = Server::builder()
         .add_service(RuntimeServiceServer::new(runtime_service))

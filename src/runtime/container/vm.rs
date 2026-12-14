@@ -162,8 +162,9 @@ impl ContainerManager {
             Ok(reply) => reply,
             Err(e) => {
                 if observing {
-                    let owner =
-                        crate::vm::owner::PodVmStore::new(self._config.runtime.state_dir.join("vms"));
+                    let owner = crate::vm::owner::PodVmStore::new(
+                        self._config.runtime.state_dir.join("vms"),
+                    );
                     if matches!(owner.status(&state.pod_id).await, Ok(None)) {
                         self.mark_guest_lost(&mut state).await?;
                     } else if !matches!(
@@ -201,7 +202,10 @@ impl ContainerManager {
         }
     }
 
-    pub(crate) async fn observed_containers(&self, records: Vec<ContainerState>) -> Result<Vec<ContainerState>> {
+    pub(crate) async fn observed_containers(
+        &self,
+        records: Vec<ContainerState>,
+    ) -> Result<Vec<ContainerState>> {
         use futures::TryStreamExt;
         stream::iter(records)
             .map(|state| async move {

@@ -1,11 +1,11 @@
 use super::list_stream::{batches, ListStream};
+use crate::core::{Config, StateManager};
 use crate::proto::runtime::v1::image_service_server::ImageService;
 use crate::proto::runtime::v1::*;
-use crate::core::{Config, StateManager};
 use crate::storage::ImageManager;
 use oci_distribution::secrets::RegistryAuth;
-use tonic::{Request, Response, Status};
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
 #[derive(Debug)]
 pub struct NautilusImageService {
@@ -15,12 +15,9 @@ pub struct NautilusImageService {
 }
 
 impl NautilusImageService {
-    pub fn new(
-        config: Arc<Config>,
-        state_manager: Arc<StateManager>,
-    ) -> Self {
+    pub fn new(config: Arc<Config>, state_manager: Arc<StateManager>) -> Self {
         let image_manager = Arc::new(ImageManager::new(config.clone()));
-        
+
         Self {
             _config: config,
             _state_manager: state_manager,
@@ -37,11 +34,12 @@ impl NautilusImageService {
     }
 }
 
-
 /// CRI AuthConfig → registry credentials. `username`/`password` win; the
 /// docker-CLI style base64 `user:pass` in `auth` is decoded as a fallback.
 fn registry_auth(auth: Option<&AuthConfig>) -> RegistryAuth {
-    let Some(a) = auth else { return RegistryAuth::Anonymous };
+    let Some(a) = auth else {
+        return RegistryAuth::Anonymous;
+    };
     if !a.username.is_empty() {
         return RegistryAuth::Basic(a.username.clone(), a.password.clone());
     }
@@ -51,7 +49,9 @@ fn registry_auth(auth: Option<&AuthConfig>) -> RegistryAuth {
                 let (user, pass) = raw.split_once(':').expect("contains ':' checked");
                 return RegistryAuth::Basic(user.to_string(), pass.to_string());
             }
-            _ => log::warn!("PullImage auth: undecodable base64 credentials, falling back to anonymous"),
+            _ => log::warn!(
+                "PullImage auth: undecodable base64 credentials, falling back to anonymous"
+            ),
         }
     }
     RegistryAuth::Anonymous
@@ -104,7 +104,11 @@ fn split_image_user(user: &str) -> (Option<Int64Value>, String) {
         Ok(v) => (Some(Int64Value { value: v as i64 }), String::new()),
         Err(_) => (
             None,
-            if primary.is_empty() { String::new() } else { primary.to_string() },
+            if primary.is_empty() {
+                String::new()
+            } else {
+                primary.to_string()
+            },
         ),
     }
 }
@@ -136,7 +140,7 @@ impl ImageService for NautilusImageService {
         request: Request<ListImagesRequest>,
     ) -> Result<Response<ListImagesResponse>, Status> {
         let req = request.into_inner();
-        
+
         let filter = if let Some(filter) = req.filter.clone() {
             if let Some(image_spec) = filter.image {
                 let image = image_spec.image.clone();
@@ -151,12 +155,15 @@ impl ImageService for NautilusImageService {
         } else {
             None
         };
-        
-        let images = self.image_manager.list_images(filter.as_deref()).await
+
+        let images = self
+            .image_manager
+            .list_images(filter.as_deref())
+            .await
             .map_err(|e| Status::internal(format!("Failed to list images: {}", e)))?;
-        
+
         let mut response_images = Vec::new();
-        
+
         for image_info in images {
             let image = Image {
                 // Docker parity: IMAGE ID is the config-blob digest.
@@ -177,7 +184,7 @@ impl ImageService for NautilusImageService {
             };
             response_images.push(image);
         }
-        
+
         Ok(Response::new(ListImagesResponse {
             images: response_images,
         }))
@@ -188,14 +195,17 @@ impl ImageService for NautilusImageService {
         request: Request<ImageStatusRequest>,
     ) -> Result<Response<ImageStatusResponse>, Status> {
         let req = request.into_inner();
-        
-        let image_spec = req.image.ok_or_else(|| {
-            Status::invalid_argument("Image spec is required")
-        })?;
-        
-        let image_info = self.image_manager.get_image_status(&image_spec.image).await
+
+        let image_spec = req
+            .image
+            .ok_or_else(|| Status::invalid_argument("Image spec is required"))?;
+
+        let image_info = self
+            .image_manager
+            .get_image_status(&image_spec.image)
+            .await
             .map_err(|e| Status::internal(format!("Failed to get image status: {}", e)))?;
-        
+
         let image = if let Some(info) = image_info {
             Some(Image {
                 id: if info.image_id.is_empty() {
@@ -216,7 +226,7 @@ impl ImageService for NautilusImageService {
         } else {
             None
         };
-        
+
         Ok(Response::new(ImageStatusResponse {
             image,
             info: std::collections::HashMap::new(),
@@ -247,9 +257,9 @@ impl ImageService for NautilusImageService {
         };
         let req = request.into_inner();
 
-        let image_spec = req.image.ok_or_else(|| {
-            Status::invalid_argument("Image spec is required")
-        })?;
+        let image_spec = req
+            .image
+            .ok_or_else(|| Status::invalid_argument("Image spec is required"))?;
 
         let creds = registry_auth(req.auth.as_ref());
 
@@ -281,9 +291,7 @@ impl ImageService for NautilusImageService {
                                 image_spec.image
                             )));
                         }
-                        r.map_err(|e| {
-                            Status::internal(format!("Failed to pull image: {}", e))
-                        })?
+                        r.map_err(|e| Status::internal(format!("Failed to pull image: {}", e)))?
                     }
                 }
             }
@@ -302,12 +310,14 @@ impl ImageService for NautilusImageService {
         request: Request<RemoveImageRequest>,
     ) -> Result<Response<RemoveImageResponse>, Status> {
         let req = request.into_inner();
-        
-        let image_spec = req.image.ok_or_else(|| {
-            Status::invalid_argument("Image spec is required")
-        })?;
-        
-        self.image_manager.remove_image(&image_spec.image, false).await
+
+        let image_spec = req
+            .image
+            .ok_or_else(|| Status::invalid_argument("Image spec is required"))?;
+
+        self.image_manager
+            .remove_image(&image_spec.image, false)
+            .await
             .map_err(|e| Status::internal(format!("Failed to remove image: {e}")))?;
 
         Ok(Response::new(RemoveImageResponse {}))
@@ -317,18 +327,26 @@ impl ImageService for NautilusImageService {
         &self,
         _request: Request<ImageFsInfoRequest>,
     ) -> Result<Response<ImageFsInfoResponse>, Status> {
-        let (_total_bytes, used_bytes) = self.image_manager.get_fs_info().await
+        let (_total_bytes, used_bytes) = self
+            .image_manager
+            .get_fs_info()
+            .await
             .map_err(|e| Status::internal(format!("Failed to get filesystem info: {}", e)))?;
-        
+
         let filesystem_usage = FilesystemUsage {
             timestamp: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
             fs_id: Some(FilesystemIdentifier {
-                mountpoint: self._config.storage.image_dir.to_string_lossy().into_owned(),
+                mountpoint: self
+                    ._config
+                    .storage
+                    .image_dir
+                    .to_string_lossy()
+                    .into_owned(),
             }),
             used_bytes: Some(UInt64Value { value: used_bytes }),
             inodes_used: Some(UInt64Value { value: 0 }),
         };
-        
+
         Ok(Response::new(ImageFsInfoResponse {
             image_filesystems: vec![filesystem_usage],
             container_filesystems: vec![],

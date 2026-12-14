@@ -9,12 +9,12 @@ use std::path::Path;
 /// relative path under /proc/sys, so anything else is a traversal risk.
 pub fn validate_sysctl_key(key: &str) -> Result<()> {
     let ok = !key.is_empty()
-        && key
-            .split('.')
-            .all(|seg| {
-                !seg.is_empty()
-                    && seg.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            });
+        && key.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        });
     if ok {
         Ok(())
     } else {

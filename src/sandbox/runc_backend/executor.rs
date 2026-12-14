@@ -1,7 +1,8 @@
 //! libcontainer uses clone3 inside our multithreaded daemon. A child can
 //! inherit std::env's read lock from a thread that no longer exists in it.
 use libcontainer::workload::{
-    default::DefaultExecutor, Executor, ExecutorError, ExecutorSetEnvsError, ExecutorValidationError,
+    default::DefaultExecutor, Executor, ExecutorError, ExecutorSetEnvsError,
+    ExecutorValidationError,
 };
 use oci_spec::runtime::Spec;
 use std::{collections::HashMap, ffi::CString};
@@ -18,7 +19,7 @@ impl Executor for ChildExecutor {
         DefaultExecutor {}.exec(spec)
     }
 
-    fn setup_envs(&self, envs: HashMap<String,String>) -> Result<(), ExecutorSetEnvsError> {
+    fn setup_envs(&self, envs: HashMap<String, String>) -> Result<(), ExecutorSetEnvsError> {
         let invalid = || ExecutorSetEnvsError::Other("invalid OCI environment entry".into());
         let failed = || ExecutorSetEnvsError::SetEnvs(std::io::Error::last_os_error().into());
         // SAFETY: the builder invokes this only inside its single-threaded

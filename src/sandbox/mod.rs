@@ -9,8 +9,8 @@
 pub(crate) mod init_io;
 pub mod runc_backend;
 pub mod spec;
-pub mod wasm_backend;
 pub(crate) mod vm_backend;
+pub mod wasm_backend;
 
 use crate::core::{Config, Error, Result};
 use async_trait::async_trait;
@@ -291,7 +291,10 @@ pub trait SandboxBackend: Send + Sync {
     /// OCI backend obtains this from the same manifest that supplied its rootfs.
     async fn prepare_image(&self, spec: &WorkloadSpec) -> Result<PreparedImage> {
         self.prepare(spec).await?;
-        Ok(PreparedImage { image_id: spec.image_ref.clone(), user: None })
+        Ok(PreparedImage {
+            image_id: spec.image_ref.clone(),
+            user: None,
+        })
     }
 
     /// Start the workload.
@@ -420,8 +423,12 @@ impl SandboxRegistry {
 
     /// All registered handler names (without the empty-string alias).
     pub fn list_handlers(&self) -> Vec<String> {
-        let mut names: Vec<String> =
-            self.handlers.keys().filter(|k| !k.is_empty()).cloned().collect();
+        let mut names: Vec<String> = self
+            .handlers
+            .keys()
+            .filter(|k| !k.is_empty())
+            .cloned()
+            .collect();
         names.sort();
         names
     }

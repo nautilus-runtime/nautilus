@@ -1,12 +1,11 @@
-use crate::core::{Config, Error, Result, StateManager};
 use crate::core::state::{ContainerState, ContainerStatus, NativeResizeControl};
+use crate::core::{Config, Error, Result, StateManager};
 use crate::sandbox::{SandboxRegistry, StartOutcome, WorkloadSpec};
 use std::collections::HashMap;
-use std::time::Duration;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{RwLock, watch};
-
+use std::time::Duration;
+use tokio::sync::{watch, RwLock};
 
 fn reap_if_exited(pid: i32) -> std::io::Result<Option<i32>> {
     loop {
@@ -46,7 +45,10 @@ async fn wait_for_workload(pid: i32) -> std::io::Result<i32> {
         }
     }
     let error = std::io::Error::last_os_error();
-    if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::ESRCH)) {
+    if !matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::ESRCH)
+    ) {
         return Err(error);
     }
 
@@ -69,10 +71,17 @@ async fn wait_for_workload(pid: i32) -> std::io::Result<i32> {
                 match stat.as_ref().unwrap().read_at(&mut buf, 0) {
                     Ok(0) => return Ok(-1),
                     Ok(n) => {
-                        let state = buf[..n].rsplit(|c| *c == b')').next().and_then(|tail| tail.get(1));
-                        if matches!(state, Some(b'Z' | b'X')) { return Ok(-1); }
+                        let state = buf[..n]
+                            .rsplit(|c| *c == b')')
+                            .next()
+                            .and_then(|tail| tail.get(1));
+                        if matches!(state, Some(b'Z' | b'X')) {
+                            return Ok(-1);
+                        }
                     }
-                    Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => return Ok(-1),
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) => {
+                        return Ok(-1)
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
                 }
@@ -164,7 +173,10 @@ impl ContainerManager {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "preserve the public positional constructor for existing callers")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the public positional constructor for existing callers"
+    )]
     pub async fn create_container(
         &self,
         pod_id: &str,
@@ -182,13 +194,55 @@ impl ContainerManager {
         annotations: HashMap<String, String>,
         stdin: bool,
     ) -> Result<String> {
-        self.create_with_process_options(CreateWorkload { pod_id, name, image, sandbox_kind, command, args,
-            log_path, volumes, env, resources, security, labels, annotations, stdin, working_dir: "", strict_groups: false, tty: false, stdin_once: false, attempt: 0 }).await
+        self.create_with_process_options(CreateWorkload {
+            pod_id,
+            name,
+            image,
+            sandbox_kind,
+            command,
+            args,
+            log_path,
+            volumes,
+            env,
+            resources,
+            security,
+            labels,
+            annotations,
+            stdin,
+            working_dir: "",
+            strict_groups: false,
+            tty: false,
+            stdin_once: false,
+            attempt: 0,
+        })
+        .await
     }
 
-    pub(crate) async fn create_with_process_options(&self, request: CreateWorkload<'_>) -> Result<String> {
-        let CreateWorkload { pod_id, name, image, sandbox_kind, command, args, log_path, volumes, env,
-            resources, security, labels, annotations, stdin, working_dir, strict_groups, tty, stdin_once, attempt } = request;
+    pub(crate) async fn create_with_process_options(
+        &self,
+        request: CreateWorkload<'_>,
+    ) -> Result<String> {
+        let CreateWorkload {
+            pod_id,
+            name,
+            image,
+            sandbox_kind,
+            command,
+            args,
+            log_path,
+            volumes,
+            env,
+            resources,
+            security,
+            labels,
+            annotations,
+            stdin,
+            working_dir,
+            strict_groups,
+            tty,
+            stdin_once,
+            attempt,
+        } = request;
         let container_id = StateManager::generate_container_id();
         let open_stdin = stdin;
 
@@ -209,12 +263,21 @@ impl ContainerManager {
         // the capture dir the log file's parent and binding it.
         let mut vm = None;
         let (log_file, log_relpath, log_captured) = if sandbox_kind == "vm" {
-            let target = crate::runtime::vm_log::Target::new(std::path::Path::new(&pod_log_dir), std::path::Path::new(log_path),
-                &self._config.storage.container_dir, &container_id)?;
-            vm = Some(crate::core::state::VmContainer { image_id: String::new(), preparing: true, logs_complete: false, relative_log: log_path.into(), cursor: Default::default() });
+            let target = crate::runtime::vm_log::Target::new(
+                std::path::Path::new(&pod_log_dir),
+                std::path::Path::new(log_path),
+                &self._config.storage.container_dir,
+                &container_id,
+            )?;
+            vm = Some(crate::core::state::VmContainer {
+                image_id: String::new(),
+                preparing: true,
+                logs_complete: false,
+                relative_log: log_path.into(),
+                cursor: Default::default(),
+            });
             (target.path().to_owned(), String::new(), false)
-        } else if !pod_log_dir.is_empty() && !log_path.is_empty()
-        {
+        } else if !pod_log_dir.is_empty() && !log_path.is_empty() {
             let rel = log_path.trim_start_matches('/').to_string();
             let host = std::path::Path::new(&pod_log_dir).join(&rel);
             // Pre-create the host file (and parents) root-owned, rw for all so
@@ -230,7 +293,11 @@ impl ContainerManager {
                 .unwrap_or_else(|| "out.log".to_string());
             (host, file_name, true)
         } else {
-            let d = self._config.storage.container_dir.join(format!("{container_id}-out"));
+            let d = self
+                ._config
+                .storage
+                .container_dir
+                .join(format!("{container_id}-out"));
             (d.join("out.log"), "out.log".to_string(), false)
         };
         // Remember whether the capture dir is an external CRI log location.
@@ -257,7 +324,11 @@ impl ContainerManager {
             native_resize_pending: Vec::new(),
             security,
             env,
-            wasi_args: if matches!(sandbox_kind, "wasi" | "wasm") { args.clone() } else { Vec::new() },
+            wasi_args: if matches!(sandbox_kind, "wasi" | "wasm") {
+                args.clone()
+            } else {
+                Vec::new()
+            },
             labels,
             annotations,
             volumes,
@@ -282,7 +353,11 @@ impl ContainerManager {
         let prepared = backend.prepare_image(&spec).await?;
         container_state.image_id = prepared.image_id;
         container_state.initial_user = prepared.user;
-        if let Err(error) = self.state_manager.save_container_state(&container_state).await {
+        if let Err(error) = self
+            .state_manager
+            .save_container_state(&container_state)
+            .await
+        {
             backend.remove(&container_id).await?;
             return Err(error);
         }
@@ -296,9 +371,15 @@ impl ContainerManager {
         Ok(container_id)
     }
 
-    fn backend_for(&self, state: &ContainerState) -> Result<Arc<dyn crate::sandbox::SandboxBackend>> {
+    fn backend_for(
+        &self,
+        state: &ContainerState,
+    ) -> Result<Arc<dyn crate::sandbox::SandboxBackend>> {
         if state.sandbox_kind == "vm" {
-            return Ok(Arc::new(crate::sandbox::vm_backend::VmBackend::new(self._config.clone(), &state.pod_id)));
+            return Ok(Arc::new(crate::sandbox::vm_backend::VmBackend::new(
+                self._config.clone(),
+                &state.pod_id,
+            )));
         }
         self.sandbox_registry.resolve(&state.sandbox_kind)
     }
@@ -327,7 +408,10 @@ impl ContainerManager {
                     .and_then(|p| p.parent().map(|q| q.to_path_buf()))
                     .filter(|p| !(p.starts_with(internal)));
                 external.unwrap_or_else(|| {
-                    self._config.storage.container_dir.join(format!("{}-out", state.id))
+                    self._config
+                        .storage
+                        .container_dir
+                        .join(format!("{}-out", state.id))
                 })
             },
             resources: state.resources.clone(),
@@ -397,11 +481,14 @@ impl ContainerManager {
     /// Freshly created (Created) AND previously-run (Stopped, docker-style
     /// restart) containers are both startable.
     pub async fn start_container(&self, container_id: &str) -> Result<()> {
-        let mut container_state = self.get_container_state(container_id).await?
+        let mut container_state = self
+            .get_container_state(container_id)
+            .await?
             .ok_or_else(|| Error::Container(format!("Container {} not found", container_id)))?;
 
         if container_state.sandbox_kind == "vm" {
-            self.guest_transition(container_id, crate::vm::workload::Operation::Start).await?;
+            self.guest_transition(container_id, crate::vm::workload::Operation::Start)
+                .await?;
             return Ok(());
         }
 
@@ -445,7 +532,9 @@ impl ContainerManager {
 
         {
             let mut containers = self.containers.write().await;
-            self.state_manager.save_container_state(&container_state).await?;
+            self.state_manager
+                .save_container_state(&container_state)
+                .await?;
             containers.insert(container_id.to_string(), container_state.clone());
         }
 
@@ -470,14 +559,26 @@ impl ContainerManager {
         // The caller holds the Pod operation guard. This lock also serializes
         // the resource commit against the native exit reaper.
         let mut cache = self.containers.write().await;
-        let mut previous = self.state_manager.get_container_state(id).await?
+        let mut previous = self
+            .state_manager
+            .get_container_state(id)
+            .await?
             .ok_or_else(|| Error::Container(format!("container {id} not found")))?;
         if previous.sandbox_kind != "runc" {
-            return Err(Error::Experimental("live resize is supported for native OCI containers".into()));
+            return Err(Error::Experimental(
+                "live resize is supported for native OCI containers".into(),
+            ));
         }
-        let pid = previous.pid.filter(|&pid| pid > 0 && matches!(
-            previous.status, ContainerStatus::Running | ContainerStatus::Paused
-        )).ok_or_else(|| Error::Precondition(format!("container {id} is not running")))?;
+        let pid = previous
+            .pid
+            .filter(|&pid| {
+                pid > 0
+                    && matches!(
+                        previous.status,
+                        ContainerStatus::Running | ContainerStatus::Paused
+                    )
+            })
+            .ok_or_else(|| Error::Precondition(format!("container {id} is not running")))?;
         let old = previous.resources.clone().unwrap_or_default();
         let updated = old.with_resize(&patch)?;
         let backend = crate::sandbox::runc_backend::RuncBackend::new(self._config.clone());
@@ -488,7 +589,9 @@ impl ContainerManager {
             let live = backend.prepare_resize(&container_id, pid, &patch)?;
             let original = live.original_values();
             Ok::<_, Error>((live, original))
-        }).await.map_err(|e| Error::Runtime(format!("cgroup update worker: {e}")))??;
+        })
+        .await
+        .map_err(|e| Error::Runtime(format!("cgroup update worker: {e}")))??;
         if updated == old && original.is_empty() && previous.native_resize_pending.is_empty() {
             return Ok(());
         }
@@ -499,9 +602,12 @@ impl ContainerManager {
         let (live, applied) = tokio::task::spawn_blocking(move || {
             let applied = live.apply();
             (live, applied)
-        }).await.map_err(|e| Error::Runtime(format!("cgroup update worker: {e}")))?;
+        })
+        .await
+        .map_err(|e| Error::Runtime(format!("cgroup update worker: {e}")))?;
         let mut next = previous.clone();
-        next.native_resize_pending.retain(|value| value.control == NativeResizeControl::Frozen);
+        next.native_resize_pending
+            .retain(|value| value.control == NativeResizeControl::Frozen);
         next.resources = Some(updated);
         let error = match applied {
             Ok(()) => match self.state_manager.save_container_state(&next).await {
@@ -510,7 +616,8 @@ impl ContainerManager {
                     if !next.native_resize_pending.is_empty() {
                         let freezer = next.native_resize_pending.clone();
                         tokio::task::spawn_blocking(move || live.restore(&freezer))
-                            .await.map_err(|e| Error::Runtime(format!("cgroup thaw worker: {e}")))??;
+                            .await
+                            .map_err(|e| Error::Runtime(format!("cgroup thaw worker: {e}")))??;
                         next.native_resize_pending.clear();
                         // The committed snapshot still permits recovery if
                         // clearing the now-idempotent thaw record fails.
@@ -528,9 +635,12 @@ impl ContainerManager {
         };
         let original = previous.native_resize_pending.clone();
         let rollback = tokio::task::spawn_blocking(move || live.restore(&original))
-            .await.map_err(|e| Error::Runtime(format!("cgroup rollback worker: {e}")))?;
+            .await
+            .map_err(|e| Error::Runtime(format!("cgroup rollback worker: {e}")))?;
         if let Err(rollback) = rollback {
-            return Err(Error::Runtime(format!("{error}; cgroup rollback pending: {rollback}")));
+            return Err(Error::Runtime(format!(
+                "{error}; cgroup rollback pending: {rollback}"
+            )));
         }
         previous.native_resize_pending.clear();
         self.state_manager.save_container_state(&previous).await?;
@@ -547,13 +657,17 @@ impl ContainerManager {
             let work = state.clone();
             let restored = tokio::task::spawn_blocking(move || {
                 if let Some(pid) = work.pid.filter(|pid| {
-                    matches!(work.status, ContainerStatus::Running | ContainerStatus::Paused)
-                        && std::path::Path::new(&format!("/proc/{pid}")).exists()
+                    matches!(
+                        work.status,
+                        ContainerStatus::Running | ContainerStatus::Paused
+                    ) && std::path::Path::new(&format!("/proc/{pid}")).exists()
                 }) {
                     backend.restore_resize(&work.id, pid, &work.native_resize_pending)?;
                 }
                 Ok::<_, Error>(())
-            }).await.map_err(|e| Error::Runtime(format!("cgroup recovery worker: {e}")))?;
+            })
+            .await
+            .map_err(|e| Error::Runtime(format!("cgroup recovery worker: {e}")))?;
             if let Err(error) = restored {
                 tracing::error!(container_id = %state.id, %error, "native resize rollback is still pending");
                 continue;
@@ -578,7 +692,8 @@ impl ContainerManager {
             let mut cache = manager.containers.write().await;
             let outcome = async {
                 if let Some(mut current) = manager.state_manager.get_container_state(&id).await? {
-                    if current.started_at == instance && current.status == ContainerStatus::Running {
+                    if current.started_at == instance && current.status == ContainerStatus::Running
+                    {
                         current.status = ContainerStatus::Stopped;
                         current.finished_at = Some(chrono::Utc::now());
                         current.exit_code = Some(code);
@@ -587,7 +702,8 @@ impl ContainerManager {
                     }
                 }
                 Ok::<_, Error>(())
-            }.await;
+            }
+            .await;
             if let Err(error) = outcome {
                 tracing::error!(container_id = %id, %error, "could not record WASI workload exit");
             }
@@ -597,7 +713,10 @@ impl ContainerManager {
     pub(crate) async fn recover_managed_workloads(&self) -> Result<()> {
         for mut state in self.state_manager.list_containers().await? {
             if matches!(state.sandbox_kind.as_str(), "wasi" | "wasm")
-                && matches!(state.status, ContainerStatus::Running | ContainerStatus::Paused)
+                && matches!(
+                    state.status,
+                    ContainerStatus::Running | ContainerStatus::Paused
+                )
             {
                 state.status = ContainerStatus::Stopped;
                 state.finished_at = Some(chrono::Utc::now());
@@ -635,7 +754,9 @@ impl ContainerManager {
 
             let mut cache = cache.write().await;
             if let Ok(Some(mut s)) = state_manager.get_container_state(&container_id).await {
-                if s.pid == Some(pid) && (s.status == ContainerStatus::Running || s.exit_code == Some(-1)) {
+                if s.pid == Some(pid)
+                    && (s.status == ContainerStatus::Running || s.exit_code == Some(-1))
+                {
                     // OOM detection: killed-by-SIGKILL (128+9=137) plus an
                     // oom_kill cgroup event => reason OOMKilled.
                     let mut reason = String::new();
@@ -649,20 +770,25 @@ impl ContainerManager {
                         }
                     }
                     if s.status == ContainerStatus::Running
-                        && s.labels.contains_key(crate::network::publish::PUBLISH_LABEL)
+                        && s.labels
+                            .contains_key(crate::network::publish::PUBLISH_LABEL)
                     {
                         crate::network::publish::remove(&container_id).await;
                     }
                     s.status = ContainerStatus::Stopped;
                     s.finished_at = Some(chrono::Utc::now());
                     s.exit_code = Some(code);
-                    if !reason.is_empty() { s.finish_reason = reason; }
+                    if !reason.is_empty() {
+                        s.finish_reason = reason;
+                    }
                     match state_manager.save_container_state(&s).await {
                         Ok(()) => {
                             tracing::info!(container_id = %container_id, exit_code = code, reason = %s.finish_reason, "workload exited");
                             cache.insert(container_id, s);
                         }
-                        Err(error) => tracing::error!(%container_id, %error, "could not record workload exit"),
+                        Err(error) => {
+                            tracing::error!(%container_id, %error, "could not record workload exit")
+                        }
                     }
                 }
             }
@@ -684,7 +810,9 @@ impl ContainerManager {
         cwd: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-        let state = self.get_container_state(container_id).await?
+        let state = self
+            .get_container_state(container_id)
+            .await?
             .ok_or_else(|| Error::Container(format!("Container {} not found", container_id)))?;
         // CRI semantics: execSync requires a Running container, but a short
         // batch workload can finish between start and exec (critest asserts
@@ -734,7 +862,9 @@ impl ContainerManager {
         cwd: Option<&str>,
         terminal: Option<tokio::sync::mpsc::Receiver<(u16, u16)>>,
     ) -> Result<crate::sandbox::ExecStreams> {
-        let state = self.get_container_state(container_id).await?
+        let state = self
+            .get_container_state(container_id)
+            .await?
             .ok_or_else(|| Error::Container(format!("Container {} not found", container_id)))?;
         if state.status != ContainerStatus::Running && state.status != ContainerStatus::Stopped {
             return Err(Error::Container(format!(
@@ -743,17 +873,32 @@ impl ContainerManager {
             )));
         }
         let backend = self.backend_for(&state)?;
-        backend.exec_stream(container_id, args, env, cwd, terminal).await
+        backend
+            .exec_stream(container_id, args, env, cwd, terminal)
+            .await
     }
 
     pub async fn stop_container(&self, container_id: &str, timeout: Option<u64>) -> Result<()> {
-        let container_state = self.get_container_state(container_id).await?
+        let container_state = self
+            .get_container_state(container_id)
+            .await?
             .ok_or_else(|| Error::Container(format!("Container {} not found", container_id)))?;
 
         if container_state.sandbox_kind == "vm" {
-            let ms = timeout.unwrap_or_default().checked_mul(1000).filter(|v| *v <= 300_000)
-                .ok_or_else(|| Error::Experimental("guest stop timeout exceeds 300 seconds".into()))?;
-            self.guest_transition(container_id, crate::vm::workload::Operation::Stop { timeout_ms: ms as i64 }).await?;
+            let ms = timeout
+                .unwrap_or_default()
+                .checked_mul(1000)
+                .filter(|v| *v <= 300_000)
+                .ok_or_else(|| {
+                    Error::Experimental("guest stop timeout exceeds 300 seconds".into())
+                })?;
+            self.guest_transition(
+                container_id,
+                crate::vm::workload::Operation::Stop {
+                    timeout_ms: ms as i64,
+                },
+            )
+            .await?;
             return Ok(());
         }
 
@@ -775,14 +920,21 @@ impl ContainerManager {
         let exit_code = backend.stop(container_id, grace).await?;
         if exit_code.is_none() {
             if let Some(pid) = container_state.pid {
-                let exit = self.native_exits.lock().unwrap().get(&(container_id.to_string(), pid)).cloned();
+                let exit = self
+                    .native_exits
+                    .lock()
+                    .unwrap()
+                    .get(&(container_id.to_string(), pid))
+                    .cloned();
                 if let Some(mut exit) = exit {
                     // The backend confirms termination, while waitpid supplies the actual exit code.
                     let _ = tokio::time::timeout(Duration::from_secs(5), exit.changed())
                         .await
-                        .map_err(|_| Error::Runtime(format!(
-                            "waiting for the exit status of container {container_id}"
-                        )))?;
+                        .map_err(|_| {
+                            Error::Runtime(format!(
+                                "waiting for the exit status of container {container_id}"
+                            ))
+                        })?;
                 }
             }
         }
@@ -810,7 +962,9 @@ impl ContainerManager {
 
     /// Remove a container and release backend resources.
     pub async fn remove_container(&self, container_id: &str) -> Result<()> {
-        let container_state = self.get_container_state(container_id).await?
+        let container_state = self
+            .get_container_state(container_id)
+            .await?
             .ok_or_else(|| Error::Container(format!("Container {} not found", container_id)))?;
 
         if container_state.sandbox_kind == "vm" {
@@ -841,7 +995,9 @@ impl ContainerManager {
         {
             let mut containers = self.containers.write().await;
             containers.remove(container_id);
-            self.state_manager.delete_container_state(container_id).await?;
+            self.state_manager
+                .delete_container_state(container_id)
+                .await?;
         }
 
         crate::network::publish::remove(container_id).await;
@@ -894,7 +1050,10 @@ mod reaper_tests {
     async fn reaps_child_and_returns_its_exit_code() {
         let mut child = Command::new("sh").args(["-c", "exit 27"]).spawn().unwrap();
         assert_eq!(wait_for_workload(child.id() as i32).await.unwrap(), 27);
-        assert_eq!(child.try_wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        assert_eq!(
+            child.try_wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[tokio::test]
@@ -903,9 +1062,14 @@ mod reaper_tests {
         use std::process::Stdio;
         let mut parent = Command::new("sh")
             .args(["-c", "exec 3<&0; (read line <&3) & echo $!; wait"])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut line = String::new();
-        BufReader::new(parent.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        BufReader::new(parent.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
         let mut watcher = Box::pin(wait_for_workload(line.trim().parse().unwrap()));
         assert!(futures::poll!(&mut watcher).is_pending());
         parent.stdin.take().unwrap().write_all(b"done\n").unwrap();
@@ -917,16 +1081,26 @@ mod reaper_tests {
     fn runtime_shutdown_leaves_a_live_workload_running() {
         use std::io::Write;
         use std::process::Stdio;
-        let mut child = Command::new("sh").args(["-c", "read line"]).stdin(Stdio::piped()).spawn().unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let pid = child.id() as i32;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let mut watcher = Box::pin(wait_for_workload(pid));
             assert!(futures::poll!(&mut watcher).is_pending());
             tokio::spawn(watcher);
         });
         let (send, done) = std::sync::mpsc::channel();
-        let shutdown = std::thread::spawn(move || { drop(runtime); send.send(()).ok(); });
+        let shutdown = std::thread::spawn(move || {
+            drop(runtime);
+            send.send(()).ok();
+        });
         let stopped = done.recv_timeout(Duration::from_secs(2));
         let still_running = child.try_wait().unwrap().is_none();
         child.stdin.take().unwrap().write_all(b"done\n").unwrap();

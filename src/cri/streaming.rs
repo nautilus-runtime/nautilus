@@ -760,7 +760,10 @@ async fn relay_pf(s: Arc<Stream>, tcp: tokio::net::TcpStream) {
 // ---------------------------------------------------------------------------
 
 /// Register an exec session and return the streaming URL.
-#[expect(clippy::too_many_arguments, reason = "retain the existing public CRI streaming helper signature")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retain the existing public CRI streaming helper signature"
+)]
 pub async fn exec_url(
     exec: Arc<ContainerManager>,
     state: Arc<StateManager>,

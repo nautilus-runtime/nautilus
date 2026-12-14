@@ -2,52 +2,52 @@
 pub enum Error {
     #[error("Configuration error: {0}")]
     Config(String),
-    
+
     #[error("Runtime error: {0}")]
     Runtime(String),
-    
+
     #[error("Storage error: {0}")]
     Storage(String),
-    
+
     #[error("Network error: {0}")]
     Network(String),
-    
+
     #[error("CRI error: {0}")]
     Cri(String),
-    
+
     #[error("Container error: {0}")]
     Container(String),
 
     #[error("Failed precondition: {0}")]
     Precondition(String),
-    
+
     #[error("Pod error: {0}")]
     Pod(String),
-    
+
     #[error("Image error: {0}")]
     Image(String),
-    
+
     #[error("Monitoring error: {0}")]
     Monitoring(String),
-    
+
     #[error("Security error: {0}")]
     Security(String),
-    
+
     #[error("Performance error: {0}")]
     Performance(String),
-    
+
     #[error("Experimental error: {0}")]
     Experimental(String),
-    
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
-    
+
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
-    
+
     #[error("TOML error: {0}")]
     Toml(#[from] toml::de::Error),
-    
+
     #[error("Database error: {0}")]
     Database(#[from] sled::Error),
 }
@@ -72,7 +72,9 @@ impl From<Error> for tonic::Status {
             Error::Performance(msg) => tonic::Status::resource_exhausted(msg),
             Error::Experimental(msg) => tonic::Status::unimplemented(msg),
             Error::Io(err) => tonic::Status::internal(format!("I/O error: {}", err)),
-            Error::Serialization(err) => tonic::Status::internal(format!("Serialization error: {}", err)),
+            Error::Serialization(err) => {
+                tonic::Status::internal(format!("Serialization error: {}", err))
+            }
             Error::Toml(err) => tonic::Status::internal(format!("TOML error: {}", err)),
             Error::Database(err) => tonic::Status::internal(format!("Database error: {}", err)),
         }

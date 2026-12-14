@@ -182,13 +182,31 @@ impl RuncBackend {
             let out = tempfile::tempfile()?;
             let err = tempfile::tempfile()?;
             let pid = match backend.driver() {
-                super::Driver::Libcontainer => backend.launch_libcontainer_exec(
-                    &id, &args, &env, cwd.as_deref(),
-                    Some([File::open("/dev/null")?.into(), out.try_clone()?.into(), err.try_clone()?.into()]),
-                )?.0,
+                super::Driver::Libcontainer => {
+                    backend
+                        .launch_libcontainer_exec(
+                            &id,
+                            &args,
+                            &env,
+                            cwd.as_deref(),
+                            Some([
+                                File::open("/dev/null")?.into(),
+                                out.try_clone()?.into(),
+                                err.try_clone()?.into(),
+                            ]),
+                        )?
+                        .0
+                }
                 super::Driver::Exec => backend.launch_external_exec(
-                    &id, &args, &env, cwd.as_deref(),
-                    [Stdio::null(),out.try_clone()?.into(),err.try_clone()?.into()],
+                    &id,
+                    &args,
+                    &env,
+                    cwd.as_deref(),
+                    [
+                        Stdio::null(),
+                        out.try_clone()?.into(),
+                        err.try_clone()?.into(),
+                    ],
                     None,
                 )?,
             };

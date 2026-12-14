@@ -78,11 +78,8 @@ pub fn apply_security(
                 user.insert("gid".to_string(), json!(gid));
             }
             if !sec.supplemental_groups.is_empty() {
-                let sg: Vec<serde_json::Value> = sec
-                    .supplemental_groups
-                    .iter()
-                    .map(|g| json!(g))
-                    .collect();
+                let sg: Vec<serde_json::Value> =
+                    sec.supplemental_groups.iter().map(|g| json!(g)).collect();
                 // OCI runtime-spec names this field `additionalGids`
                 // (process.user); `supplementaryGroups` is not part of the
                 // spec and was silently ignored by libcontainer.
@@ -93,7 +90,8 @@ pub fn apply_security(
 
     // Privileged containers: every capability, unrestricted.
     let privileged = security.is_some_and(|s| s.privileged);
-    if privileged {        if let Some(process) = spec.get_mut("process").and_then(|p| p.as_object_mut()) {
+    if privileged {
+        if let Some(process) = spec.get_mut("process").and_then(|p| p.as_object_mut()) {
             process.insert("noNewPrivileges".to_string(), json!(false));
             process.remove("apparmorProfile");
             process.remove("selinuxLabel");
@@ -101,9 +99,14 @@ pub fn apply_security(
                 .entry("capabilities".to_string())
                 .or_insert_with(|| json!({}));
             let caps = caps.as_object_mut().expect("capabilities object");
-            for set_name in ["effective", "bounding", "permitted", "inheritable", "ambient"] {
-                let arr: Vec<serde_json::Value> =
-                    ALL_CAPS.iter().map(|c| json!(c)).collect();
+            for set_name in [
+                "effective",
+                "bounding",
+                "permitted",
+                "inheritable",
+                "ambient",
+            ] {
+                let arr: Vec<serde_json::Value> = ALL_CAPS.iter().map(|c| json!(c)).collect();
                 caps.insert(set_name.to_string(), json!(arr));
             }
         }
@@ -112,7 +115,11 @@ pub fn apply_security(
     // Capabilities (default set in runc_backend config; adjust per request).
     {
         let normalize_cap = |c: &str| -> String {
-            if c.starts_with("CAP_") { c.to_string() } else { format!("CAP_{c}") }
+            if c.starts_with("CAP_") {
+                c.to_string()
+            } else {
+                format!("CAP_{c}")
+            }
         };
         let adds: Vec<String> = security
             .map(|s| s.add_capabilities.clone())
@@ -175,7 +182,9 @@ pub fn apply_security(
 
     // Seccomp profile selection (skipped for privileged).
     let sec = security.and_then(|s| {
-        if s.privileged { None } else {
+        if s.privileged {
+            None
+        } else {
             (!s.seccomp_profile_path.is_empty()).then(|| s.seccomp_profile_path.clone())
         }
     });
@@ -216,9 +225,13 @@ fn embed_from_file(spec: &mut Value, path: &str) {
     match std::fs::read_to_string(path) {
         Ok(txt) => match serde_json::from_str::<Value>(&txt) {
             Ok(v) => embed_seccomp(spec, v),
-            Err(e) => tracing::warn!(path = %path, error = %e, "seccomp profile parse failed; continuing without"),
+            Err(e) => {
+                tracing::warn!(path = %path, error = %e, "seccomp profile parse failed; continuing without")
+            }
         },
-        Err(e) => tracing::warn!(path = %path, error = %e, "seccomp profile unreadable; continuing without"),
+        Err(e) => {
+            tracing::warn!(path = %path, error = %e, "seccomp profile unreadable; continuing without")
+        }
     }
 }
 
@@ -270,14 +283,45 @@ pub fn apply_apparmor(spec: &mut Value, profile: &str) {
 
 /// The standard Linux capability names (41, incl. optional newer ones).
 const ALL_CAPS: [&str; 41] = [
-    "CAP_AUDIT_CONTROL","CAP_AUDIT_READ","CAP_AUDIT_WRITE","CAP_BLOCK_SUSPEND",
-    "CAP_BPF","CAP_CHECKPOINT_RESTORE","CAP_CHOWN","CAP_DAC_OVERRIDE",
-    "CAP_DAC_READ_SEARCH","CAP_FOWNER","CAP_FSETID","CAP_IPC_LOCK",
-    "CAP_IPC_OWNER","CAP_KILL","CAP_LEASE","CAP_LINUX_IMMUTABLE","CAP_MAC_ADMIN",
-    "CAP_MAC_OVERRIDE","CAP_MKNOD","CAP_NET_ADMIN","CAP_NET_BIND_SERVICE",
-    "CAP_NET_BROADCAST","CAP_NET_RAW","CAP_PERFMON","CAP_SETFCAP","CAP_SETGID",
-    "CAP_SETPCAP","CAP_SETUID","CAP_SYSLOG","CAP_SYS_ADMIN","CAP_SYS_BOOT",
-    "CAP_SYS_CHROOT","CAP_SYS_MODULE","CAP_SYS_NICE","CAP_SYS_PACCT",
-    "CAP_SYS_PTRACE","CAP_SYS_RAWIO","CAP_SYS_RESOURCE","CAP_SYS_TIME",
-    "CAP_SYS_TTY_CONFIG","CAP_WAKE_ALARM",
+    "CAP_AUDIT_CONTROL",
+    "CAP_AUDIT_READ",
+    "CAP_AUDIT_WRITE",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_BPF",
+    "CAP_CHECKPOINT_RESTORE",
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_IPC_LOCK",
+    "CAP_IPC_OWNER",
+    "CAP_KILL",
+    "CAP_LEASE",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_MAC_ADMIN",
+    "CAP_MAC_OVERRIDE",
+    "CAP_MKNOD",
+    "CAP_NET_ADMIN",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_BROADCAST",
+    "CAP_NET_RAW",
+    "CAP_PERFMON",
+    "CAP_SETFCAP",
+    "CAP_SETGID",
+    "CAP_SETPCAP",
+    "CAP_SETUID",
+    "CAP_SYSLOG",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_BOOT",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_NICE",
+    "CAP_SYS_PACCT",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_RESOURCE",
+    "CAP_SYS_TIME",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_WAKE_ALARM",
 ];

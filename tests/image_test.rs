@@ -7,7 +7,7 @@ use tokio;
 async fn test_image_manager_creation() {
     let config = Arc::new(Config::default());
     let _image_manager = ImageManager::new(config);
-    
+
     // Test that image manager can be created
     assert!(true); // Basic creation test
 }
@@ -16,10 +16,10 @@ async fn test_image_manager_creation() {
 async fn test_image_listing() {
     let config = Arc::new(Config::default());
     let image_manager = ImageManager::new(config);
-    
+
     // Test image listing (should work even without real images)
     let result = image_manager.list_images(None).await;
-    
+
     // In a test environment, this might fail if podman is not available
     // but the function should at least be callable
     match result {
@@ -35,10 +35,10 @@ async fn test_image_listing() {
 async fn test_image_status() {
     let config = Arc::new(Config::default());
     let image_manager = ImageManager::new(config);
-    
+
     // Test getting status of a non-existent image
     let result = image_manager.get_image_status("non-existent-image").await;
-    
+
     match result {
         Ok(status) => {
             // Should return None for non-existent image
@@ -52,10 +52,10 @@ async fn test_image_status() {
 async fn test_filesystem_info() {
     let config = Arc::new(Config::default());
     let image_manager = ImageManager::new(config);
-    
+
     // Test filesystem info
     let result = image_manager.get_fs_info().await;
-    
+
     match result {
         Ok((total, used)) => {
             println!("Filesystem: {} total, {} used", total, used);

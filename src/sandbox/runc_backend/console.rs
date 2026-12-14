@@ -99,17 +99,33 @@ impl RuncBackend {
                 return;
             }
             let run = || -> Result<i32> {
-                let (child,master) = match backend.driver() {
+                let (child, master) = match backend.driver() {
                     super::Driver::Libcontainer => {
-                        let (pid,pty) = backend.launch_libcontainer_exec(&id,&args,&env,cwd.as_deref(),None)?;
-                        (pid, pty.map(File::from).ok_or_else(||Error::Runtime("missing libcontainer exec PTY".into())))
+                        let (pid, pty) = backend.launch_libcontainer_exec(
+                            &id,
+                            &args,
+                            &env,
+                            cwd.as_deref(),
+                            None,
+                        )?;
+                        (
+                            pid,
+                            pty.map(File::from).ok_or_else(|| {
+                                Error::Runtime("missing libcontainer exec PTY".into())
+                            }),
+                        )
                     }
                     super::Driver::Exec => {
                         let console = Console::bind()?;
                         let pid = backend.launch_external_exec(
-                            &id,&args,&env,cwd.as_deref(),std::array::from_fn(|_| Stdio::null()),Some(&console)
+                            &id,
+                            &args,
+                            &env,
+                            cwd.as_deref(),
+                            std::array::from_fn(|_| Stdio::null()),
+                            Some(&console),
                         )?;
-                        (pid,console.receive())
+                        (pid, console.receive())
                     }
                 };
                 let master = match master {
