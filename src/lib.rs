@@ -1,5 +1,6 @@
 pub mod core;
 pub mod cri;
+pub mod diagnostics;
 pub mod metrics;
 pub mod network;
 mod nri;

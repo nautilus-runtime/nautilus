@@ -302,7 +302,7 @@ impl PodNet {
         self.read_chain(require_config, !require_config)
     }
 
-    fn read_chain(
+    pub(crate) fn read_chain(
         &self,
         require_config: bool,
         publish_default: bool,
