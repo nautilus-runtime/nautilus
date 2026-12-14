@@ -236,6 +236,7 @@ fn privileged_removes_apparmor_profile() {
         host_ipc: false,
         private_ipc: false,
         share_pod_pid: false,
+        cdi_devices: vec![],
     };
     apply_security(&mut spec, Some(&sec), &defaults());
     assert!(

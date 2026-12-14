@@ -6,6 +6,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 fn dependencies(cfg: &Arc<Config>, failures: &mut Vec<&'static str>) {
+    if cfg
+        .cdi
+        .as_ref()
+        .is_some_and(|cdi| crate::sandbox::cdi::check(cdi).is_err())
+    {
+        failures.push("cdi.specs");
+    }
     if cfg.runtime.runc.driver == "exec" && check_executable(&cfg.runtime.runc.path).is_err() {
         failures.push("runtime.runc.path");
     }
@@ -130,6 +137,7 @@ pub fn report(loaded: crate::Result<Config>, socket: Option<&str>, doctor: bool)
             "registry":{"mirror":!cfg.storage.registry_mirror.trim().is_empty(),"sources":cfg.registry.hosts.len(),
                         "verification":cfg.registry.verification.is_some()},
             "policy":{"enabled":cfg.policy.enabled && !cfg.policy.path.is_empty(),"fail_closed":cfg.policy.fail_closed},
+            "cdi":{"enabled":cfg.cdi.is_some()},
             "metrics":{"enabled":cfg.metrics.listen.is_some()},
             "tracing":{"sample_ratio":cfg.tracing.as_ref().map(|t|t.sample_ratio).unwrap_or_default()},
         }

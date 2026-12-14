@@ -110,3 +110,30 @@ nautilusd --config /etc/nautilus/nautilus.toml --doctor
 
 - `--check-config` 使用启动校验器（含配置引用的本地文件检查），额外提示未知驱动、不匹配的默认 handler 和非绝对 socket 路径。
 - `--doctor` 还检查外部 runc、systemd 目录、策略文件、CNI 链及 IPAM 插件。请求启用 VM 时检查 KVM、TUN、VMM 和启动资源。检查只读取本地状态，不执行插件或引导 guest。实际可用性仍需 CRI 验收。
+
+## 原生 CDI
+
+默认关闭。启用后，只有节点 CRI 的 `ContainerConfig.CDI_devices` 全限定名可以选择设备。kubelet 通过设备插件分配资源，普通标签、环境变量和注解不触发注入。节点的 CRI socket 具有管理权限，直接调用者必须自行协调设备分配。设备插件负责独占和调度。
+
+```toml
+[cdi]
+spec_dirs = ["/run/cdi"]
+allowed_hooks = ["/usr/bin/nvidia-cdi-hook"]
+```
+
+- 仅在信任管理员生成的规范和所有引用文件时启用。配置目录及可执行钩子的路径各级均须由 root 持有，不得经符号链接或允许组及其他用户写入。规范限 root 持有的普通文件，同样禁止组及其他用户写入。使用 `/run/cdi` 可避开 `/var/run` 的符号链接。钩子的参数、环境及挂载源来自受信任的规范，配置可执行文件等同授权该生成方调用它。不使用钩子时省略 `allowed_hooks`。
+- 使用 [CDI 0.7.0](https://github.com/cncf-tags/container-device-interface/blob/v0.7.0/SPEC.md) 的子集。每次请求重新读取 JSON、YAML，最多 256 个文件合计 8 MiB。支持环境变量、额外组、现存字符和块设备、bind 或 rbind 挂载与显式允许的 createContainer 钩子。钩子未设超时时使用 30 秒。每份规范的公共编辑只应用一次。其他版本、未知编辑、歧义名称、重复请求、设备号不符和目的地冲突会使请求失败。未申请设备的容器不读取规范。
+- 原生 OCI 两种驱动均支持。不支持映射用户的 Pod、WASM、VM、与旧式设备请求混用或设备容器检查点。关闭 CDI 后新请求明确失败。更新规范影响后续创建，已准备的容器沿用原 OCI 配置。
+- `nautilusd --config FILE --doctor` 可离线检查规范、各候选设备及依赖。不会执行钩子、打开设备或挂载文件。出现 `cdi.specs` 时检查目录权限、重复名称、允许的钩子、驱动文件及设备号。通过预检后仍需在目标硬件验证实际工作负载。
+
+### 隔离测试
+
+仅在可丢弃的空白 systemd 节点运行。按 [CRI 节点脚本](../scripts/verify_cri_node.py) 准备镜像缓存、CNI、runc、crictl 和 /dev/fuse、/dev/loop-control。在目标架构构建测试插件。调度专项额外要求 k3s、kubectl、kubelet、测试网卡地址 192.0.2.41 及不存在的 /var/lib/kubelet。该专项将启动独立控制面和 kubelet。
+
+```sh
+(cd tests/fixtures/cdi-plugin && go build -o /tmp/cdi-plugin .)
+python3 tests/native_cdi.py --daemon /path/nautilusd --cache /path/cache --driver libcontainer
+python3 tests/native_cdi.py --daemon /path/nautilusd --cache /path/cache --driver libcontainer --plugin /tmp/cdi-plugin
+```
+
+切换到 `--driver exec` 重复两种测试。插件只发布一个测试资源，实际 GPU 调度和推理需要独立硬件验收。

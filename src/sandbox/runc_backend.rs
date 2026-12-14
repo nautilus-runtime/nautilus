@@ -1127,7 +1127,7 @@ impl RuncBackend {
 
         // Apply the resolved groups after the raw CRI overrides. Exec reads this
         // same process.user from the bundle, even after a daemon restart.
-        let groups = crate::storage::user::groups(
+        let mut groups = crate::storage::user::groups(
             &image_root,
             uid,
             security.map_or(&[][..], |s| s.supplemental_groups.as_slice()),
@@ -1147,6 +1147,11 @@ impl RuncBackend {
         // rejects nulls inside resource blocks.
         if let Some(r) = resources.filter(|r| !r.is_empty()) {
             set_oci_resources(&mut spec, r);
+        }
+
+        if let Some(cdi) = &self.config.cdi {
+            let devices = security.map_or(&[][..], |s| s.cdi_devices.as_slice());
+            super::cdi::inject(cdi, devices, &mut spec, &mut groups)?;
         }
 
         std::fs::write(
