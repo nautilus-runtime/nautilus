@@ -620,6 +620,17 @@ fn image_limit_validates_units_and_overflow() {
     }
 }
 
+impl GcConfig {
+    pub(crate) fn retry_interval(&self) -> Result<std::time::Duration> {
+        humantime::parse_duration(&self.interval)
+            .ok()
+            .filter(|v| !v.is_zero() && std::time::Instant::now().checked_add(*v).is_some())
+            .ok_or_else(|| {
+                crate::core::Error::Config("storage.gc.interval must be a positive duration".into())
+            })
+    }
+}
+
 impl StorageConfig {
     /// Limit the sum of OCI config and compressed layer descriptor sizes.
     pub(crate) fn image_limit(&self) -> Result<u64> {
@@ -705,6 +716,9 @@ impl Config {
 
         // Validate storage configuration
         self.storage.image_limit()?;
+        if self.storage.gc.enable {
+            self.storage.gc.retry_interval()?;
+        }
         let overlay = &self.storage.overlay;
         let limit = overlay.writable_layer_limit_bytes;
         if limit != 0

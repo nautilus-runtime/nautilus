@@ -6,6 +6,7 @@
 //! This is the foundation of the single-binary edge story: no container CLI
 //! anywhere on the host.
 
+pub(crate) mod gc;
 pub(crate) mod volume;
 
 use crate::core::{Config, Error, Result};
@@ -488,6 +489,7 @@ async fn fetch_for_pull(
 }
 
 pub(super) async fn stage_pull(
+    lease: super::image::ContentLease,
     config: &Config,
     image_ref: &str,
     auth: RegistryAuth,
@@ -500,6 +502,7 @@ pub(super) async fn stage_pull(
     let options = config.storage.overlay.mount_options.clone();
     let image_dir = config.storage.image_dir.clone();
     let staged = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
         super::snapshot::stage_pull(&dir, &cached.snapshot_key()?, &options, |dst| {
             cached.unpack(dst, &image_dir)
         })
