@@ -152,7 +152,7 @@ pub trait Sandbox: Send + Sync {
 
 #### 同节点 Pod 检查点与恢复
 
-`CheckpointPod` 和 `RestorePod` 额外要求 `storage.overlay.enabled = false`、CRIU 4 或以上和 GNU tar。仅接受受信任的节点管理员提供的本机目录。调用方需设置 gRPC deadline，options 留空。首版仅支持有独立 PID 和 IPC 命名空间、使用 Pod 网络的非特权 OCI 容器。外部卷、设备、交互输入、TTY、宿主命名空间和跨节点迁移不在支持范围内。CRIU 无法捕获的内核对象（如某些连接）会使操作失败。
+`CheckpointPod` 和 `RestorePod` 额外要求 `storage.overlay.enabled = false`、CRIU 4 或以上和 GNU tar。仅接受受信任的节点管理员提供的本机目录。调用方需设置 gRPC deadline，options 留空。支持独立 PID、使用 Pod 网络的非特权 OCI 容器。私有 IPC 可单独捕获。使用共享 IPC 时需同时选择所有运行中的共享成员。冻结后如果发现共享 tmpfs 已使用、SysV IPC 对象或 POSIX 消息队列，操作会失败并解冻。runc 逐容器恢复时加入新 Pod 的 IPC 命名空间，无法还原多个容器共同使用的内核对象。旧版私有 IPC 归档恢复时使用显式 CONTAINER IPC。外部卷、设备、交互输入、TTY、宿主命名空间和跨节点迁移不在支持范围内。CRIU 无法捕获的内核对象（如某些连接）会使操作失败。
 
 1. 调用方提供现有的空目录和非空、无重复的容器 ID 列表。daemon 持有 Pod 操作锁，检查所有成员，再设置各自的 `cgroup.freeze`。所有 `cgroup.events` 确认冻结后才开始第一次 dump。每个容器的 CRIU 镜像与完整根目录一起打包。整个窗口内保持冻结，耗时与镜像和可写数据量有关。成功、工具失败和取消均尝试解冻所有成员。客户端断连后工作线程继续清理。
 2. 完成解冻后计算各包的 SHA-256，用节点 `runtime.state_dir/checkpoint-v1.key` 签署清单（HMAC-SHA256），最终通过一次目录重命名发布。密钥在符合条件的容器准备时生成，权限为 0600。删除密钥将使历史归档不可恢复。归档包含明文内存、进程配置和文件，请保护目录和密钥，使用后清理归档。
@@ -169,7 +169,11 @@ creator 写握手 pipe 后退出;孙进程 park 保持 ns 存活;holder 会
 |---|---|---|
 | net | unshare(CLONE_NEWNET),bind-mount `/proc/<pid>/ns/net` → netns 目录 | CNI 挂网;同 pod 容器共享 |
 | pid | unshare(CLONE_NEWPID),bind-mount ns/pid | 容器 spec `__POD_PIDNS__` 占位替换;pid=POD 共享 |
-| ipc | unshare(CLONE_NEWIPC) | pod 级 IPC ns;sysctls 路由 |
+| ipc | unshare(CLONE_NEWIPC)，固定在 `/run/nautilus/ipcns/<pod-id>` | 共享 SysV IPC，应用 IPC sysctls |
+
+原生 OCI 默认在 RunPodSandbox 创建 IPC 命名空间和一份 64 MiB 的 tmpfs。容器共享 `/dev/shm`，用户映射 Pod 使用相同的 ID 映射视图。显式指定的同路径挂载优先。重启后，新成员复用已有资源。缺少共享资源时创建失败。Stop 先停止所有成员，再卸载共享内存并释放 IPC 持有进程。旧记录保留原来的命名空间和挂载行为，重建 Pod 后获得新语义。
+
+沙箱指定 NODE 时使用节点 IPC 和节点的 `/dev/shm`。普通 Pod 的成员不能单独申请 NODE。CONTAINER 使用独立 IPC 和 tmpfs，TARGET 暂不支持。
 
 NamespaceOption:HOST(省略 ns 类型)/ POD / CONTAINER / NODE 各自落位;
 hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)。
