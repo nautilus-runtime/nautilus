@@ -11,5 +11,9 @@ export CARGO_BUILD_TARGET="$target"
 runner="CARGO_TARGET_${target^^}_RUNNER"
 export "${runner//-/_}=$PWD/scripts/test-linux-runner.sh"
 cargo fmt --check
+# policy_test loads this example from its own manifest directory.
+cargo build --locked --release --target wasm32-unknown-unknown \
+    --manifest-path examples/policy-deny-label/Cargo.toml \
+    --target-dir examples/policy-deny-label/target
 cargo clippy --locked -- -D warnings
 cargo test --locked -- --test-threads=1

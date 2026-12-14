@@ -2,7 +2,7 @@
 
 ## Linux 回归检查
 
-[Linux Rust checks](../.github/workflows/linux-tests.yml) 在 PR 和主线推送时运行 `scripts/test-linux.sh`，包含格式、严格 Clippy 和串行 `cargo test --locked`。在安装好构建依赖的专用 Linux 构建机上以普通用户执行。测试程序通过 `sudo -n` 进入独立的 PID、挂载、IPC 和网络命名空间，使用临时 /run、/var/lib 和独立的 cni0。镜像生命周期用例连接测试进程内的 OCI 仓库。拉取 Cargo 依赖仍可能需要网络。测试代码拥有 root 权限，仅在可丢弃的环境运行可信代码。
+[Linux Rust checks](../.github/workflows/linux-tests.yml) 在 PR 和主线推送时运行 `scripts/test-linux.sh`，包含格式、严格 Clippy 和串行 `cargo test --locked`。在安装好构建依赖及 Rust 的 `wasm32-unknown-unknown` 目标的专用 Linux 构建机上以普通用户执行。脚本先用独立锁文件构建策略测试所需的 WASM 示例。测试程序通过 `sudo -n` 进入独立的 PID、挂载、IPC 和网络命名空间，使用临时 /run、/var/lib 和独立的 cni0。镜像生命周期用例连接测试进程内的 OCI 仓库。拉取 Cargo 依赖仍可能需要网络。测试代码拥有 root 权限，仅在可丢弃的环境运行可信代码。
 
 ### 双驱动节点回归
 
