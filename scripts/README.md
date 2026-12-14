@@ -2,6 +2,32 @@
 
 本目录包含了用于测试 Nautilus CRI 兼容性的脚本集合。所有脚本都已优化为在非 root 用户下运行，需要 sudo 权限时会自动提示。
 
+## 在隔离节点运行 critest v1.37.0
+
+[`critest_registry.py`](critest_registry.py) 为 Linux/amd64 验收提供只读的本地镜像源。它按[固定清单](critest-images-v1.37.0.txt)解析 22 个引用，对每个索引、平台 manifest、配置和层核对 SHA-256，并核对描述符中的字节数。清单保留同一镜像的多标签、跨仓库引用和原始摘要，适合验证镜像 ID、状态和删除。切换 cri-tools 版本时需重新核对引用和摘要。
+
+1. 在可访问上游仓库及其重定向地址的机器上，用 Python 3.9+ 和 curl 准备缓存。中断后可重跑。已存在的文件也会校验，摘要不符时先移走对应文件再重试。
+
+   ```sh
+   python3 scripts/critest_registry.py fetch "$CACHE"
+   ```
+
+2. 把缓存目录、脚本和同目录的清单复制到测试节点。在测试 daemon 所在网络命名空间执行以下命令。服务只监听本机回环地址，仅响应清单中的路径，无需外网。
+
+   ```sh
+   python3 scripts/critest_registry.py check "$CACHE"
+   python3 scripts/critest_registry.py serve "$CACHE"
+   ```
+
+3. 在独立测试配置的 `[storage]` 节中设置 `registry_mirror = "127.0.0.1:5151"`，使用独立的空数据目录启动 `nautilusd`。这是测试专用镜像源，不能提供任意业务镜像。保留 critest 默认镜像名，两个端点使用相同的测试 socket。
+
+   ```sh
+   critest --runtime-endpoint="unix://$SOCKET" --image-endpoint="unix://$SOCKET" \
+     --ginkgo.seed=41 --ginkgo.no-color --ginkgo.json-report=critest.json
+   ```
+
+[6.8 内核验收记录](../docs/CRITEST_RESULTS.md)区分了拉取失败、通过和功能未实现导致的跳过。
+
 ## 脚本概览
 
 ### 1. nautilus_critest.sh (推荐)

@@ -4,6 +4,20 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-14 隔离节点的 CRI 镜像拉取
+
+在 pro6000 的 Ubuntu 22.04.5 x86_64 虚机上运行 Linux `6.8.0-149-generic`、systemd、cgroup v2、libcontainer 和 critest v1.37.0。沿用下节的 `nautilusd` 二进制，`2e58114` 只增加测试及文档。runtime 和 image 均指向当轮新建 daemon 的同一 socket，使用独立空数据目录和 `--ginkgo.seed=41`。未修改宿主内核或生产配置。
+
+| 全量运行 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| 6.8 基线，仅本地提供 BusyBox 和 Nginx | 84 | 28 | 30 |
+| 补齐测试镜像，首次验证 | 107 | 0 | 35 |
+| 使用仓库中的离线镜像脚本复验 | 107 | 0 | 35 |
+
+基线的 18 项失败出现在 gcr.io，另 10 项出现在 registry.k8s.io，均未能拉取 manifest。补齐镜像后，按 Ginkgo 层级、用例名和行号逐项比对，原有 84 项通过和 30 项跳过均未变化。原 28 项中 **23 项通过、5 项转为跳过**。后者均为 Image Volume，涉及挂载摘要、只读挂载、拒绝可写请求、有效和无效子路径。上游套件在拉取成功后检测到功能缺口并跳过，不能据此认定支持 Image Volume。
+
+两轮使用默认镜像引用，不设置 `--test-images-file`、`--registry-prefix`、focus 或 skip。通过 `[storage].registry_mirror` 访问同一虚机的只读镜像源。复验使用[测试镜像脚本和操作说明](../scripts/README.md)，22 个引用共 88 个唯一对象。原始索引、linux/amd64 manifest、配置和层均以摘要固定，保留跨仓库和多标签引用。该结果验证了隔离环境下的 CRI 拉取与运行，不覆盖直连公网仓库的连通性。
+
 ## 2026-12-13 原生 Pod Sandbox Metrics 内存指标
 
 pro6000 的隔离 Ubuntu 22.04 x86_64 虚机使用同一份 `08df731` 的 `nautilusd`（SHA-256 `16969956dea32f107e9015c6242f64bb4bf462a74f00c63c1e099dbdec4f430f`）、libcontainer、systemd、cgroup v2 和下节的上游 BusyBox。仅在测试虚机中切换内核。两次定向运行都用 critest v1.37.0 的 `listing pod sandbox metrics`，5.15 重现两项缺失，6.8 通过。
