@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-11 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `946cd69`，Linux 格式与严格 Clippy 通过，串行测试 196 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket，完整未过滤。两种驱动的 142 个结果逐项与 NT-10 一致，跳过 5 个可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[离线传输专项](../tests/native_image_transfer.py) 在旧版 CLI 复现缺少 save。新版在两台节点导出固定 BusyBox 的平台清单，核对归档摘要和同名文件保护，移除原镜像，关闭独立测试 Registry 并检查层目录为空。分别篡改清单、配置和层，三次导入均失败，未发布镜像或层。正常归档改名导入两次，镜像 ID 不变，层文件的 inode 和修改时间一致。断网运行容器输出 `offline-ok`，清场通过。另有 Rust 测试覆盖重复路径、截断、链接及内容长度错误。实机专项覆盖 amd64。
+
 ## NT-10 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，systemd、cgroup v2、NRI 和用户映射。测试 `40306b4`，Linux 格式与严格 Clippy 通过，串行测试 193 通过、0 失败、8 忽略。crictl 和 critest v1.37.0，seed 41，镜像与运行时共用同一 socket，完整未过滤。两种驱动的 142 个结果逐项与 NT-07 一致，跳过 5 个可选基准。
