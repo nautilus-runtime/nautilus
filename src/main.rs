@@ -226,7 +226,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660))?;
 
     let _nri = match config_arc.cri.nri_socket.as_deref() {
-        Some(path) => Some(state_manager.listen_nri(path).await?),
+        Some(path) => Some(
+            state_manager
+                .listen_nri(path, runtime_service.clone())
+                .await?,
+        ),
         None => None,
     };
 

@@ -335,15 +335,16 @@ impl RuncBackend {
     }
 
     pub(crate) fn workload_cgroup_v2(&self, id: &str, pid: u32) -> Option<PathBuf> {
-        if self.driver() == Driver::Exec {
-            return self.external_cgroup(id, pid);
-        }
         self.workload_cgroup_v2_owner(id, pid).map(|(path, _)| path)
     }
 
     fn workload_cgroup_v2_owner(&self, id: &str, pid: u32) -> Option<(PathBuf, bool)> {
-        if self.driver() != Driver::Libcontainer {
-            return None;
+        if self.driver() == Driver::Exec {
+            // Match the bundle init PID and its current membership against
+            // this container's configured scope before reading or writing it.
+            return self
+                .external_cgroup(id, pid)
+                .map(|path| (path, self.config.runtime.runc.systemd_cgroup));
         }
         let root = self.config.runtime.runc.root.join(id);
         let state = OciState::load(&root).ok()?;
@@ -1819,12 +1820,15 @@ impl RuncBackend {
         let backend = self.clone();
         let id = spec.id.clone();
         let tty = spec.tty;
+        let resources = spec.resources.clone();
         let launch = spec
             .user_ns
             .as_ref()
             .map(|(path, ids)| (path.clone(), *ids, spec.volumes.clone()));
         let (pid, scope, baseline, terminal) = tokio::task::spawn_blocking(move || {
             super::userns::launch(&bundle, launch, || {
+                // NRI can change limits after bundle preparation but before publication.
+                refresh_oci_resources(&bundle, resources.as_ref())?;
                 let pidfile = bundle.join("init.pid");
                 let restore = bundle.join("restore-required").try_exists()?;
                 let console = tty.then(console::Console::bind).transpose()?;
