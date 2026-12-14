@@ -1199,6 +1199,41 @@ mod tests {
     }
 
     #[test]
+    fn native_memory_gauges_distinguish_missing_sources_from_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let group = Root::open(path).unwrap();
+        let sample = || {
+            let series = native_metrics(&group, path, path, &LABELS.map(String::from), None);
+            let gauge = |name: &str| {
+                series.iter().find(|s| s.name == name).map(|s| {
+                    assert_eq!(s.metric_type, Gauge as i32);
+                    s.value.as_ref().unwrap().value
+                })
+            };
+            (
+                gauge("container_memory_kernel_usage"),
+                gauge("container_memory_max_usage_bytes"),
+            )
+        };
+
+        // Neither kernel_stack nor current usage represents the missing gauge.
+        fs::write(path.join("memory.current"), "8192\n").unwrap();
+        fs::write(path.join("memory.stat"), "kernel_stack 4096\nslab 1024\n").unwrap();
+        assert_eq!(sample(), (None, None));
+
+        fs::write(path.join("memory.peak"), "8589934592\n").unwrap();
+        assert_eq!(sample(), (None, Some(8 << 30)));
+        fs::write(path.join("memory.stat"), "kernel_stack 4096\nkernel 6144\n").unwrap();
+        assert_eq!(sample(), (Some(6144), Some(8 << 30)));
+
+        fs::write(path.join("memory.current"), "0\n").unwrap();
+        fs::write(path.join("memory.peak"), "0\n").unwrap();
+        fs::write(path.join("memory.stat"), "kernel 0\n").unwrap();
+        assert_eq!(sample(), (Some(0), Some(0)));
+    }
+
+    #[test]
     fn native_descriptor_labels_values_and_units_match() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(

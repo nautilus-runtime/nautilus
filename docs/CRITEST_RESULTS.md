@@ -4,6 +4,35 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 2026-12-13 原生 Pod Sandbox Metrics 内存指标
+
+pro6000 的隔离 Ubuntu 22.04 x86_64 虚机使用同一份 `08df731` 的 `nautilusd`（SHA-256 `16969956dea32f107e9015c6242f64bb4bf462a74f00c63c1e099dbdec4f430f`）、libcontainer、systemd、cgroup v2 和下节的上游 BusyBox。仅在测试虚机中切换内核。两次定向运行都用 critest v1.37.0 的 `listing pod sandbox metrics`，5.15 重现两项缺失，6.8 通过。
+
+| 内核 | 容器 memory.stat 的 kernel 项 | 容器 memory.peak | 全量通过 | 失败 | 跳过 |
+| --- | --- | --- | ---: | ---: | ---: |
+| 5.15.0-208-generic（沿用下节全量基线） | 无 | 无 | 83 | 29 | 30 |
+| 6.8.0-149-generic | 有 | 有 | 84 | 28 | 30 |
+
+全量套件使用同一 CRI socket 作为两个端点，未设置 focus 或 skip。按 Ginkgo 层级、名称和行号比对 142 项，只有 Pod Sandbox Metrics 从失败转为通过。其余 28 项均因隔离节点无法拉取公共镜像而失败。
+
+```sh
+critest --runtime-endpoint="unix://$SOCKET" --image-endpoint="unix://$SOCKET" \
+  --test-images-file="$IMAGES_YAML" --ginkgo.seed=41
+python3 tests/native_cadvisor_acceptance.py --socket "$SOCKET" --runc-root "$RUNC_ROOT" --image "$IMAGE"
+```
+
+验收脚本从容器 init PID 确定 cgroup，在 CRI 请求前后读数稳定时按容器 ID 对照。6.8 上两项 Gauge 的实测值均与原始字节数一致。5.15 上两项均省略。检查时应读取目标容器的 cgroup，6.8 节点根目录也没有 `memory.peak`。
+
+| 6.8 上的容器 | container_memory_kernel_usage | container_memory_max_usage_bytes |
+| --- | ---: | ---: |
+| 写入 16 MiB 后运行 httpd | 700416 | 18931712 |
+| 同 Pod 的 sleep | 204800 | 1064960 |
+| 独立 Pod 写入并删除 16 MiB tmpfs 文件后 | 204800 | 18817024 |
+
+最后一行通过 `ListPodSandboxMetrics` 和读至 EOF 的 `StreamPodSandboxMetrics` 分别核对。此时 `memory.current` 已降至 237568 字节，两个 RPC 仍返回内核记录的峰值。维持缺源时省略样本、实测为零时返回零的契约。新增单元测试覆盖缺源、部分可用、超过 32 位的峰值和零值。
+
+Linux 上 `cargo test --locked -- --test-threads=1` 首轮拉取 Alpine 时收到未授权响应，原样重跑后 150 通过、0 失败、8 忽略。`cargo fmt --check` 与严格 Clippy 分别保留基线的 31 个文件和 29 项错误。
+
 ## 2026-12-13 原生 OCI Capability 与 MaskedPaths
 
 在 pro6000 的两台隔离 x86_64 虚机上运行 Linux `5.15.0-208-generic`、systemd、cgroup v2 和 cri-tools v1.37.0。默认驱动使用基于 `b14b1a4` 的候选版。外部 runc v1.5.3 的对照和候选版均包含 #42 工作树的启动修复，候选版仅替换本轮的 `src/sandbox/spec.rs`。两个驱动分开执行完整套件，runtime 和 image 指向各自 daemon 的同一 Unix socket，固定 `--ginkgo.seed=41`。完整运行不设置 focus 或 skip。
