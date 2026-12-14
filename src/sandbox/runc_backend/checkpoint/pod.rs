@@ -516,6 +516,7 @@ impl RuncBackend {
                 id,
             ],
             "runc restore",
+            Stdio::null(),
             stdout,
             stderr,
         )

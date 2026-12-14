@@ -37,7 +37,6 @@ use spdystream_rs::frame::RstStatus;
 use spdystream_rs::server::{parse_upgrade_request, send_upgrade_response_with_protocol};
 use spdystream_rs::stream::Stream;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch, OnceCell};
@@ -211,17 +210,6 @@ async fn handle_conn(
         conn.wait_closed().await;
         ctx.closed.send_replace(true);
         tracing::info!(mode = mode_of(&session.kind), "streaming session closed");
-        let handle = ctx
-            .exec_process
-            .get()
-            .filter(|_| matches!(session.kind, SessionKind::Exec));
-        if let Some(Ok(h)) = handle {
-            let pid = h.pid.load(Ordering::Acquire);
-            if pid > 0 {
-                tracing::info!(pid, "streaming: killing exec process on disconnect");
-                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            }
-        }
     });
 }
 
@@ -257,7 +245,6 @@ struct ConnCtx {
 struct ExecHandle {
     _guest_lifetime: Option<oneshot::Sender<()>>,
     resize: Option<mpsc::Sender<(u16, u16)>>,
-    pid: Arc<AtomicU32>,
     /// Output queues drained by the stdout/stderr channel tasks. The pumps
     /// start at spawn time, which can precede the matching SPDY stream.
     stdout_q: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
@@ -377,11 +364,30 @@ async fn spawn_exec(
             .map_err(|e| e.to_string())?;
         (guest.io, guest.resize, Some(guest.lifetime))
     } else if matches!(session.kind, SessionKind::Exec) {
-        let streams = exec
+        let mut streams = exec
             .exec_stream(&session.container_id, &session.cmd, &[], None)
             .await
             .map_err(|e| e.to_string())?;
 
+        if !session.stdin {
+            streams.stdin = None;
+        }
+        // Drop the backend exit receiver on disconnect, even if the client
+        // closed during process creation or never opened the error stream.
+        // Only the backend waiter may signal the unreaped tenant.
+        let mut disconnected = closed.subscribe();
+        let (tx, rx) = oneshot::channel();
+        let outcome = std::mem::replace(&mut streams.exit, rx);
+        tokio::spawn(async move {
+            tokio::select! {
+                result = outcome => {
+                    if let Ok(status) = result {
+                        let _ = tx.send(status);
+                    }
+                }
+                _ = disconnected.wait_for(|v| *v) => {}
+            }
+        });
         (streams, None, None)
     } else {
         return Err("attach target has no init streams".into());
@@ -389,7 +395,6 @@ async fn spawn_exec(
     Ok(Arc::new(ExecHandle {
         _guest_lifetime: lifetime,
         resize,
-        pid: streams.pid,
         stdout_q: Mutex::new(Some(streams.stdout)),
         stderr_q: Mutex::new(Some(streams.stderr)),
         stdin_w: Mutex::new(streams.stdin),

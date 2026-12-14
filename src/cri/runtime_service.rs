@@ -1715,7 +1715,7 @@ impl RuntimeService for NautilusRuntimeService {
         }
         let local_attach = match c.sandbox_kind.as_str() {
             "vm" => None,
-            "runc" if self._config.runtime.runc.driver != "exec" => {
+            "runc" => {
                 if req.tty != c.tty || req.stdin && !c.open_stdin {
                     return Err(Status::invalid_argument("attach streams do not match container stdin or TTY configuration"));
                 }
