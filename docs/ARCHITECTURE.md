@@ -197,6 +197,7 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
 - 语义:Image.ID = config digest;size = manifest 层字节;同 digest 多 tag
   归并单记录;remove 为 docker untag 语义;引用定位器支持精确键/tag/digest/ID 前缀。
 - manifest+config 本地缓存 → 已缓存镜像的 create 完全离线。
+- `ImageFsInfo` 按已分配的 512 字节块计费，按设备和 inode 对硬链接去重。镜像缓存和不可变快照位于同一设备时合并统计，分盘时分别报告并另列容器目录的独占使用量。符号链接只统计链接本身。扫描超时或失败时省略对应数值，CLI 显示 unknown。
 
 #### OCI 根文件系统快照
 
