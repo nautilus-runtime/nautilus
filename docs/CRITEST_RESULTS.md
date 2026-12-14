@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-16 验证
+
+2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，测试 `6081275`。Linux 格式与严格 Clippy 通过，串行测试 203 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与NT-15逐项一致，跳过 5 项可选基准。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+[离线诊断专项](../tests/native_doctor.py) 在两台节点验证生效驱动和 socket 覆盖，区分配置错误、缺少 host-local 和缺少 VM 配置，检查非法 TOML、代理和采集地址中的凭据标记未输出。两种命令均未启动服务、执行插件或改写测试目录内文件。
+
 ## NT-15 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1 和 virtiofsd 1.11.1，测试 `281c47a`。Linux 格式与严格 Clippy 通过，串行测试 202 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与探针停机修复后逐项一致，跳过 5 项可选基准。
