@@ -263,6 +263,14 @@ impl ImageService for NautilusImageService {
             .ok_or_else(|| Status::invalid_argument("Image spec is required"))?;
 
         let creds = registry_auth(req.auth.as_ref());
+        if let Some(auth) = req
+            .auth
+            .as_ref()
+            .filter(|_| creds != RegistryAuth::Anonymous)
+        {
+            crate::storage::pull::hosts::check_auth_server(&image_spec.image, &auth.server_address)
+                .map_err(Status::from)?;
+        }
 
         let work = self.image_manager.pull_image(
             &image_spec.image,
