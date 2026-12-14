@@ -158,3 +158,29 @@ nautilus workspace rm source
 - 一个容器从创建到移除独占工作区，包括停止后仍可启动的容器。执行快照、克隆或删除前，先移除占用者。daemon 在准备容器时串行检查工作区代次和已持久化的挂载记录，重启后仍生效。名称复用会分配新的目录标识。管理员须独占管理存储根，直接修改目录或另行绑定宿主路径不在一致性保证内。
 - 克隆执行完整复制，原件和副本独立写入。快照使用 POSIX ustar，末尾追加 512 字节校验块（NTWS0001、前面全部数据的 SHA-256、补零）。可用 tar 查看，恢复要求保留原文件。校验只能发现损坏，来源仍须可信。恢复采用独立临时目录，成功后一次重命名发布。输出文件和同名工作区均禁止覆盖。删除可重试。
 - 当前单份快照最多 4 GiB、10 万条记录，路径须能以 ustar 表示。保留普通目录、单链接普通文件、数字 UID/GID、普通权限和秒级修改时间。拒绝符号链接、硬链接、特殊文件和嵌套挂载。扩展属性、ACL 和特殊权限位不随快照复制。快照限制不限制运行中的工作区磁盘用量。节点串行处理涉及工作区的操作，大型快照会使其他工作区操作排队。
+
+## 限时 Agent 会话
+
+在专用节点配置 [镜像验签](#按仓库验证镜像签名) 后，可显式启用原生 OCI 会话。下面使用测试镜像的 Linux amd64 平台 manifest 摘要。需要在 `registry.verification.keys` 中为该完整仓库设置可信公钥，向节点提供对应签名并预先拉取镜像。开启验签会影响该节点的普通镜像准入。
+
+```toml
+[agent]
+allowed_images = ["registry.k8s.io/e2e-test-images/busybox@sha256:f1fa97a4e1dab565da2790e6c76f8aecf87c44c9ac7ba53a9c65af96ec472c4a"]
+cpu_millis = 500
+memory_bytes = 100663296
+timeout_secs = 600
+```
+
+```sh
+image=registry.k8s.io/e2e-test-images/busybox@sha256:f1fa97a4e1dab565da2790e6c76f8aecf87c44c9ac7ba53a9c65af96ec472c4a
+nautilus workspace create task
+id=$(nautilus run -d --agent --workspace task "$image" sleep 600)
+nautilus exec "$id" sh -c 'echo result >/workspace/output'
+nautilus rm -f "$id"
+nautilus workspace snapshot task -o task.tar
+```
+
+- 使用 systemd cgroup，CPU 10 至 1000000 毫核、内存至少 4 MiB、时限 1 至 86400 秒。会话只接受完整、在允许列表中且已签名的摘要引用。创建与启动时均检查签名。不允许端口发布、额外设备、覆盖限额、在线调整或额外挂载。仅支持后台单容器，每个会话独占一个已创建的工作区。
+- 根文件系统只读，移除 Linux capabilities，开启 no_new_privs。临时设备文件系统、共享内存等标准 OCI 挂载仍存在。容器使用独立网络命名空间，不接入 CNI，无外部接口和路由。工作区是唯一允许的用户数据挂载，按任务分配，输出视为不可信。
+- 从沙箱申请开始计时。退出或到期后 daemon 自动移除会话，保留工作区。持久化绝对期限，daemon 重启后按剩余时间重新安排。daemon 停机或 Pod 操作阻塞时清场可能延迟。超时清场失败将重试。可按日志中的 `agent_session` 查询准入、拒绝、到期及移除事件。使用 info 日志级别。
+- 这是由受信调度方选择的运行配置。CRI socket 和节点管理权限必须留在可信端。不要向模型或工作负载开放 socket、主机凭据或任意 CRI 命令。原生容器仍共享宿主内核，当前策略不提供 VM 隔离或工作区磁盘配额。
