@@ -1,4 +1,4 @@
-//! libcontainer uses clone3 inside our multithreaded daemon. A child can
+//! libcontainer forks inside our multithreaded daemon. A child can
 //! inherit std::env's read lock from a thread that no longer exists in it.
 use libcontainer::workload::{
     default::DefaultExecutor, Executor, ExecutorError, ExecutorSetEnvsError,

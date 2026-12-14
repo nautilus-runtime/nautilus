@@ -1871,6 +1871,24 @@ mod stop_tests {
     use std::time::Duration;
 
     #[test]
+    fn notify_sockets_handle_long_paths_without_changing_cwd() {
+        use libcontainer::notify_socket::{NotifyListener, NotifySocket};
+        let cwd = std::env::current_dir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d".repeat(120));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("notify.sock");
+        assert!(NotifySocket::new(&path).notify_container_start().is_err());
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        let listener = NotifyListener::new(&path).unwrap();
+        assert!(NotifyListener::new(&path).is_err());
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        NotifySocket::new(&path).notify_container_start().unwrap();
+        listener.wait_for_container_start().unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+    }
+
+    #[test]
     fn external_systemd_stats_select_the_whole_owned_scope_only() {
         let group =
             |membership: &str| owned_cgroup_v2("app", Path::new(":runc:app"), membership, true);
