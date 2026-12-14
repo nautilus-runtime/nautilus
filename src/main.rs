@@ -131,6 +131,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         });
 
     let _metrics = nautilus::metrics::serve(config.metrics.listen).await?;
+    let tracing_enabled = nautilus::telemetry::start(config.tracing.as_ref())?;
     // Initialize state manager
     let state_dir = &config.runtime.state_dir;
     fs::create_dir_all(state_dir)?;
@@ -201,10 +202,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let server = Server::builder()
         .layer(
             tower::ServiceBuilder::new().option_layer(
-                config_arc
-                    .metrics
-                    .listen
-                    .map(|_| nautilus::metrics::RpcLayer),
+                (tracing_enabled || config_arc.metrics.listen.is_some())
+                    .then_some(nautilus::metrics::RpcLayer),
             ),
         )
         .add_service(RuntimeServiceServer::new(runtime_service))

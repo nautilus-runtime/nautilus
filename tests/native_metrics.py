@@ -23,6 +23,7 @@ def main():
     for name in ("daemon", "assets", "cache"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--driver", choices=["libcontainer", "exec"], required=True)
+    parser.add_argument("--trace", choices=["0.0", "1.0"], help="also check OTLP sampling")
     args = parser.parse_args()
     bridge = "ar" + uuid.uuid4().hex[:10]
     unit = "transfer-" + bridge
@@ -50,6 +51,10 @@ kernel = "{assets}/vmlinux"
 initramfs = "{assets}/guest41.cpio.gz"
 virtiofsd = "{assets}/virtiofsd"
 """)
+            collector = None
+            if args.trace:
+                from trace_collector import Collector
+                collector = Collector(cfg, float(args.trace))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             run("systemd-run", "--unit", unit, "--collect", "-p", "Delegate=yes",
                 args.daemon.resolve(), "--config", cfg)
@@ -74,6 +79,7 @@ virtiofsd = "{assets}/virtiofsd"
                     result = subprocess.run([*cri, "pull", IMAGE.rsplit(":", 1)[0] + ":" + token],
                                             capture_output=True, timeout=15)
                     assert result.returncode
+                ids = []
                 for handler in ("runc", "vm"):
                     namespace = dict(network=0, pid=1, ipc=0)
                     linux = dict(security_context=dict(namespace_options=namespace))
@@ -84,6 +90,7 @@ virtiofsd = "{assets}/virtiofsd"
                     pod.write_text(json.dumps(dict(metadata=dict(name="metrics", uid=str(uuid.uuid4()),
                         namespace="test"), linux=linux, log_directory=root)))
                     pid = run(*cri, "runp", "--runtime", handler, pod)
+                    ids.append(pid)
                     try:
                         assert json.loads(run(*cri, "inspectp", pid))["status"]["state"] == "SANDBOX_READY"
                         assert pid not in scrape()
@@ -107,8 +114,19 @@ virtiofsd = "{assets}/virtiofsd"
                 assert count("network", "add") >= 1 and count("network", "del") >= 1
                 assert count("storage", "pull") == 1 and count("storage", "pull", "error") == len(misses)
                 assert count("vm", "launch") >= 1 and count("vm", "remove") >= 1
+                if collector:
+                    collector.check([IMAGE, root, *misses, *ids])
+                    collector.close()
+                    collector = None
+                    begin = time.monotonic()
+                    for _ in range(20):
+                        run(*cri, "version")
+                    assert time.monotonic() - begin < 5, "collector outage blocked CRI"
+                    print("PASS OTLP ratio, trace relationships and offline collector", args.trace)
                 print("PASS CRI, CNI, storage, VM, bounded labels and cleanup", len(counts))
             finally:
+                if collector:
+                    collector.close()
                 run("systemctl", "stop", unit)
                 server.shutdown()
                 if Path("/sys/class/net", bridge).exists():

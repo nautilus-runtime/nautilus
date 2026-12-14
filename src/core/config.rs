@@ -13,6 +13,7 @@ pub struct Config {
     pub debug: DebugConfig,
     #[serde(default)]
     pub metrics: MetricsConfig,
+    pub tracing: Option<TracingConfig>,
     pub environment: EnvironmentConfig,
     pub proxy: ProxyConfig,
     pub registry: RegistryConfig,
@@ -386,6 +387,13 @@ impl Default for SecurityConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracingConfig {
+    pub endpoint: String,
+    pub sample_ratio: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsConfig {
@@ -609,6 +617,7 @@ impl Default for Config {
             },
             security: SecurityConfig::default(),
             metrics: MetricsConfig::default(),
+            tracing: None,
             debug: DebugConfig {
                 enable_pprof: false,
                 pprof_address: "localhost:6060".to_string(),
@@ -741,6 +750,7 @@ impl Config {
                 "metrics.listen requires a loopback address and a non-zero port".into(),
             ));
         }
+        crate::telemetry::validate(self.tracing.as_ref())?;
         crate::storage::pull::hosts::validate(self)?;
         crate::storage::pull::signature::validate(self)?;
         // Validate runtime configuration

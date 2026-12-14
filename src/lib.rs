@@ -8,6 +8,7 @@ pub mod proto;
 pub mod runtime;
 pub mod sandbox;
 pub mod storage;
+pub mod telemetry;
 pub mod vm;
 
 // Re-export commonly used types
