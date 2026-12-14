@@ -74,6 +74,12 @@ def check_resources(base):
                                          for name in ("pidns", "ipcns", "shm", "userns"))]:
         if directory.exists() and any(directory.iterdir()):
             raise RuntimeError(f"namespace or mount left in {directory}")
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if b"--oci-supervisor" in path.read_bytes().split(b"\0"):
+                raise RuntimeError(f"supervisor remains at {path.parent}")
+        except FileNotFoundError:
+            pass
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         if Path(line.split()[4]).is_relative_to(base):
             raise RuntimeError(f"mount remains under {base}")
@@ -107,9 +113,16 @@ def verify(args, base, bridge, unit, registry):
     meta = dict(driver=args.driver, kernel=platform.release(), critest=version,
                 crictl=run("crictl", "--version"), runc=run("runc", "--version"),
                 daemon=hashlib.sha256(args.daemon.read_bytes()).hexdigest())
+    link = base / "daemon-under-test"
+    link.symlink_to(args.daemon)
+    upgrade = []
+    if args.upgrade_to:
+        upgrade = ["--upgrade-to", args.upgrade_to]
+        meta["upgraded_daemon"] = hashlib.sha256(args.upgrade_to.read_bytes()).hexdigest()
     (report / "environment.json").write_text(json.dumps(meta, indent=2))
     run("systemd-run", "--unit", unit, "--collect", "-p", "TimeoutStopSec=10",
-        "-p", "KillMode=process", args.daemon, "--config", base / "config.toml")
+        "-p", "KillMode=process", "-p", "Restart=on-failure", "-p", "RestartSec=1",
+        link, "--config", base / "config.toml")
     try:
         end = time.monotonic() + 15
         while not sock.is_socket():
@@ -120,6 +133,7 @@ def verify(args, base, bridge, unit, registry):
             ("native_pod_contract.py", ["--dir", base]),
             ("native_ipc_acceptance.py", ["--socket", sock, "--start", "100000",
                                           "--restart-unit", unit]),
+            ("native_restart_acceptance.py", ["--socket", sock, "--unit", unit, *upgrade]),
         ]:
             output = run(sys.executable, ROOT / "tests" / script, "--image", IMAGE,
                          *options, timeout=180)
@@ -152,6 +166,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--driver", choices=["libcontainer", "exec"], required=True)
     parser.add_argument("--daemon", type=Path, required=True)
+    parser.add_argument("--upgrade-to", type=Path, help="replace the test executable on first pipe restart")
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
     args = parser.parse_args()

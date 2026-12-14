@@ -150,7 +150,7 @@ impl ResourceLimits {
 }
 
 /// Everything a backend needs to materialize one workload.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkloadSpec {
     pub user_ns: Option<(std::path::PathBuf, crate::core::config::IdRange)>,
     /// Unique workload id (nautilus container id).
@@ -240,6 +240,12 @@ pub struct VolumeMount {
 pub enum StartOutcome {
     /// Long-running workload: OS pid while it keeps running.
     Detached { pid: u32 },
+    /// The resident init parent owns stdio and records the exit independently.
+    Supervised {
+        pid: u32,
+        instance: String,
+        started: chrono::DateTime<chrono::Utc>,
+    },
     /// Guest-owned process, observed using its authenticated agent.
     Guest,
     /// In-process workload held until its Running state is committed.

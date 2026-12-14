@@ -614,6 +614,7 @@ impl NautilusRuntimeService {
 impl NautilusRuntimeService {
     pub async fn recover_workloads(&self) -> crate::core::Result<()> {
         self.container_manager.recover_native_resizes().await?;
+        self.container_manager.recover_native_workloads().await?;
         self.container_manager.recover_managed_workloads().await?;
         self.recover_vm_pods().await
     }

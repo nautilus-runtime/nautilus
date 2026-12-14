@@ -1,5 +1,6 @@
 use crate::core::state::{ContainerState, ContainerStatus, NativeResizeControl};
 use crate::core::{Config, Error, Result, StateManager};
+use crate::sandbox::runc_backend::supervisor;
 use crate::sandbox::{SandboxRegistry, StartOutcome, WorkloadSpec};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -25,7 +26,7 @@ fn reap_if_exited(pid: i32) -> std::io::Result<Option<i32>> {
     }
 }
 
-async fn wait_for_workload(pid: i32) -> std::io::Result<i32> {
+pub(crate) async fn wait_for_workload(pid: i32) -> std::io::Result<i32> {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::fs::FileExt;
     use tokio::io::unix::AsyncFd;
@@ -324,6 +325,7 @@ impl ContainerManager {
             log_path: Some(log_file.to_string_lossy().to_string()),
             sandbox_kind: sandbox_kind.to_string(),
             resources,
+            native_instance: None,
             native_resize_pending: Vec::new(),
             security,
             env,
@@ -521,6 +523,8 @@ impl ContainerManager {
         container_state.finished_at = None;
         container_state.exit_code = None;
         container_state.pid = None;
+        container_state.native_instance = None;
+        container_state.finish_reason.clear();
 
         let backend = self.backend_for(&container_state)?;
         let spec = self.workload_spec_with_net(&container_state).await?;
@@ -535,6 +539,17 @@ impl ContainerManager {
             }
         }
         let managed = match backend.start(&spec).await? {
+            StartOutcome::Supervised {
+                pid,
+                instance,
+                started,
+            } => {
+                container_state.status = ContainerStatus::Running;
+                container_state.started_at = Some(started);
+                container_state.pid = Some(pid);
+                container_state.native_instance = Some(instance);
+                None
+            }
             StartOutcome::Detached { pid } => {
                 container_state.status = ContainerStatus::Running;
                 container_state.started_at = Some(chrono::Utc::now());
@@ -569,7 +584,11 @@ impl ContainerManager {
 
         self.publish_rules(&container_state).await;
         if let Some(pid) = container_state.pid.filter(|p| *p > 0) {
-            self.spawn_reaper(container_id.to_string(), pid);
+            self.spawn_reaper(
+                container_id.to_string(),
+                pid,
+                container_state.native_instance.clone(),
+            );
         }
         tracing::info!(container_id = %container_id, "Container started");
         Ok(())
@@ -672,6 +691,52 @@ impl ContainerManager {
         Err(error)
     }
 
+    pub(crate) async fn recover_native_workloads(&self) -> Result<()> {
+        for mut state in self.state_manager.list_containers().await? {
+            if state.sandbox_kind != "runc" {
+                continue;
+            }
+            let owner = match supervisor::read(&self._config, &state.id) {
+                Ok(Some(owner)) => owner,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::error!(%error,container_id=%state.id,"cannot read native owner, skipping this workload");
+                    continue;
+                }
+            };
+            if state.native_instance.as_ref() != Some(&owner.instance) {
+                // Crash between the worker committing its identity and sled committing Running.
+                if !matches!(
+                    state.status,
+                    ContainerStatus::Created | ContainerStatus::Stopped
+                ) || state.finished_at.is_some_and(|t| t >= owner.started)
+                {
+                    continue;
+                }
+                state.pid = Some(owner.pid);
+                state.native_instance = Some(owner.instance.clone());
+                state.started_at = Some(owner.started);
+                state.exit_code = None;
+                state.finish_reason.clear();
+                state.finished_at = None;
+                state.status = ContainerStatus::Running;
+                self.state_manager.save_container_state(&state).await?;
+            }
+            if state.pid != Some(owner.pid) || state.status != ContainerStatus::Running {
+                continue;
+            }
+            if owner.exit.is_none() {
+                if let Err(error) =
+                    supervisor::reconnect(&self._config, &owner, state.tty, state.stdin_once).await
+                {
+                    tracing::warn!(%error,container_id=%state.id,"could not recover native streams");
+                }
+            }
+            self.spawn_reaper(state.id, owner.pid, state.native_instance);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn recover_native_resizes(&self) -> Result<()> {
         for mut state in self.state_manager.list_containers().await? {
             if state.native_resize_pending.is_empty() {
@@ -755,7 +820,8 @@ impl ContainerManager {
     /// Watch one detached workload pid; flip its state to Stopped with the
     /// real exit code once it exits. Guarded so a concurrent stop() result
     /// (which already persisted Stopped) is not overwritten.
-    fn spawn_reaper(&self, container_id: String, pid: u32) {
+    fn spawn_reaper(&self, container_id: String, pid: u32, instance: Option<String>) {
+        let config = self._config.clone();
         let state_manager = self.state_manager.clone();
         let cache = self.containers.clone();
         let exits = self.native_exits.clone();
@@ -764,8 +830,20 @@ impl ContainerManager {
         let (done, receiver) = watch::channel(());
         exits.lock().unwrap().insert(key.clone(), receiver);
         tokio::spawn(async move {
-            let code = match wait_for_workload(pid as i32).await {
-                Ok(code) => code,
+            let status = if let Some(key) = instance.as_ref() {
+                supervisor::wait(&config, &container_id, pid, key).await
+            } else {
+                wait_for_workload(pid as i32)
+                    .await
+                    .map(|code| supervisor::Exit {
+                        code,
+                        oom: code == 137 && crate::sandbox::runc_backend::oom_killed(&container_id),
+                        finished: chrono::Utc::now(),
+                    })
+                    .map_err(Error::from)
+            };
+            let status = match status {
+                Ok(status) => status,
                 Err(error) => {
                     tracing::error!(%container_id, %pid, %error, "could not watch workload exit");
                     if let Some(io) = init_io {
@@ -776,23 +854,13 @@ impl ContainerManager {
                 }
             };
 
+            let code = status.code;
             let mut cache = cache.write().await;
             if let Ok(Some(mut s)) = state_manager.get_container_state(&container_id).await {
                 if s.pid == Some(pid)
+                    && s.native_instance == instance
                     && (s.status == ContainerStatus::Running || s.exit_code == Some(-1))
                 {
-                    // OOM detection: killed-by-SIGKILL (128+9=137) plus an
-                    // oom_kill cgroup event => reason OOMKilled.
-                    let mut reason = String::new();
-                    if code == 137 {
-                        // The container's cgroup scope is torn down by systemd
-                        // almost immediately after death, so OOM attribution
-                        // relies on the start-time watcher/fallback in
-                        // RuncBackend::oom_killed (see runc_backend.rs).
-                        if crate::sandbox::runc_backend::oom_killed(container_id.as_str()) {
-                            reason = "OOMKilled".to_string();
-                        }
-                    }
                     if s.status == ContainerStatus::Running
                         && s.labels
                             .contains_key(crate::network::publish::PUBLISH_LABEL)
@@ -800,10 +868,12 @@ impl ContainerManager {
                         crate::network::publish::remove(&container_id).await;
                     }
                     s.status = ContainerStatus::Stopped;
-                    s.finished_at = Some(chrono::Utc::now());
+                    s.finished_at = Some(status.finished);
                     s.exit_code = Some(code);
-                    if !reason.is_empty() {
-                        s.finish_reason = reason;
+                    if status.oom {
+                        s.finish_reason = "OOMKilled".into();
+                    } else if code == -1 && instance.is_some() {
+                        s.finish_reason = "SupervisorLost".into();
                     }
                     match state_manager.save_container_state(&s).await {
                         Ok(()) => {

@@ -16,8 +16,21 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const APP_NAME: &str = "nautilusd";
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use nautilus::sandbox::runc_backend::supervisor;
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--oci-supervisor")) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(supervisor::run())?;
+        return Ok(());
+    }
+    supervisor::enable();
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // Parse command line arguments
     let matches = Command::new(APP_NAME)
         .version(nautilus::VERSION)

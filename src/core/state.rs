@@ -27,6 +27,9 @@ pub struct ContainerState {
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     pub exit_code: Option<i32>,
     pub pid: Option<u32>,
+    /// Identity of the native supervisor for this particular start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_instance: Option<String>,
     pub log_path: Option<String>,
     /// CRI runtime_handler this container executes on ("runc", "wasi", ...).
     #[serde(default)]
@@ -773,6 +776,7 @@ mod event_tests {
             log_path: None,
             sandbox_kind: if vm.is_some() { "vm" } else { "runc" }.into(),
             resources: None,
+            native_instance: None,
             native_resize_pending: Vec::new(),
             security: None,
             env: HashMap::new(),
