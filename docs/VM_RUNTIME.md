@@ -104,6 +104,41 @@ cargo test --locked --test vm_pod_lifecycle_test two_pods_survive_owner_restart 
 
 CRI 验收使用 `vm_cri_workloads_test` 的双 Pod 场景。先在目标容器创建 16 MiB tmpfs 文件，重复设置 750m、192 MiB，再同时提交 CPU 变更和 8 MiB 内存上限，验证拒绝、回滚及同 Pod 邻居状态。随后调整为 250m、96 MiB，重启 daemon 后核对 guest 的内存统计与 CRI 状态。真实 kubelet 另以 128 MiB 内存开销的 VM RuntimeClass 验证往返调整，详见[测试记录](CRITEST_RESULTS.md)。
 
+### NT-18 VM 冷启动与预热领取
+
+**选择**　高频、同模板且能接受常驻资源开销的任务可先在 Kubernetes 使用 [Agent Sandbox 预热池](https://agent-sandbox.sigs.k8s.io/docs/use-cases/examples/warmpool-quickstart/)。由控制器管理库存并分配尚未使用的 Pod，每次领取只服务一个租户，释放后删除。Nautilus 继续按 Pod attempt 持有 VM，不在 daemon 增设另一层池。低频任务优先冷启动。v1.0.14 在 claim 指定 [env 或 volumeClaimTemplates](https://github.com/kubernetes-sigs/agent-sandbox/blob/v1.0.14/extensions/api/v1beta1/sandboxclaim_types.go#L132-L149) 时要求冷启动。
+
+[Kata Containers 4.4.0 的 VM factory](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/factory/factory.go#L21-L32) 提供模板和缓存选项。[Firecracker v1.18.0 的快照恢复](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness) 需要另行处理克隆身份和连接。选择预创建完整 Pod 可保留 Nautilus 原有的启动 nonce、boot ID、网络和卷归属。代价是预留调度资源，且突发领取可能耗尽库存。
+
+#### 2026-12-15 配对试验
+
+pro6000 上两台 4 vCPU、6 GiB 的隔离节点，Linux 6.8.0-149-generic，嵌套 KVM，Cloud Hypervisor v54.1、virtiofsd 1.11.1，[NT-22 的 guest](CRITEST_RESULTS.md#nt-22-验证)，主线 `a72ccf7` 的 release daemon，SHA-256 为 `fa02395626c00a2e967bc39ae9dd8a5a7247d0ee1aa5ccd67e21e66179dc99f2`。使用 k3s v1.37.2+k3s1 控制面、kubelet v1.37.2 和 [Agent Sandbox v1.0.14](https://github.com/kubernetes-sigs/agent-sandbox/releases/tag/v1.0.14) 的 controller 和四个 CRD。两个池共用同一个 SandboxTemplate，分别设 0 和 1 个副本。每个 Pod 使用 vm handler、1 CPU、384 MiB 和 128 MiB 内存开销。BusyBox 1.29-2 已缓存。
+
+每节点 12 对，首对顺序相反，逐对交换次序，等库存恢复后才发下一请求。下表合并两节点，每种模式 24 次，按最近秩计算 P50 / P95，单位 ms。[逐次计时](benchmarks/vm-claims-amd64.csv)
+
+| 从提交 claim 起 | 冷启动 | 预热领取 |
+|---|---:|---:|
+| 观察到 Ready | 1400.2 / 1603.3 | 211.6 / 264.5 |
+| 首次 ExecSync 校验成功 | 1523.4 / 1761.4 | 353.0 / 446.0 |
+| 另计，从删除请求到原 Pod 离开 Ready 且 VM 和网络记录消失 | 3357.1 / 3959.5 | 2583.1 / 3637.1 |
+
+计时包括 kubectl 子进程和每隔 100 ms 的轮询，首次执行另含查找 Pod、crictl 和 guest 文件检查。冷启动阶段从 daemon 成功操作累计耗时取差。RunPodSandbox 为 1013.94 / 1156.17 ms，其中 VM launch 为 925.23 / 1029.72 ms，CNI ADD 为 20.31 / 36.43 ms。CreateContainer 为 93.45 / 107.75 ms，StartContainer 为 8.39 / 11.27 ms。子阶段有嵌套，各分位数不能相加。预热会并行补货，不能把此时的后台启动计入当前领取。
+
+热领取均命中领取前唯一的待命 sandbox，释放后补充新实例。冷领取始终使用新 sandbox，原待命实例不变。48 个 claim UID、sandbox ID 和 boot ID 各自唯一。ExecSync 先检查不存在上一租户标记，再写入并读回本次 UID。结束时核对 CRI、VM 服务、网络记录、挂载和命名空间清场。
+
+空闲 35 秒，两台节点单个待命 VM 的 VMM 与 virtiofsd 主进程合计 PSS 终值分别为 130359 和 130401 KiB，两服务平均占 11.4 和 12.64 毫核。该数值不含控制面和 kubelet，也不等同于调度预留。此轮仅测串行领取且有库存的情况。大镜像、并发耗尽、租户自定义卷和长时间闲置需要按实际负载复测。
+
+#### 复验
+
+仅用按[回归指南](../scripts/README.md)准备的空白、可销毁节点。额外准备 KVM、PyYAML、k3s、kubectl、kubelet 和本机地址 `192.0.2.41`。资产目录含 `cloud-hypervisor-static`、`virtiofsd`、`vmlinux` 与 `guest22.cpio.gz`。用 v1.0.14 源码和发布清单 `sandbox-with-extensions.yaml`，本次清单 SHA-256 为 `7cabe92916d420097f3f540f4b7e8b5bd93fcd38ed9a159e00e8b8a5f9489a40`。在源码目录构建控制器，再回到 Nautilus 仓库执行[测试](../tests/vm_claims.py)。第二台节点加 `--warm-first`。
+
+```sh
+(cd "$AGENT_SANDBOX_SRC" && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+  go build -mod=readonly -trimpath -ldflags='-w -s' -o "$CONTROLLER" ./cmd/agent-sandbox-controller)
+sudo python3 tests/vm_claims.py --controller "$CONTROLLER" --manifest "$MANIFEST" \
+  --assets "$ASSETS" --daemon "$DAEMON" --cache "$CACHE" --rounds 12 --idle 35
+```
+
 ### NT-22 Pod 共享资源调整
 
 在 VM Pod 的 CRI `PodSandboxConfig.annotations` 中指定 `nautilus.io/vm-pod-limits = "true"`，并显式传入正的 `cpu_quota`、`cpu_period` 和按 guest 页对齐的 `memory_limit_in_bytes`。该选择记录在每次 VM 启动的元数据里，旧记录按未启用处理。只有支持 [podResize 和 podLimits](GUEST_OCI_PROTOCOL.md) 的 agent 能启动此类 Pod。旧 guest 或无法设置控制项时，回滚整个创建。无此注解仍沿用 #41 的通知行为。
@@ -117,6 +152,22 @@ guest 内核是运行中 Pod 限额的依据。宿主读回确认后持久化本
 [Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/clh.go#L1238-L1315) 的 Cloud Hypervisor 实现将内存请求按块对齐并调用 VMM 的 resize API。[Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/swagger/firecracker.yaml#L679-L731) 提供单独的内存热插拔设备接口。[Cloud Hypervisor v54.1](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v54.1/docs/hotplug.md) 需在启动时指定 hotplug 空间，guest 还需使 CPU 和内存上线。ACPI 缩容要等下一次启动。
 
 [设备试验](../tests/vm_devices.py) 先经 CRI 创建隔离 Pod，再直接调用该测试 VMM 的控制接口并经 ExecSync 读取 guest。仅测试时临时改变 VMM 启动参数。实测 CPU、ACPI 与 virtio-mem 的应答均不足以确认双向生效。balloon 可收回和归还部分内存，但不会增加预留的物理容量。当前保留固定的启动容量，在 guest 中调整可回滚的总预算。若要扩大设备容量，还需验证 guest 驱动、在线与下线协议、宿主预留、内存压力和异常重启。见 [CRI 与设备实测](CRITEST_RESULTS.md#nt-22-验证)。
+
+### NT-23 VM GPU 归属与验收
+
+**当前行为**　VM 的 `CreateContainer` 拒绝 CDI 和普通宿主设备请求。原生 OCI 的 CDI 钩子和设备路径只在原生容器中生效。设备插件给容器分配的设备在 `CreateContainer` 中提交，此时 `RunPodSandbox` 已经创建 VM。仅凭 Pod 的资源数量不能确定分配到的 PCI 设备。
+
+[Linux 6.8 VFIO](https://docs.kernel.org/6.8/driver-api/vfio.html) 以 IOMMU 组作为设备隔离和所有权的最小单位。[Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/clh.go#L1085-L1150) 对 Cloud Hypervisor 区分冷插和热插 VFIO 设备。[Cloud Hypervisor v54.1](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v54.1/docs/vfio.md) 可使用宿主预先交给 VFIO 的设备。在 [Firecracker v1.18.0 API](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/swagger/firecracker.yaml) 中未找到对应的通用 VFIO 直通接口。
+
+**取舍**　保留显式拒绝。未来在独占节点先验证 Cloud Hypervisor 热插，要求宿主提前预留整个组。禁止 daemon 自动解绑业务设备、透传宿主钩子或仅凭 PCI 地址猜测归属。若设备不能可靠热插，需先有可在创建 Pod 前验证分配身份的调度契约，再评估冷插。当前没有开放这些接口。
+
+2026-12-15 在 pro6000 上运行 [vm_devices.py](../tests/vm_devices.py) 的 `--mode device-rejection`。节点 Linux 6.8.0-149-generic，Cloud Hypervisor v54.1，daemon 对应 `6ca41ad`。通过 CRI 在同一 VM 请求 `nvidia.com/gpu=0` 和映射到 `/dev/test` 的宿主设备，分别被拒绝，容器列表为空。随后无设备请求创建成功，ExecSync 证实两个路径均不可见。重启 daemon 后工作负载身份保持一致，停止和删除后清场通过。两台 6.8 测试节点均无 NVIDIA 设备和可用的 IOMMU 组。宿主使用 5.15，GPU 与音频功能同组且已有业务使用，未改变设备归属。
+
+实卡验收仍需满足以下条件。
+
+1. 在专用 6.8 节点用 kubelet 调度。按 sandbox attempt、容器 ID、设备 UUID 和完整组成员登记独占租约。并发请求同一组时只有一个成功，未分配的相邻 Pod 和容器无法访问设备。
+2. 核对实际 VMM 设备、guest 驱动和设备 UUID。在 guest 经 ExecSync 运行固定输入的 GPU 推理，核对结果与设备使用，排除 CPU 回退。
+3. 分别在接入中途、guest 初始化失败、daemon 强制重启时核对租约和真实设备身份。不能确认时保持隔离。重复停止和删除后验证设备复位、无残留并可重新分配。
 
 ### NT-24 同节点暂停与迁移评估
 

@@ -181,13 +181,15 @@ For the Nautilus CLI, use the global `--socket` option or the `NAUTILUS_SOCKET` 
 
 ## Development
 
-Run the Rust test suite on a Linux test machine with permission to create namespaces and network access to pull test images.
+On a disposable Linux builder, install the Rust toolchain, the `wasm32-unknown-unknown` target and the [test dependencies](scripts/README.md). The test runner uses passwordless sudo to create isolated namespaces. Unit and integration tests use a local registry fixture. Fetching build dependencies may require network access.
 
 ```sh
-cargo test --locked --target "$(uname -m)-unknown-linux-gnu"
+scripts/test-linux.sh
 ```
 
-The November 26, 2026 unfiltered `critest` v1.37.0 run completed with **107 passed, 0 failed and 35 skipped**. Kubernetes v1.37.2 has also exercised the VM RuntimeClass and native OCI CPU and memory resizing on a live node. On a KVM test node, new Pod VM exec and attach sessions succeeded on the first attempt after the guest connection recovered, and six consecutive 16-way agent-loop waves completed with no Pods or containers left. See the [conformance results](docs/CRITEST_RESULTS.md), [architecture guide](docs/ARCHITECTURE.md) and [roadmap](docs/DEVELOPMENT_ROADMAP.md) for coverage and remaining work.
+On December 15, 2026, the [unfiltered `critest` v1.37.0 runs](docs/CRITEST_RESULTS.md#nt-22-验证) with NRI and Pod user namespaces enabled reported **137 passed, 0 failed and 5 optional benchmarks skipped** per driver (libcontainer and external runc). Kubernetes v1.37.2 has also exercised the VM RuntimeClass and native OCI CPU and memory resizing on a live node. On a KVM test node, new Pod VM exec and attach sessions succeeded on the first attempt after the guest connection recovered, and six consecutive 16-way agent-loop waves completed with no Pods or containers left. See the [conformance results](docs/CRITEST_RESULTS.md), [architecture guide](docs/ARCHITECTURE.md) and [roadmap](docs/DEVELOPMENT_ROADMAP.md) for coverage and remaining work.
+
+The [evolution tracker](docs/EVOLUTION.md) lists dependencies, acceptance criteria and evidence for each milestone. See the [capacity and soak tests](docs/SOAK.md) and [Agent Sandbox warm pool measurements](docs/VM_RUNTIME.md#nt-18-vm-冷启动与预热领取) for node sizing and latency data.
 
 The [containerd comparison](docs/PERFORMANCE.md) measures OCI pod sandbox creation, container creation, startup and workload readiness. It includes the test procedure and per-workload timings.
 
