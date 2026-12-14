@@ -11,6 +11,9 @@ pub(super) async fn from_cri(
     images: &ImageManager,
     recursive_supported: bool,
 ) -> Result<VolumeMount, Status> {
+    if !mount.uid_mappings.is_empty() || !mount.gid_mappings.is_empty() {
+        return Err(Status::unimplemented("idmapped mounts are unavailable"));
+    }
     if mount.recursive_read_only {
         if !mount.readonly || mount.propagation != 0 {
             return Err(Status::invalid_argument(
@@ -57,8 +60,6 @@ pub(super) async fn from_cri(
         }
         if mount.propagation != 0
             || mount.selinux_relabel
-            || !mount.uid_mappings.is_empty()
-            || !mount.gid_mappings.is_empty()
             || mount
                 .mount_options
                 .iter()

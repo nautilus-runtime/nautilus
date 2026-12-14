@@ -219,6 +219,21 @@ fn matches_sandbox_state(filter: Option<&PodSandboxStateValue>, status: &PodStat
     filter.is_none_or(|value| value.state == sandbox_state(status) as i32)
 }
 
+// Never silently substitute host credentials for an explicit user namespace.
+fn validate_user_namespace(options: Option<&NamespaceOption>) -> Result<(), (tonic::Code, &'static str)> {
+    let Some(user) = options.and_then(|ns| ns.userns_options.as_ref()) else {
+        return Ok(());
+    };
+    match NamespaceMode::try_from(user.mode) {
+        Ok(NamespaceMode::Node) if user.uids.is_empty() && user.gids.is_empty() => Ok(()),
+        Ok(NamespaceMode::Pod) => Err((
+            tonic::Code::Unimplemented,
+            "Pod user namespaces require shared ID mappings and idmapped mounts",
+        )),
+        _ => Err((tonic::Code::InvalidArgument, "invalid user namespace mode or mappings")),
+    }
+}
+
 fn validate_vm_pod(config: &PodSandboxConfig, host: &Config) -> Result<(), (tonic::Code, &'static str)> {
     use crate::proto::runtime::v1::{NamespaceMode, LinuxSandboxSecurityContext};
     if host.runtime.sandboxes.vm.as_ref().and_then(|vm| vm.virtiofsd.as_ref()).is_none() {
@@ -584,6 +599,13 @@ impl NautilusRuntimeService {
             Status::invalid_argument("Pod sandbox config is required")
         })?;
 
+        validate_user_namespace(
+            config.linux.as_ref()
+                .and_then(|linux| linux.security_context.as_ref())
+                .and_then(|sc| sc.namespace_options.as_ref()),
+        )
+        .map_err(|(code, msg)| Status::new(code, msg))?;
+
         let managed_vm = req.runtime_handler == "vm" && self._config.runtime.sandboxes.vm_workloads_enabled;
         if managed_vm {
             if !self._config.runtime.runc.systemd_cgroup {
@@ -864,6 +886,8 @@ impl NautilusRuntimeService {
             validate_vm_container(&config).map_err(|(code,msg)| Status::new(code,msg))?;
         }
         let strict_groups = if let Some(sc) = config.linux.as_ref().and_then(|l| l.security_context.as_ref()) {
+            validate_user_namespace(sc.namespace_options.as_ref())
+                .map_err(|(code, msg)| Status::new(code, msg))?;
             if sc.supplemental_groups.iter().copied()
                 .chain(sc.run_as_user.iter().chain(&sc.run_as_group).map(|v| v.value))
                 .any(|id| !(0..i64::from(u32::MAX)).contains(&id))
@@ -2138,6 +2162,28 @@ mod log_reopen_tests {
 #[cfg(test)]
 mod sandbox_status_tests {
     use super::*;
+
+    #[test]
+    fn explicit_user_namespace_requests_never_fall_back_to_node_credentials() {
+        let mut options = NamespaceOption::default();
+        assert!(validate_user_namespace(Some(&options)).is_ok());
+        for mode in [NamespaceMode::Pod, NamespaceMode::Container, NamespaceMode::Target] {
+            options.userns_options = Some(UserNamespace {
+                mode: mode as i32,
+                ..Default::default()
+            });
+            assert!(validate_user_namespace(Some(&options)).is_err());
+        }
+        let mut user = UserNamespace {
+            mode: NamespaceMode::Node as i32,
+            ..Default::default()
+        };
+        options.userns_options = Some(user.clone());
+        assert!(validate_user_namespace(Some(&options)).is_ok());
+        user.uids.push(Default::default());
+        options.userns_options = Some(user);
+        assert!(validate_user_namespace(Some(&options)).is_err());
+    }
 
     #[test]
     fn native_sandbox_reports_persisted_network_mode() {
