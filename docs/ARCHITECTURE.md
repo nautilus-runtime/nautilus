@@ -305,6 +305,20 @@ VM 和 WASI 不接受镜像卷。
 - demo:`examples/policy-deny-label`,no_std wasm32 模块 383 字节,按 label 拒绝
 - 后续方向:WIT/component 接口(任意语言写策略)
 
+#### 可选 NRI 生命周期插件
+
+原生 OCI 的 `runc` handler 支持通过独立 Unix socket 连接外部 [NRI v0.12.2 插件](https://github.com/containerd/nri/tree/v0.12.2)。使用 cri-tools v1.37.0 配套的 protobuf 和双向 ttrpc。默认关闭，插件需由节点管理员在 daemon 之外启动。按以下方式配置后，使用这一 socket 启动插件。
+
+```toml
+[cri]
+nri_socket = "/run/nautilus/nri.sock"
+```
+
+- 使用与 CRI 不同的绝对路径。父目录必须已存在、归 root 所有，且组和其他用户不可写。socket 权限为 0600，检查对端 UID 为 0。插件可以看到 Pod 和容器的标识、标签、注解等元数据，并能拒绝创建或启动，只允许连接受信任的插件。
+- 注册后先 Configure，再发送已发布的 Pod 和容器快照。Synchronize 与状态发布互斥，并发创建的容器会出现在快照或随后的回调中。按两位数字索引顺序调用订阅的插件。注册与配置各有 5 秒时限，单次插件调用时限 10 秒。单条消息上限 4 MiB，大于上限的同步快照会导致注册失败。
+- RunPodSandbox 和 CreateContainer 回调成功后才发布对象。StartContainer 在执行前调用。已连接的插件拒绝准入会使该次 CRI 操作失败。PostCreateContainer、PostStartContainer、StopContainer 和 RemoveContainer 跟随状态提交。自然退出也会发出停止通知。StopPodSandbox 发生在工作负载停止后、拆除网络前。RemovePodSandbox 跟随持久状态删除。通知失败记录警告，继续清理。
+- 本版支持外部插件的生命周期观察与准入。没有必需插件清单，断开连接的插件不会阻止后续请求。不得依赖可断开的插件实施强制安全策略。创建时请求调整、更新或驱逐会导致创建失败。同步时请求更新会导致注册失败。主动 UpdateContainers 返回 Unimplemented，停止时的更新请求只记录警告。资源更新回调、插件自动发现、VM 和 WASI 事件暂未实现。
+
 ### 4.9 状态与配置
 
 - sled 持久化 PodState/ContainerState;新增字段均 serde default,旧状态文件兼容。
@@ -341,8 +355,8 @@ VM 和 WASI 不接受镜像卷。
 
 | 层 | 工具/脚本 | 现状 |
 |---|---|---|
-| 单元/集成 | `cargo test --locked` 串行运行，另跑 8 项特权测试 | 常规 171 通过，特权 8 通过 |
-| CRI 一致性 | [critest v1.37.0](CRITEST_RESULTS.md) | 两个原生驱动各 118 通过、0 失败、24 跳过 |
+| 单元/集成 | `cargo test --locked` 串行运行，另跑 8 项特权测试 | 常规 176 通过，特权 8 项见前轮 |
+| CRI 一致性 | [critest v1.37.0](CRITEST_RESULTS.md) | 启用 NRI 后两个原生驱动各 131 通过、0 失败、11 跳过 |
 | 端到端冒烟 | `scripts/verify_remote.sh`(13 断言)、`smoke_ctl.sh`/`smoke_workloads.sh` | ALL-P0-PASS |
 | 策略 demo | `examples/policy-deny-label` | POLICY-DENY-PASS |
 
