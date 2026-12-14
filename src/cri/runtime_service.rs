@@ -1610,6 +1610,7 @@ impl NautilusRuntimeService {
             }
         }
 
+        let content = self.images.content_lease().await;
         let mut volumes = Vec::with_capacity(config.mounts.len());
         for mount in config.mounts {
             let recursive = mount.recursive_read_only
@@ -1638,6 +1639,7 @@ impl NautilusRuntimeService {
         // until the container is linked or an unclaimed result is removed.
         tokio::spawn(async move {
             let _guard = _guard;
+            let _content = content;
             let result = async {
                 let container_id = container_manager
                     .create_with_process_options(crate::runtime::container::CreateWorkload {
@@ -1780,6 +1782,7 @@ impl RuntimeService for NautilusRuntimeService {
                 .await
                 .map_err(Status::from)?;
         }
+        self.images.retry_retirements();
         Ok(Response::new(RemovePodSandboxResponse {}))
     }
 
@@ -2072,6 +2075,7 @@ impl RuntimeService for NautilusRuntimeService {
             }
         }
 
+        self.images.retry_retirements();
         Ok(Response::new(RemoveContainerResponse {}))
     }
 

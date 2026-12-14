@@ -58,6 +58,7 @@ struct PendingPull {
 }
 
 // A blocking publisher can outlive its RPC deadline. Keep its index lock until it exits.
+pub(crate) type ContentLease = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 pub(super) type IndexGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 #[derive(Debug)]
@@ -65,6 +66,8 @@ pub struct ImageManager {
     config: Arc<Config>,
     image_store_path: PathBuf,
     usage_lock: Arc<tokio::sync::Mutex<()>>,
+    content: Arc<tokio::sync::RwLock<()>>,
+    retirements: Arc<tokio::sync::Notify>,
     images: tokio::sync::RwLock<HashMap<String, ImageInfo>>,
     pull_locks: [tokio::sync::Mutex<()>; 32],
     index_update: Arc<tokio::sync::Mutex<()>>,
@@ -91,6 +94,8 @@ impl ImageManager {
             config,
             image_store_path,
             usage_lock: Arc::default(),
+            content: Arc::default(),
+            retirements: Arc::default(),
             images: tokio::sync::RwLock::new(HashMap::new()),
             pull_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             index_update: Arc::default(),
@@ -220,7 +225,9 @@ impl ImageManager {
         let slot = hash.finish() as usize % self.pull_locks.len();
         let _guard = self.pull_locks[slot].lock().await;
         // A failed extraction must not enter the replay journal or replace a working tag.
-        let (pinned, staged) = super::pull::stage_pull(&self.config, image_ref, auth).await?;
+        let lease = self.content_lease().await;
+        let (pinned, staged) =
+            super::pull::stage_pull(lease.clone(), &self.config, image_ref, auth).await?;
         let pending = PendingPull {
             image_ref: image_ref.to_owned(),
             requested,
@@ -369,6 +376,7 @@ impl ImageManager {
 
     /// List all images
     pub async fn list_images(&self, filter: Option<&str>) -> Result<Vec<ImageInfo>> {
+        let _content = self.content_lease().await;
         let images = self.images.read().await;
         let mut result: Vec<ImageInfo> = images.values().cloned().collect();
 
@@ -531,6 +539,7 @@ impl ImageManager {
 
     /// Get image status/information
     pub async fn get_image_status(&self, image_ref: &str) -> Result<Option<ImageInfo>> {
+        let _content = self.content_lease().await;
         let images = self.images.read().await;
         match locate_image(&images, image_ref) {
             Some(key) => {
@@ -607,8 +616,7 @@ impl ImageManager {
 
     /// Remove an image. Docker semantics for a content-addressed store:
     /// removing one of several tags just untags; removing the last reference
-    /// drops the record (blobs stay — they are content-addressed and may be
-    /// shared; reclaim them with a future `gc` pass).
+    /// drops the record and queues its config ID for content collection.
     /// `image_ref` may be a full reference, a repo tag, a repo digest, or an
     /// IMAGE-ID (`sha256:` full or hex prefix).
     pub async fn remove_image(&self, image_ref: &str, _force: bool) -> Result<()> {
@@ -666,9 +674,11 @@ impl ImageManager {
         // Live bundles keep the unpacked tree pinned until their own removal.
         let dir = self.config.storage.container_dir.clone();
         let image_id = info.image_id.clone();
+        let root = self.image_store_path.clone();
         let retire_guard = update.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = retire_guard;
+            super::pull::gc::mark(&root, &image_id)?;
             super::snapshot::retire(&dir, &image_id)
         })
         .await
@@ -682,8 +692,109 @@ impl ImageManager {
             result => result?,
         }
         images.remove(&target_key);
+        self.retry_retirements();
         log::info!("Successfully removed image: {}", target_key);
         Ok(())
+    }
+
+    pub(crate) fn retry_retirements(&self) {
+        self.retirements.notify_one();
+    }
+
+    pub(crate) fn start_collector(
+        self: &Arc<Self>,
+        state: &Arc<crate::core::StateManager>,
+    ) -> Result<()> {
+        if !self.config.storage.gc.enable {
+            return Ok(());
+        }
+        let interval = self.config.storage.gc.retry_interval()?;
+        let (images, state) = (Arc::downgrade(self), Arc::downgrade(state));
+        let signal = self.retirements.clone();
+        tokio::spawn(async move {
+            // Replay on startup. Notifications coalesce repeated removals.
+            loop {
+                let delay = {
+                    let (Some(images), Some(state)) = (images.upgrade(), state.upgrade()) else {
+                        break;
+                    };
+                    match images.collect_retired(&state).await {
+                        Ok(true) => interval,
+                        Ok(false) => Duration::from_secs(1),
+                        Err(error) => {
+                            tracing::warn!(%error,"retired image content retained for retry");
+                            interval
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = signal.notified() => (),
+                    _ = tokio::time::sleep(delay) => (),
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn content_lease(&self) -> ContentLease {
+        Arc::new(self.content.clone().read_owned().await)
+    }
+
+    /// Hold both guards until even a detached filesystem worker is done.
+    /// Acquire them in pull order. A canceled pull may need journal replay.
+    pub(crate) async fn collect_retired(&self, state: &crate::core::StateManager) -> Result<bool> {
+        use std::collections::HashSet;
+        let root = self.image_store_path.clone();
+        let queue = super::pull::gc::queued(&root);
+        if !fs::try_exists(&queue).await?
+            || fs::read_dir(&queue).await?.next_entry().await?.is_none()
+        {
+            return Ok(true);
+        }
+        // Do not queue a writer behind a slow registry request. It would
+        // also block unrelated new readers until the pull finishes.
+        let Ok(exclusive) = self.content.clone().try_write_owned() else {
+            return Ok(false);
+        };
+        let Ok(update) = self.index_update.clone().try_lock_owned() else {
+            return Ok(false);
+        };
+        if fs::try_exists(root.join("pull.pending")).await? {
+            return Ok(true);
+        }
+        let indexed: HashSet<_> = self
+            .images
+            .read()
+            .await
+            .values()
+            .map(|i| i.image_id.clone())
+            .collect();
+        if indexed.contains("") {
+            return Err(Error::Storage("legacy image with unknown identity".into()));
+        }
+        let mut active = HashSet::new();
+        for container in state.list_containers().await? {
+            let id = self.container_image_id(&container).await;
+            if id.is_empty() {
+                return Err(Error::Storage(
+                    "container with unknown image identity".into(),
+                ));
+            }
+            active.insert(id);
+            for image in container.volumes.iter().filter_map(|v| v.image.as_ref()) {
+                if image.image_id.is_empty() {
+                    return Err(Error::Storage("image volume with unknown identity".into()));
+                }
+                active.insert(image.image_id.clone());
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let _guards = (exclusive, update);
+            super::pull::gc::collect(&root, &indexed, &active)
+        })
+        .await
+        .map_err(|e| Error::Storage(format!("content collection worker: {e}")))??;
+        Ok(true)
     }
 
     pub(crate) async fn filesystem_usage(&self) -> Result<super::usage::Report> {

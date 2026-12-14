@@ -197,6 +197,7 @@ hostNetwork 为 pod 级字段,容器强制继承(跳过 netns/CNI/port-publish)�
 - 语义:Image.ID = config digest;size = manifest 层字节;同 digest 多 tag
   归并单记录;remove 为 docker untag 语义;引用定位器支持精确键/tag/digest/ID 前缀。
 - manifest+config 本地缓存 → 已缓存镜像的 create 完全离线。
+- 删除最后一个索引引用时，先持久化对应配置摘要到 `image_dir/.retired-images-v1/`。后台回收器在启动、删除和重试周期检查待办。拉取和创建持有共享锁，回收器只在无在途使用者时取得独占锁。已重新拉取的镜像取消回收。现有容器和镜像卷继续保护对应内容。仅删除待回收清单独占的层，先删除层，再删除清单，最后清除待办。遇到清单损坏或身份缺失时保留内容。没有明确删除记录的历史文件、容量阈值和按年龄淘汰不在此路径处理。
 - `ImageFsInfo` 按已分配的 512 字节块计费，按设备和 inode 对硬链接去重。镜像缓存和不可变快照位于同一设备时合并统计，分盘时分别报告并另列容器目录的独占使用量。符号链接只统计链接本身。扫描超时或失败时省略对应数值，CLI 显示 unknown。
 
 #### OCI 根文件系统快照

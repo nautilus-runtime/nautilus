@@ -30,7 +30,8 @@ impl NautilusImageService {
     }
 
     pub async fn initialize(&self) -> crate::core::Result<()> {
-        self.image_manager.initialize().await
+        self.image_manager.initialize().await?;
+        self.image_manager.start_collector(&self._state_manager)
     }
 }
 
