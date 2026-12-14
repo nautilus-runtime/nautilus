@@ -109,7 +109,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("daemon", "assets", "cache"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--mode", choices=["acpi", "virtio-mem", "balloon", "old-agent", "pause", "device-rejection"], required=True)
+    parser.add_argument("--mode", choices=["acpi", "virtio-mem", "balloon", "old-agent", "pause", "device-rejection", "lease-handoff"], required=True)
     args = parser.parse_args()
     bridge = "ve" + uuid.uuid4().hex[:10]
     unit = "elastic-" + bridge
@@ -121,7 +121,7 @@ def main():
     cli = ["crictl", "--config=/dev/null", "--timeout=20s", "--runtime-endpoint", ep, "--image-endpoint", ep]
     assets = args.assets.resolve()
     vmm = assets / "cloud-hypervisor-static"
-    if args.mode not in ("old-agent", "pause", "device-rejection"):
+    if args.mode not in ("old-agent", "pause", "device-rejection", "lease-handoff"):
         wrapper = base / "test-vmm"
         wrapper.write_text(f"""#!/usr/bin/python3
 import os, sys
@@ -136,6 +136,28 @@ os.execv(argv[0],argv)
 """)
         wrapper.chmod(0o700)
         vmm = wrapper
+
+    service_args = []
+    if args.mode == "lease-handoff":
+        # Only this transient daemon sees the wrapper. Hold a duplicate of
+        # the operation FD beyond systemd-run exit, without holding its pipes.
+        wrapper = base / "systemd-run"
+        wrapper.write_text("""#!/usr/bin/python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+base = Path(__file__).parent
+if (base / "inject").exists() and any(arg.startswith("nautilus-vm-") for arg in sys.argv):
+    target = base / "state/vms/.operations"
+    fd, = [int(p.name) for p in Path("/proc/self/fd").iterdir() if p.resolve() == target]
+    holder = subprocess.Popen(["/bin/sleep", "5"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, pass_fds=(fd,))
+    (base / "holder").write_text(f"/proc/{holder.pid}/fd/{fd}")
+os.execv("/usr/bin/systemd-run", sys.argv)
+""")
+        wrapper.chmod(0o700)
+        service_args = ["--setenv", f"PATH={base}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
 
     def cri(*cmd):
         return run(*cli, *cmd)
@@ -163,7 +185,7 @@ virtiofsd = "{assets}/virtiofsd"
 """)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         run("systemd-run", "--unit", unit, "--collect", "-p", "Delegate=yes",
-            "-p", "KillMode=process", args.daemon.resolve(), "--config", cfg)
+            "-p", "KillMode=process", *service_args, args.daemon.resolve(), "--config", cfg)
         try:
             ready()
             cri("pull", IMAGE)
@@ -202,8 +224,15 @@ virtiofsd = "{assets}/virtiofsd"
                     time.sleep(.1)
                 ready()
             else:
+                if args.mode == "lease-handoff":
+                    (base / "inject").touch()
                 pid = cri("runp", "--runtime", "vm", p)
                 try:
+                    if args.mode == "lease-handoff":
+                        (base / "inject").unlink()
+                        holder = Path((base / "holder").read_text())
+                        assert holder.samefile(base / "state/vms/.operations")
+                        print("PASS VM ready while the inherited operation descriptor is still open")
                     if args.mode == "device-rejection":
                         for request in [dict(CDI_devices=[dict(name="nvidia.com/gpu=0")]),
                                         dict(devices=[dict(host_path="/dev/null", container_path="/dev/test",
@@ -223,7 +252,7 @@ virtiofsd = "{assets}/virtiofsd"
                         assert cri("exec", "--sync", cid, "sh", "-ec",
                                    "test ! -e /dev/nvidia0 && test ! -e /dev/test && echo isolated") == "isolated"
                         print("PASS VM rejects CDI and legacy devices, retry isolated")
-                    else:
+                    elif args.mode != "lease-handoff":
                         probe(args.mode, base, socket, cri, pid, cid)
                     assert identity(cri, pid, cid, token) == initial
                     run("systemctl", "restart", unit)
