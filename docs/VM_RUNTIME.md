@@ -118,6 +118,22 @@ guest 内核是运行中 Pod 限额的依据。宿主读回确认后持久化本
 
 [设备试验](../tests/vm_devices.py) 先经 CRI 创建隔离 Pod，再直接调用该测试 VMM 的控制接口并经 ExecSync 读取 guest。仅测试时临时改变 VMM 启动参数。实测 CPU、ACPI 与 virtio-mem 的应答均不足以确认双向生效。balloon 可收回和归还部分内存，但不会增加预留的物理容量。当前保留固定的启动容量，在 guest 中调整可回滚的总预算。若要扩大设备容量，还需验证 guest 驱动、在线与下线协议、宿主预留、内存压力和异常重启。见 [CRI 与设备实测](CRITEST_RESULTS.md#nt-22-验证)。
 
+### NT-23 VM GPU 归属与验收
+
+**当前行为**　VM 的 `CreateContainer` 拒绝 CDI 和普通宿主设备请求。原生 OCI 的 CDI 钩子和设备路径只在原生容器中生效。设备插件给容器分配的设备在 `CreateContainer` 中提交，此时 `RunPodSandbox` 已经创建 VM。仅凭 Pod 的资源数量不能确定分配到的 PCI 设备。
+
+[Linux 6.8 VFIO](https://docs.kernel.org/6.8/driver-api/vfio.html) 以 IOMMU 组作为设备隔离和所有权的最小单位。[Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/clh.go#L1085-L1150) 对 Cloud Hypervisor 区分冷插和热插 VFIO 设备。[Cloud Hypervisor v54.1](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v54.1/docs/vfio.md) 可使用宿主预先交给 VFIO 的设备。在 [Firecracker v1.18.0 API](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/swagger/firecracker.yaml) 中未找到对应的通用 VFIO 直通接口。
+
+**取舍**　保留显式拒绝。未来在独占节点先验证 Cloud Hypervisor 热插，要求宿主提前预留整个组。禁止 daemon 自动解绑业务设备、透传宿主钩子或仅凭 PCI 地址猜测归属。若设备不能可靠热插，需先有可在创建 Pod 前验证分配身份的调度契约，再评估冷插。当前没有开放这些接口。
+
+2026-12-15 在 pro6000 上运行 [vm_devices.py](../tests/vm_devices.py) 的 `--mode device-rejection`。节点 Linux 6.8.0-149-generic，Cloud Hypervisor v54.1，daemon 对应 `6ca41ad`。通过 CRI 在同一 VM 请求 `nvidia.com/gpu=0` 和映射到 `/dev/test` 的宿主设备，分别被拒绝，容器列表为空。随后无设备请求创建成功，ExecSync 证实两个路径均不可见。重启 daemon 后工作负载身份保持一致，停止和删除后清场通过。两台 6.8 测试节点均无 NVIDIA 设备和可用的 IOMMU 组。宿主使用 5.15，GPU 与音频功能同组且已有业务使用，未改变设备归属。
+
+实卡验收仍需满足以下条件。
+
+1. 在专用 6.8 节点用 kubelet 调度。按 sandbox attempt、容器 ID、设备 UUID 和完整组成员登记独占租约。并发请求同一组时只有一个成功，未分配的相邻 Pod 和容器无法访问设备。
+2. 核对实际 VMM 设备、guest 驱动和设备 UUID。在 guest 经 ExecSync 运行固定输入的 GPU 推理，核对结果与设备使用，排除 CPU 回退。
+3. 分别在接入中途、guest 初始化失败、daemon 强制重启时核对租约和真实设备身份。不能确认时保持隔离。重复停止和删除后验证设备复位、无残留并可重新分配。
+
 ### NT-24 同节点暂停与迁移评估
 
 在 [VM 设备试验](../tests/vm_devices.py) 的 `--mode pause` 路径中，经 CRI 创建 Pod 和工作负载，向该次启动独有的 Cloud Hypervisor v54.1 控制 socket 请求暂停、快照和恢复。暂停时 VMM 为 Paused，CRI 为 NOTREADY。即使快照调用失败，也会尝试恢复原 VMM。两轮恢复后核对 CRI Ready、运行中状态、容器启动时间、guest boot ID、init 进程启动时钟、可写层标记和 tmpfs 内容。再重启 daemon 核对 Pod 和容器身份，最后通过 CRI 停止并删除。

@@ -109,7 +109,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("daemon", "assets", "cache"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--mode", choices=["acpi", "virtio-mem", "balloon", "old-agent", "pause"], required=True)
+    parser.add_argument("--mode", choices=["acpi", "virtio-mem", "balloon", "old-agent", "pause", "device-rejection"], required=True)
     args = parser.parse_args()
     bridge = "ve" + uuid.uuid4().hex[:10]
     unit = "elastic-" + bridge
@@ -121,7 +121,7 @@ def main():
     cli = ["crictl", "--config=/dev/null", "--timeout=20s", "--runtime-endpoint", ep, "--image-endpoint", ep]
     assets = args.assets.resolve()
     vmm = assets / "cloud-hypervisor-static"
-    if args.mode not in ("old-agent", "pause"):
+    if args.mode not in ("old-agent", "pause", "device-rejection"):
         wrapper = base / "test-vmm"
         wrapper.write_text(f"""#!/usr/bin/python3
 import os, sys
@@ -204,12 +204,27 @@ virtiofsd = "{assets}/virtiofsd"
             else:
                 pid = cri("runp", "--runtime", "vm", p)
                 try:
+                    if args.mode == "device-rejection":
+                        for request in [dict(CDI_devices=[dict(name="nvidia.com/gpu=0")]),
+                                        dict(devices=[dict(host_path="/dev/null", container_path="/dev/test",
+                                                           permissions="rw")])]:
+                            c.write_text(json.dumps({**container, **request}))
+                            result = subprocess.run([*cli, "create", pid, c, p],
+                                                    text=True, capture_output=True, timeout=20)
+                            assert result.returncode and "VM guest does not support requested devices" in result.stderr, result
+                            assert not cri("ps", "-a", "-q")
+                        c.write_text(json.dumps(container))
                     cid = cri("create", pid, c, p)
                     cri("start", cid)
                     socket = base / "state/vms" / pid / "api.sock"
                     assert socket.is_socket(), socket
                     initial = identity(cri, pid, cid, token)
-                    probe(args.mode, base, socket, cri, pid, cid)
+                    if args.mode == "device-rejection":
+                        assert cri("exec", "--sync", cid, "sh", "-ec",
+                                   "test ! -e /dev/nvidia0 && test ! -e /dev/test && echo isolated") == "isolated"
+                        print("PASS VM rejects CDI and legacy devices, retry isolated")
+                    else:
+                        probe(args.mode, base, socket, cri, pid, cid)
                     assert identity(cri, pid, cid, token) == initial
                     run("systemctl", "restart", unit)
                     ready()
