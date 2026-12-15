@@ -114,6 +114,11 @@ CRI 验收使用 `vm_cri_workloads_test` 的双 Pod 场景。先在目标容器�
 
 ### NT-18 VM 冷启动与预热领取
 
+2026-12-15，在隔离的 x86_64 Linux `6.8.0-149-generic` 节点，以 `38439c2` 的 Release daemon、Cloud Hypervisor v54.1、Agent Sandbox v1.0.14 和 kubelet v1.37.2 复验单实例预热池。连续三轮各并发提交两个领取请求。每轮恰有一个拿到初始待命实例，两者的 Pod、容器和 guest boot ID 各自独立。两侧均从空的租户标记开始，保留各自写入。释放一个之后另一侧仍可执行且标记保持。每轮都恢复为一个待命实例，删除池后核对 VM、CRI、网络与挂载清场。
+
+三轮初始待命实例的首次 ExecSync 观察时间依次为 402.6、356.0、385.0 ms，第二个实例为 1626.0、1440.9、1564.8 ms。样本量为每组 3 个，观测顺序也会影响计时。NT-18 的正式验收仍依赖 NT-09。
+
+
 **选择**　高频、同模板且能接受常驻资源开销的任务可先在 Kubernetes 使用 [Agent Sandbox 预热池](https://agent-sandbox.sigs.k8s.io/docs/use-cases/examples/warmpool-quickstart/)。由控制器管理库存并分配尚未使用的 Pod，每次领取只服务一个租户，释放后删除。Nautilus 继续按 Pod attempt 持有 VM，不在 daemon 增设另一层池。低频任务优先冷启动。v1.0.14 在 claim 指定 [env 或 volumeClaimTemplates](https://github.com/kubernetes-sigs/agent-sandbox/blob/v1.0.14/extensions/api/v1beta1/sandboxclaim_types.go#L132-L149) 时要求冷启动。
 
 [Kata Containers 4.4.0 的 VM factory](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/factory/factory.go#L21-L32) 提供模板和缓存选项。[Firecracker v1.18.0 的快照恢复](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness) 需要另行处理克隆身份和连接。选择预创建完整 Pod 可保留 Nautilus 原有的启动 nonce、boot ID、网络和卷归属。代价是预留调度资源，且突发领取可能耗尽库存。
@@ -191,6 +196,9 @@ guest 内核是运行中 Pod 限额的依据。宿主读回确认后持久化本
 3. 分别在接入中途、guest 初始化失败、daemon 强制重启时核对租约和真实设备身份。不能确认时保持隔离。重复停止和删除后验证设备复位、无残留并可重新分配。
 
 ### NT-24 同节点暂停与迁移评估
+
+2026-12-15，在隔离的 x86_64 Linux `6.8.0-149-generic` 节点，以 `38439c2` 的 Release daemon 和 Cloud Hypervisor v54.1 复验调整 guest Pod 预算后的快照失败。暂停期间 CRI 报告 NOTREADY。将普通文件作为快照目标，VMM 返回 HTTP 500 并明确报告目标不是目录。恢复原 VMM 后，容器 init 的启动时钟、可写层标记、tmpfs 标记和调整后的资源预算保持。成功路径另跑一次，生成 384 MiB 内存快照。随后重启测试 daemon，验证原 Pod、容器、guest 身份和预算继续可用，并确认清场。结论限于同一 VMM 暂停与恢复。
+
 
 在 [VM 设备试验](../tests/vm_devices.py) 的 `--mode pause` 路径中，经 CRI 创建 Pod 和工作负载，向该次启动独有的 Cloud Hypervisor v54.1 控制 socket 请求暂停、快照和恢复。暂停时 VMM 为 Paused，CRI 为 NOTREADY。即使快照调用失败，也会尝试恢复原 VMM。两轮恢复后核对 CRI Ready、运行中状态、容器启动时间、guest boot ID、init 进程启动时钟、可写层标记和 tmpfs 内容。再重启 daemon 核对 Pod 和容器身份，最后通过 CRI 停止并删除。
 
