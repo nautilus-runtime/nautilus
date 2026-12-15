@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -14,6 +15,8 @@ import (
 
 const endpoint = "nt17-test.sock"
 
+var resource, device = "lab.example/accel", "fuse"
+
 type plugin struct {
 	api.UnimplementedDevicePluginServer
 }
@@ -23,7 +26,7 @@ func (plugin) GetDevicePluginOptions(context.Context, *api.Empty) (*api.DevicePl
 }
 
 func (plugin) ListAndWatch(_ *api.Empty, stream grpc.ServerStreamingServer[api.ListAndWatchResponse]) error {
-	if err := stream.Send(&api.ListAndWatchResponse{Devices: []*api.Device{{ID: "fuse", Health: api.Healthy}}}); err != nil {
+	if err := stream.Send(&api.ListAndWatchResponse{Devices: []*api.Device{{ID: device, Health: api.Healthy}}}); err != nil {
 		return err
 	}
 	<-stream.Context().Done()
@@ -31,14 +34,19 @@ func (plugin) ListAndWatch(_ *api.Empty, stream grpc.ServerStreamingServer[api.L
 }
 
 func (plugin) Allocate(_ context.Context, r *api.AllocateRequest) (*api.AllocateResponse, error) {
-	if len(r.ContainerRequests) != 1 || len(r.ContainerRequests[0].DevicesIds) != 1 || r.ContainerRequests[0].DevicesIds[0] != "fuse" {
+	if len(r.ContainerRequests) != 1 || len(r.ContainerRequests[0].DevicesIds) != 1 || r.ContainerRequests[0].DevicesIds[0] != device {
 		return nil, fmt.Errorf("unexpected allocation")
 	}
-	log.Print("allocated fuse")
-	return &api.AllocateResponse{ContainerResponses: []*api.ContainerAllocateResponse{{CdiDevices: []*api.CDIDevice{{Name: "lab.example/accel=fuse"}}}}}, nil
+	log.Printf("allocated %s", device)
+	return &api.AllocateResponse{ContainerResponses: []*api.ContainerAllocateResponse{{CdiDevices: []*api.CDIDevice{{Name: resource + "=" + device}}}}}, nil
 }
 
 func main() {
+	gpu := flag.Bool("gpu", false, "request nvidia.com/gpu=0 on a dedicated single-GPU worker")
+	flag.Parse()
+	if *gpu {
+		resource, device = "nvidia.com/gpu", "0"
+	}
 	listener, err := net.Listen("unix", api.DevicePluginPath+endpoint)
 	if err != nil {
 		log.Fatal(err)
@@ -52,7 +60,7 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err = api.NewRegistrationClient(conn).Register(ctx, &api.RegisterRequest{Version: api.Version, Endpoint: endpoint, ResourceName: "lab.example/accel"})
+	_, err = api.NewRegistrationClient(conn).Register(ctx, &api.RegisterRequest{Version: api.Version, Endpoint: endpoint, ResourceName: resource})
 	if err != nil {
 		log.Fatal(err)
 	}
