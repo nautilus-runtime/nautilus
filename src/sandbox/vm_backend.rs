@@ -71,7 +71,10 @@ impl VmBackend {
                 || s.share_pod_pid
                 || !s.add_capabilities.is_empty()
                 || !s.apparmor_profile.is_empty()
-                || !matches!(s.seccomp_profile_path.as_str(), "" | "unconfined")
+                || !matches!(
+                    s.seccomp_profile_path.as_str(),
+                    "" | "unconfined" | "runtime/default"
+                )
             {
                 return Err(unsupported("unsupported container namespace, privilege, path restriction or security profile"));
             }
@@ -229,6 +232,9 @@ impl VmBackend {
             "linux":{"namespaces":[{"type":"mount"},{"type":"pid"}],"resources":resources}
         });
         if let Some(security) = security {
+            if security.seccomp_profile_path == "runtime/default" {
+                spec_json["annotations"]["io.nautilus.seccomp"] = json!("runtime/default");
+            }
             if !security.masked_paths.is_empty() {
                 spec_json["linux"]["maskedPaths"] = json!(security.masked_paths);
             }

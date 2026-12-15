@@ -137,9 +137,7 @@ class Case:
             config["envs"].append({"key": key, "value": value})
         config_path = self.path / f"{name}.json"
         config_path.write_text(json.dumps(config))
-        return self.cri.call(
-            "create", self.pod, str(config_path), str(self.pod_path), check=not require_seccomp
-        )
+        return self.cri.call("create", self.pod, str(config_path), str(self.pod_path))
 
     def start(self):
         self.pod = self.cri.call("runp", "--runtime=vm", str(self.pod_path)).stdout.decode().strip()
@@ -296,20 +294,21 @@ def verify(cri, root):
         f"both groups' Redis siblings still live, CRI stdout SHA-256 {timeout_digest}"
     )
 
-    # The workloads exercise their runtime's existing policy. An explicit request must be rejected rather than dropped.
-    seccomp_probe = dict(success.fixture["containers"][-1], id="seccomp-probe")
-    requested = success.create(seccomp_probe, require_seccomp=True)
-    if requested.returncode == 0 or b"security profile" not in requested.stderr.lower():
-        raise RuntimeError(f"Expected explicit RuntimeDefault seccomp rejection: {requested.stderr!r}")
-    fields = success.exec("db", "grep", "-E", "^(Seccomp|Seccomp_filters|NoNewPrivs):", "/proc/1/status")
-    policy = dict(line.split(":", 1) for line in fields.decode().splitlines() if ":" in line)
-    if policy.get("NoNewPrivs", "").strip() != "1" or "Seccomp" not in policy:
+    probe = dict(success.fixture["containers"][-1], id="seccomp-probe",
+                 arguments=["/bin/sh", "-c", "exec sleep 60"])
+    cid = success.create(probe, require_seccomp=True).stdout.decode().strip()
+    success.members[probe["id"]] = cid
+    cri.call("start", cid)
+    fields = success.exec(probe["id"], "cat", "/proc/1/status")
+    policy = {}
+    for line in fields.decode().splitlines():
+        key, _, value = line.partition(":")
+        if key in {"NoNewPrivs", "Seccomp", "Seccomp_filters"}:
+            policy[key] = value.strip()
+    if (policy.get("NoNewPrivs") != "1" or policy.get("Seccomp") != "2"
+            or int(policy.get("Seccomp_filters", "0")) <= 0):
         raise RuntimeError(f"Missing guest security evidence: {policy}")
-    print(
-        "POLICY DIFFERENCE: Linux VM rejects explicit RuntimeDefault seccomp; "
-        f"guest Seccomp={policy['Seccomp'].strip()}, "
-        f"filters={policy.get('Seccomp_filters', 'unreported').strip()}, NoNewPrivs=1"
-    )
+    print(f"PASS Linux VM RuntimeDefault: Seccomp=2, filters={policy['Seccomp_filters']}, NoNewPrivs=1")
 
 
 def main():

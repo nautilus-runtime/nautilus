@@ -39,6 +39,14 @@
 
 在同一节点运行 [lease-handoff](../tests/vm_devices.py)，NT-22 二进制在 RunPodSandbox 返回同一报错，回滚后无挂载、VM 或网络记录残留。新版在两台节点均通过额外描述符仍打开时的启动验收，并核对容器身份、重启和资源清场。故障注入复现了可导致该报错的机制，首轮长稳没有记录当时持有描述符的进程。
 
+## 2026-12-15 Linux Pod VM RuntimeDefault 验证
+
+在 pro6000 的隔离 x86_64 Linux `6.8.0-149-generic` 节点使用 Cloud Hypervisor v54.1、virtiofsd 1.11.1、guest runc 1.5.3 和 crictl v1.37.0。候选 guest initramfs 使用 `0a15bfa` 的 agent 和既有 guest 内核配套模块。保留原有 profile 的字节。guest agent 的 13 项 Go 测试全部通过。
+
+通过 CRI 对照容器级 RuntimeDefault 和 Unconfined。RuntimeDefault 的 init、ExecSync 在 daemon 重启前后都报告 `Seccomp: 2` 及非零过滤器，Unconfined 报告 `Seccomp: 0`。Localhost 配置和向旧 guest 明确请求 RuntimeDefault 均返回错误。VM 临时资源全部回收。
+
+候选 `0a15bfa` 的 libcontainer 和外部 runc 均使用同一隔离 Unix socket 作为 runtime 和 image endpoint，分别运行完整未过滤的 `critest v1.37.0`。两个驱动均为 **137 通过、0 失败、5 跳过**，并通过原生 Pod、IPC 及 daemon 重启回归。后续更改仅涉及 Rust 格式、测试输出解析和文档。
+
 ## NT-22 验证
 
 2026-12-15，在隔离 Linux `6.8.0-149-generic` 节点，以 `38439c2` 的 Release daemon 和 Cloud Hypervisor v54.1 复验。启用 guest Pod 总预算后，经 CRI 从 1 CPU / 384 MiB 改为 500m / 192 MiB，重复提交，再改为 750m / 256 MiB。持久化预算与 guest 报告一致。超出启动容量的 CPU 请求返回 FailedPrecondition，原预算完整保留。结合快照失败、原 VMM 恢复及 daemon 重启复查仍为 750m / 256 MiB。旧 guest 明确拒绝启用 Pod 预算。两条路径都完成清场。正式验收依赖 NT-09。

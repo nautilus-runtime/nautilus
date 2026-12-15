@@ -45,6 +45,9 @@ kind: RuntimeClass
 metadata:
   name: nautilus-vm
 handler: vm
+overhead:
+  podFixed:
+    memory: 128Mi
 scheduling:
   nodeSelector:
     nautilus-vm: enabled
@@ -57,6 +60,9 @@ spec:
   runtimeClassName: nautilus-vm
   restartPolicy: Never
   automountServiceAccountToken: false
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - name: app
       image: registry.k8s.io/e2e-test-images/busybox:1.29-2
@@ -69,10 +75,11 @@ kubectl wait --for=condition=Ready pod/nautilus-vm-smoke --timeout=180s
 kubectl get pod nautilus-vm-smoke -o wide
 kubectl logs nautilus-vm-smoke
 kubectl exec nautilus-vm-smoke -- cat /proc/sys/kernel/random/boot_id
+kubectl exec nautilus-vm-smoke -- grep '^Seccomp' /proc/1/status
 kubectl delete pod nautilus-vm-smoke --wait
 ```
 
-日志和 exec 返回相同的 boot ID。另一个 VM Pod 有独立的 guest 和 Pod IP。示例删除后，可复用 RuntimeClass 和节点标签。
+日志和 exec 返回相同的 boot ID。`Seccomp` 应为 `2`，`Seccomp_filters` 应大于零。这一检查需要支持 seccomp 的 guest 内核和新版 workload initramfs。另一个 VM Pod 有独立的 guest 和 Pod IP。示例删除后，可复用 RuntimeClass 和节点标签。
 
 ## 在隔离节点复验
 
