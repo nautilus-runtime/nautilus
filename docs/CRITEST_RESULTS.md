@@ -776,6 +776,29 @@ python3 tests/kubelet_pod_resize_acceptance.py --node "$NODE" --socket "$SOCKET"
 
 Linux x86_64，Rust 1.90.0，串行 `cargo test --locked` 共 146 通过、0 失败、8 忽略。另行启用默认忽略的 `vm_resources_test`，确认 guest 启动时有 2 个在线 vCPU、VMM 配置 448 MiB RAM，计入开销的宿主 `cpu.max` 为 `160000 100000`、`memory.max` 为 512 MiB。本次未实现运行中的 VM 扩缩容。严格 Clippy 的 29 项诊断和 `cargo fmt --check` 涉及的 31 个文件与同工具链基线一致。
 
+## 2026-12-13 原生 OCI 长行日志（[#106](https://github.com/nautilus-runtime/nautilus/issues/106)）
+
+在 Tokyo ARM64 节点（Linux `6.8.0-1060-oracle`）用 `crictl v1.31.1` 验证运行中的 libcontainer 后端。容器并发写入 stdout 和 stderr，分别检查默认 `<id>-out/out.log` 和指定的 `app/0.log`。每路依次写入四条 JSON，长度不含 CRI 前缀和换行符。
+
+| 场景 | JSON 字节数 | 落盘验证 |
+| --- | ---: | --- |
+| 单次 printf | 4,096 | 完整 |
+| 第 900 字节后停 1 秒再续写 | 4,096 | 完整 |
+| 跨越 8 KiB 读取缓冲区 | 32,768 | 完整 |
+| 末尾无换行，等待 EOF | 4,096 | 完整 |
+
+两条路径共 16 条记录均为完整的 `F` 行，逐字节比较和 JSON 解析通过。在 Tokyo 另用 `crictl logs` 读取，每路含换行共 45,060 字节，与原始记录去除 CRI 前缀后的内容一致。
+
+在隔离 ARM64 Linux 节点（`6.8.0-117-generic`）从 `067322b` 构建独立 daemon，使用本地 BusyBox 镜像复跑，16 条记录也全部通过，测试结束后没有残留 Pod 或容器。pro6000（x86_64，Linux `5.15.0-208-generic`）使用同一提交的 CI 构建和 `crictl v1.37.0` 复测，16 条记录全部通过。三处均未复现报告中的截断。未能取得原始样本，#106 按未复现关闭，原因仍待确认。
+
+在 daemon 所在节点运行[验收脚本](../tests/native_log_lines_acceptance.py)，使用已拉取的 BusyBox 镜像。脚本只检查原始文件，并在结束时移除测试 Pod 及其容器。
+
+```bash
+sudo python3 tests/native_log_lines_acceptance.py \
+  --socket /run/nautilus/nautilus.sock \
+  --image registry.k8s.io/e2e-test-images/busybox:1.29-2
+```
+
 ## 2026-12-09 原生 OCI 可写层配额（#105）
 
 在隔离 ARM64 Linux `6.8.0-117-generic` 节点，通过 `crictl v1.37.0` 向测试 daemon 发起 CRI 请求。基线 `1b471bc` 的容器在同一验收中成功写入 10 MiB，超过配置文件里的 8 MiB。候选版在启用项目配额的 ext4 和 XFS 上验证了相同写入。
@@ -807,6 +830,12 @@ Linux 串行 Rust 测试 141 通过、0 失败、8 项忽略。严格 Clippy 的
 未过滤的 `critest v1.37.0` 对同一隔离 Unix socket 的 Runtime 和 Image 端点运行，**102 通过、5 失败、35 跳过**，耗时 581.671 秒。两个失败为节点基线已复现的 `rshared` 挂载传播和 capability 用例的 `NET_RAW` 错误。两个镜像用例拉取 `registry.k8s.io/pause:3.9` 时在上游重定向连接超时。另一个失败发生在 host-network 端口转发用例的 `AfterEach`，Pod 的 PID namespace holder 未退出。候选版与基线单独复跑该用例均通过。
 
 Linux 串行 Rust 测试 140 通过、0 失败、8 项默认忽略。严格 Clippy 与基线同为 89 项诊断，格式检查仍涉及基线的 31 个文件。
+
+## 2026-12-07 裸机 Pod VM CRI 定向验收
+
+在 pro6000 x86_64 裸机上使用 `f624216` 的 Linux CI 包，宿主和 guest 均为 Linux `5.15.0-204-generic`，Cloud Hypervisor `v54.1`、virtiofsd `1.15.0`、guest runc `1.5.3`、`crictl v1.37.0`。测试 daemon 使用独立网络命名空间、CRI socket、状态目录、CNI 网桥及 IPAM 目录。
+
+通过同一个 socket 的 ImageService 从隔离的 loopback registry 拉取 BusyBox OCI 测试镜像，再通过 RuntimeService 创建两个 `vm` 沙箱，各启动一个容器。两台 guest 的 boot ID 不同。同一容器的连续 ExecSync 保留文件写入，另一沙箱中无该文件。停止和删除后核对 CRI Pod 与容器、VM 状态、网络命名空间和 IPAM 租约均为零。本轮仅覆盖裸机 CRI 定向场景。[Linux CI 构建](https://github.com/nautilus-runtime/nautilus/actions/runs/47547487005)
 
 ## 2026-11-26 Pod VM OCI 镜像快照复用
 
