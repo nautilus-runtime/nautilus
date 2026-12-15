@@ -122,7 +122,7 @@ allowed_hooks = ["/usr/bin/nvidia-cdi-hook"]
 ```
 
 - 仅在信任管理员生成的规范和所有引用文件时启用。配置目录及可执行钩子的路径各级均须由 root 持有，不得经符号链接或允许组及其他用户写入。规范限 root 持有的普通文件，同样禁止组及其他用户写入。使用 `/run/cdi` 可避开 `/var/run` 的符号链接。钩子的参数、环境及挂载源来自受信任的规范，配置可执行文件等同授权该生成方调用它。不使用钩子时省略 `allowed_hooks`。
-- 使用 [CDI 0.7.0](https://github.com/cncf-tags/container-device-interface/blob/v0.7.0/SPEC.md) 的子集。每次请求重新读取 JSON、YAML，最多 256 个文件合计 8 MiB。支持环境变量、额外组、现存字符和块设备、bind 或 rbind 挂载与显式允许的 createContainer 钩子。钩子未设超时时使用 30 秒。每份规范的公共编辑只应用一次。其他版本、未知编辑、歧义名称、重复请求、设备号不符和目的地冲突会使请求失败。未申请设备的容器不读取规范。
+- 支持 [CDI 规范](https://github.com/cncf-tags/container-device-interface/blob/v0.7.0/SPEC.md#released-versions) 0.5.0、0.6.0、0.7.0 的子集。0.5.0 的设备类别名不能含点，只有 0.7.0 支持 `additionalGids`。不接受 annotations 和 Intel RDT。每次请求重新读取 JSON、YAML，最多 256 个文件合计 8 MiB。支持环境变量、额外组、现存字符和块设备、bind 或 rbind 挂载与显式允许的 createContainer 钩子。钩子未设超时时使用 30 秒。每份规范的公共编辑只应用一次。其他版本、未知编辑、歧义名称、重复请求、设备号不符和目的地冲突会使请求失败。未申请设备的容器不读取规范。
 - 原生 OCI 两种驱动均支持。不支持映射用户的 Pod、WASM、VM、与旧式设备请求混用或设备容器检查点。关闭 CDI 后新请求明确失败。更新规范影响后续创建，已准备的容器沿用原 OCI 配置。
 - `nautilusd --config FILE --doctor` 可离线检查规范、各候选设备及依赖。不会执行钩子、打开设备或挂载文件。出现 `cdi.specs` 时检查目录权限、重复名称、允许的钩子、驱动文件及设备号。通过预检后仍需在目标硬件验证实际工作负载。
 

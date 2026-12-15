@@ -131,7 +131,7 @@ disabled_syscalls = [
     "swapoff"
 ]
 
-# Optional native CDI 0.7.0. Use trusted root-owned paths without symlinks.
+# Optional native CDI 0.5.0, 0.6.0 or 0.7.0. Use trusted root-owned paths without symlinks.
 # [cdi]
 # spec_dirs = ["/run/cdi"]
 # allowed_hooks = ["/usr/bin/nvidia-cdi-hook"]

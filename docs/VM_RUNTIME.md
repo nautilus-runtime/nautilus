@@ -171,6 +171,8 @@ guest 内核是运行中 Pod 限额的依据。宿主读回确认后持久化本
 
 2026-12-15 在 pro6000 上运行 [vm_devices.py](../tests/vm_devices.py) 的 `--mode device-rejection`。节点 Linux 6.8.0-149-generic，Cloud Hypervisor v54.1，daemon 对应 `6ca41ad`。通过 CRI 在同一 VM 请求 `nvidia.com/gpu=0` 和映射到 `/dev/test` 的宿主设备，分别被拒绝，容器列表为空。随后无设备请求创建成功，ExecSync 证实两个路径均不可见。重启 daemon 后工作负载身份保持一致，停止和删除后清场通过。两台 6.8 测试节点均无 NVIDIA 设备和可用的 IOMMU 组。宿主使用 5.15，GPU 与音频功能同组且已有业务使用，未改变设备归属。
 
+2026-12-15 追加核实，[原生 CDI 实卡节点](CRITEST_RESULTS.md#nt-17-gb10-实卡验收)为 ARM64，Linux 7.0.0-1027-nvidia。唯一的 GB10 是启动显卡，桌面仍在使用。虽然其 IOMMU 组中只有该 GPU，但没有独占预留，未做解绑、复位或直通。NT-23 保持开放。
+
 实卡验收仍需满足以下条件。
 
 1. 在专用 6.8 节点用 kubelet 调度。按 sandbox attempt、容器 ID、设备 UUID 和完整组成员登记独占租约。并发请求同一组时只有一个成功，未分配的相邻 Pod 和容器无法访问设备。

@@ -4,6 +4,28 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## NT-17 GB10 实卡验收
+
+2026-12-15，运行时 `aceb514`，验收脚本 `6da04a4`。主线 `26209cc` 在 NVIDIA Container Toolkit 1.17.8 生成的 CDI 0.5.0 文件上报告 `cdi.specs`，隔离环境中仅在副本里改为 0.7.0 可通过。新版在未改动的文件上通过 doctor 和实际注入。0.5.0、0.6.0 仍拒绝附加组，所有版本保留路径及钩子校验。
+
+**pro6000 回归**　两台 x86_64 隔离 VM，Linux 6.8.0-149-generic。Linux 格式和严格 Clippy 通过，Rust 214 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，未过滤，两个端点用同一测试 socket。142 项状态与 NT-09 操作锁复验逐项相同，跳过 5 项可选基准。两个驱动的混合版本 CDI、错误回滚和 kubelet 测试插件调度均通过。
+
+| 驱动 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 默认 libcontainer | 137 | 0 | 5 |
+| 外部 runc v1.5.3 | 137 | 0 | 5 |
+
+**dspark-53 实卡专项**　ARM64，Linux 7.0.0-1027-nvidia，GB10，驱动 580.196.07，CUDA 13.0，crictl v1.37.0，k3s v1.37.2+k3s1，kubelet v1.37.2。使用 [Linux 包构建](https://github.com/nautilus-runtime/nautilus/actions/runs/49439906599) 的 ARM64 daemon，SHA-256 为 `55468a85994ef74e0cc33b63d6663bc793ce6f278b59947c6409e6ecb2ed9308`。临时 Docker 节点只分配 GPU 0，网络和 cgroup 私有，开启嵌套运行时需要的能力，外层放宽 seccomp 与 AppArmor。用空的本地 kmsg 和三项 sysctl 的临时副本隔离 kubelet，不验证宿主 OOM 上报或内核调优。原始 CDI 文件只读挂入，SHA-256 为 `c492cf9044a31ddd8e501083ed83ab946a33e3f6a0150d78202a0420cccb5b70`，仅允许 `/usr/bin/nvidia-cdi-hook`。
+
+[实卡用例](../tests/native_gpu.py) 用[离线镜像](../tests/fixtures/cuda/README.md)在真实 CUDA 设备上执行最近邻分类。前 1400 条作为参考集，其余 397 条逐条与 CPU 对照。未分配的同 Pod 容器看不到 GPU 或驱动工具，创建同设备号的节点后仍无法打开。未知设备名请求失败且无残留目录。[测试插件](../tests/fixtures/cdi-plugin/main.go)发布一个 `nvidia.com/gpu`，首个 Pod 占用时第二个因该资源不足无法调度，删除首个后第二个获得设备。
+
+| 驱动 | 直接 CRI、首个及再次分配的 Pod | 每次与 CPU 相同 | 每次分类正确 |
+|---|---|---:|---:|
+| 默认 libcontainer | 3 次通过 | 397 / 397 | 381 / 397 |
+| 外部 runc v1.3.6 | 3 次通过 | 397 / 397 | 381 / 397 |
+
+初次清场发现 kubelet 根目录自绑定仍在。测试脚本现在先验证下层挂载为空，再卸载本次新建的根挂载。两种驱动均从头复验通过，CRI、runc、Pod 挂载及临时服务已清场。移除临时节点后无 GPU 计算进程，宿主 CDI 文件摘要未变。实卡专项未覆盖 NVIDIA 生产插件、6.8 实卡或 VM 直通。
+
 ## NT-09 VM 操作锁复验
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，Cloud Hypervisor v54.1、virtiofsd 1.11.1 和旧版 guest41。被测代码 `0229f12`。Linux 格式与严格 Clippy 通过，串行测试 213 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41。运行时与镜像端点共用同一测试 socket。完整未过滤回归的 142 项状态与 NT-22 逐项相同，跳过的是 5 项可选基准。
@@ -86,7 +108,7 @@ Cloud Hypervisor v54.1，virtiofsd 1.11.1，guest 内核 5.15.0-208-generic。Go
 
 [kubelet 调度专项](../tests/kubelet_cdi_acceptance.py) 使用 k3s v1.37.2+k3s1 控制面、kubelet v1.37.2 和[测试设备插件](../tests/fixtures/cdi-plugin/main.go)。第一个 Pod 请求唯一资源并在容器内打开设备。第二个 Pod 等待调度且原因为该资源不足。释放后第二个 Pod 就绪。两台节点均通过。初次测试过早停止 kubelet，手动卸载遗留的测试投射卷。调整测试生命周期后重跑，验证无容器、命名空间、运行时记录、测试卷或 kubelet 挂载残留。
 
-另在 pro6000 宿主 5.15 内核只读运行 `--doctor`。NVIDIA Toolkit 1.20.0 生成的 /run/cdi/nvidia.yaml 在允许 nvidia-cdi-hook 后通过 CDI 子检查，禁止钩子时出现 `cdi.specs`。样例配置的 CNI 目录在两种情况下均未通过检查。未使用宿主 GPU。两台 6.8 节点没有 NVIDIA 设备，真实 GPU 调度与模型推理仍待验收。
+另在 pro6000 宿主 5.15 内核只读运行 `--doctor`。NVIDIA Toolkit 1.20.0 生成的 /run/cdi/nvidia.yaml 在允许 nvidia-cdi-hook 后通过 CDI 子检查，禁止钩子时出现 `cdi.specs`。样例配置的 CNI 目录在两种情况下均未通过检查。未使用宿主 GPU。两台 6.8 节点没有 NVIDIA 设备，本轮未测试真实 GPU，后续实测见 [GB10 验收](#nt-17-gb10-实卡验收)。
 
 ## NT-16 验证
 

@@ -1,4 +1,4 @@
-//! Opt-in CDI 0.7 edits for native OCI bundles. Only names come from CRI.
+//! Opt-in CDI 0.5–0.7 edits for native OCI bundles. Only names come from CRI.
 //! Resolve synchronously while preparing the bundle, never on restart.
 use crate::core::{config::CdiConfig, Error, Result};
 use serde::Deserialize;
@@ -29,7 +29,7 @@ struct Device {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct Edits {
     device_nodes: Vec<Node>,
-    additional_gids: Vec<u32>,
+    additional_gids: Option<Vec<u32>>,
     env: Vec<String>,
     mounts: Vec<Mount>,
     hooks: Vec<Hook>,
@@ -103,6 +103,28 @@ fn component(s: &str, extra: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
 }
 
+impl Spec {
+    fn valid(&self) -> bool {
+        // CDI 0.6 permits dots in class names. Additional GIDs require 0.7.
+        let class_chars = match self.cdi_version.as_str() {
+            "0.5.0" => "_-",
+            "0.6.0" | "0.7.0" => "._-",
+            _ => return false,
+        };
+        let compatible = |e: &Edits| self.cdi_version == "0.7.0" || e.additional_gids.is_none();
+        self.kind
+            .split_once('/')
+            .is_some_and(|(vendor, class)| component(vendor, ".-") && component(class, class_chars))
+            && compatible(&self.container_edits)
+            && !self.devices.is_empty()
+            && self.devices.iter().all(|d| {
+                component(&d.name, "._-:")
+                    && !d.container_edits.empty()
+                    && compatible(&d.container_edits)
+            })
+    }
+}
+
 fn read_specs(cfg: &CdiConfig) -> Result<Vec<Spec>> {
     let mut specs = vec![];
     let mut budget = 8 * 1024 * 1024u64;
@@ -130,16 +152,7 @@ fn read_specs(cfg: &CdiConfig) -> Result<Vec<Spec>> {
             } else {
                 serde_json::from_reader(file).map_err(|_| invalid("invalid JSON spec"))?
             };
-            if spec.cdi_version != "0.7.0"
-                || !spec.kind.split_once('/').is_some_and(|(vendor, class)| {
-                    component(vendor, ".-") && component(class, "._-")
-                })
-                || spec.devices.is_empty()
-                || spec
-                    .devices
-                    .iter()
-                    .any(|d| !component(&d.name, "._-:") || d.container_edits.empty())
-            {
+            if !spec.valid() {
                 return Err(invalid("invalid device spec or unsupported version"));
             }
             specs.push(spec);
@@ -251,7 +264,7 @@ impl Edits {
     fn empty(&self) -> bool {
         self.device_nodes.is_empty()
             && self.env.is_empty()
-            && self.additional_gids.is_empty()
+            && self.additional_gids.as_ref().is_none_or(Vec::is_empty)
             && self.mounts.is_empty()
             && self.hooks.is_empty()
     }
@@ -260,7 +273,7 @@ impl Edits {
         for node in &self.device_nodes {
             node.apply(spec)?;
         }
-        for gid in &self.additional_gids {
+        for gid in self.additional_gids.iter().flatten() {
             if *gid != 0 && !groups.contains(gid) {
                 groups.push(*gid);
             }
@@ -411,6 +424,32 @@ mod tests {
         assert_eq!(spec["process"]["env"], json!(["OTHER=1", "MODE=selected"]));
         assert!(resolve(&specs, &[names[0].clone(), names[0].clone()]).is_err());
         assert!(resolve(&specs, &["test.example/accel=absent".into()]).is_err());
+    }
+
+    #[test]
+    fn honor_cdi_version_boundaries() {
+        for (version, basic, dotted, groups) in [
+            ("0.4.0", false, false, false),
+            ("0.5.0", true, false, false),
+            ("0.6.0", true, true, false),
+            ("0.7.0", true, true, true),
+            ("0.8.0", false, false, false),
+        ] {
+            let mut data = json!({
+                "cdiVersion":version, "kind":"nvidia.com/gpu",
+                "devices":[{"name":"0","containerEdits":{"deviceNodes":[{"path":"/dev/nvidia0"}]}}]
+            });
+            let valid = |v: &Value| serde_json::from_value::<Spec>(v.clone()).unwrap().valid();
+            assert_eq!(valid(&data), basic);
+            data["kind"] = json!("test.example/gpu.accel");
+            assert_eq!(valid(&data), dotted);
+            data["kind"] = json!("test.example/gpu");
+            data["containerEdits"] = json!({"additionalGids":[55]});
+            assert_eq!(valid(&data), groups);
+            data["containerEdits"] = json!({});
+            data["devices"][0]["containerEdits"]["additionalGids"] = json!([55]);
+            assert_eq!(valid(&data), groups);
+        }
     }
 
     #[test]
