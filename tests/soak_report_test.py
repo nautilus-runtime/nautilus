@@ -1,5 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import json
+import subprocess
+import tempfile
 from pathlib import Path
 import sys
 import unittest
@@ -66,6 +69,99 @@ class DwellEvidence(unittest.TestCase):
             events[i][field] = value
             with self.subTest(index=i, field=field), self.assertRaises(ValueError):
                 self.check(events)
+
+
+class ReportEvidence(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.report = Path(tmp.name)
+        self.events = [dict(event="start", mode="soak", daemon="test", waves=162, elapsed_ms=0)]
+        self.add_wave(0)
+
+    def add_wave(self, i):
+        driver, level, restart = summary.schedule("soak")[i]
+        wave = dict(index=i, driver=driver, level=level)
+        stats = dict(available_mib=5000, free_mib=10000, threads=4, fds=12, daemon_pss_kib=1234)
+        start = i * 1600000
+        recovery = 2000 if restart else None
+        self.events.append(dict(event="begin", elapsed_ms=start + 100, restart=restart, **wave))
+        self.events.append(dict(event="live", elapsed_ms=start + 200, recovery_ms=recovery,
+                                ready_p95_ms=1, live=stats, **wave))
+        for t in range(400000, 1600001, 400000):
+            self.events.append(dict(event="heartbeat", index=i, elapsed_ms=start + t, live=stats))
+        timings = dict.fromkeys(summary.PHASES, 1)
+        self.events.append(dict(event="clean", elapsed_ms=start + 1600050, recovery_ms=recovery,
+                                p95_ms=timings, after=stats, **wave))
+        items = [dict(id=f"{i}-{j}", pod=f"pod-{i}-{j}", cid=f"ctr-{i}-{j}",
+                      boot=f"{i}-{j}" if driver == "vm" else "host", **timings) for j in range(level)]
+        (self.report / f"wave-{i:03d}.json").write_text(json.dumps(items))
+
+    def save(self):
+        (self.report / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in self.events))
+
+    def test_progress_excludes_live_wave_and_never_signals_success(self):
+        self.add_wave(1)
+        self.events.pop()
+        (self.report / "wave-001.json").unlink()
+        self.save()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            summary.summarize(self.report)
+        proc = subprocess.run([sys.executable, "-B", summary.__file__, "--progress", self.report],
+                              text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["waves_verified"], 1)
+        self.assertEqual(result["totals"], {"runc": 32, "vm": 0})
+        self.assertEqual(result["dwell"]["heartbeats"], 4)
+        self.assertIsNone(result["recovery_p95_ms"])
+
+    def test_incomplete_dwell_and_failed_runs_are_rejected(self):
+        self.events[-2]["elapsed_ms"] -= 1
+        self.save()
+        with self.assertRaisesRegex(ValueError, "final dwell"):
+            summary.summarize(self.report, progress=True)
+        self.events[-2]["elapsed_ms"] += 1
+        for kind in ("failed", "complete"):
+            self.events.append(dict(event=kind, elapsed_ms=1600100))
+            self.save()
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                summary.summarize(self.report, progress=True)
+            self.events.pop()
+
+    def test_invalid_member_below_p95_is_rejected(self):
+        self.save()
+        file = self.report / "wave-000.json"
+        items = json.loads(file.read_text())
+        for change in (dict(ready=-1), dict(create=float("nan")), dict(errors={"remove": "failed"})):
+            file.write_text(json.dumps([{**items[0], **change}, *items[1:]]))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "invalid sample"):
+                summary.summarize(self.report, progress=True)
+
+    def test_all_waves_still_require_completion(self):
+        for i in range(1, 162):
+            self.add_wave(i)
+        self.save()
+        self.assertEqual(summary.summarize(self.report, progress=True)["status"], "incomplete")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            summary.summarize(self.report)
+        self.events.append(dict(event="complete", counts={"runc": 10080, "vm": 1008},
+                                restarts=100, elapsed_ms=259200100))
+        self.save()
+        self.assertEqual(summary.summarize(self.report)["waves_verified"], 162)
+        self.assertEqual(summary.summarize(self.report, progress=True)["status"], "complete")
+
+    def test_recycled_vm_boot_across_waves(self):
+        for i in range(1, 5):
+            self.add_wave(i)
+        self.save()
+        file = self.report / "wave-004.json"
+        items = json.loads(file.read_text())
+        items[0]["boot"] = "3-0"
+        file.write_text(json.dumps(items))
+        with self.assertRaisesRegex(ValueError, "boot"):
+            summary.summarize(self.report, progress=True)
 
 
 if __name__ == "__main__":

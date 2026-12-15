@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Verify that a finished Nautilus capacity or soak run has complete evidence."""
+"""Verify a Nautilus report once, without following the live event stream."""
+import argparse
 import json
-import sys
+import math
 from pathlib import Path
 
 from soak_cri_node import DURATION, PHASES, p95, schedule
 
 
-def check_dwell(events, plan):
+def check_dwell(events, plan, *, scheduled=None):
     """Check the identity probes for each wave, including its final boundary."""
+    if any(not math.isfinite(e["elapsed_ms"]) or e["elapsed_ms"] < 0 for e in events):
+        raise ValueError("invalid event clock")
     if any(b["elapsed_ms"] < a["elapsed_ms"] for a, b in zip(events, events[1:])):
         raise ValueError("non-monotonic event clock")
     pos = 1
@@ -16,6 +19,8 @@ def check_dwell(events, plan):
     for i, (driver, level, restart) in enumerate(plan):
         def take(kind):
             nonlocal pos
+            if pos >= len(events):
+                raise ValueError(f"missing {kind} for wave {i}")
             event = events[pos]
             if event["event"] != kind or event.get("index") != i:
                 raise ValueError(f"expected {kind} for wave {i}")
@@ -26,11 +31,11 @@ def check_dwell(events, plan):
         if begin["restart"] != restart:
             raise ValueError(f"restart plan mismatch at {i}")
         previous = live
-        while events[pos]["event"] == "heartbeat":
+        while pos < len(events) and events[pos]["event"] == "heartbeat":
             beat = take("heartbeat")
             intervals.append(beat["elapsed_ms"] - previous["elapsed_ms"])
             previous = beat
-        boundary = DURATION * 1000 * (i + 1) / len(plan)
+        boundary = DURATION * 1000 * (i + 1) / (scheduled or len(plan))
         if previous is live or previous["elapsed_ms"] < boundary:
             raise ValueError(f"missing final dwell check at {i}")
         clean = take("clean")
@@ -39,15 +44,21 @@ def check_dwell(events, plan):
         if live["recovery_ms"] != clean["recovery_ms"] or live["ready_p95_ms"] != clean["p95_ms"]["ready"]:
             raise ValueError(f"inconsistent live evidence at {i}")
     # Up to 300 seconds of sleep plus the 120-second CRI command timeout.
-    if pos != len(events) - 1 or max(intervals) > 420000:
+    end = len(events) - 1 if events[-1]["event"] == "complete" else len(events)
+    if pos != end or max(intervals) > 420000:
         raise ValueError("unexpected events or gap in dwell evidence")
     return dict(heartbeats=len(intervals), max_interval_ms=round(max(intervals), 3))
 
 
-def summarize(report):
+def summarize(report, *, progress=False):
     events = [json.loads(row) for row in (report / "events.jsonl").read_text().splitlines()]
+    if not events or events[0]["event"] != "start":
+        raise ValueError("missing run start")
     start, finish = events[0], events[-1]
-    if start["event"] != "start" or finish["event"] != "complete":
+    complete = finish["event"] == "complete"
+    if any(e["event"] in ("failed", "complete", "start") for e in events[1:-1]) or finish["event"] == "failed":
+        raise ValueError("failed or concatenated run")
+    if not complete and (not progress or start["mode"] != "soak"):
         raise ValueError("incomplete run")
     if start["mode"] not in ("smoke", "capacity", "soak"):
         raise ValueError("unknown test mode")
@@ -55,8 +66,13 @@ def summarize(report):
     if len(plan) != start["waves"]:
         raise ValueError("unexpected scheduled wave count")
     clean = [e for e in events if e["event"] == "clean"]
-    if len(clean) != len(plan) or any(e["event"] == "failed" for e in events):
-        raise ValueError("failed or missing wave")
+    if not clean or len(clean) > len(plan) or (complete and len(clean) != len(plan)):
+        raise ValueError("unexpected number of clean waves")
+    if not complete:
+        # Wave files are closed before clean is logged. Ignore an in-flight
+        # wave, but keep the original 162-wave clock for the prefix.
+        events = events[:events.index(clean[-1]) + 1]
+        plan = plan[:len(clean)]
     totals = {"runc": 0, "vm": 0}
     seen = set()
     restarts = []
@@ -68,14 +84,17 @@ def summarize(report):
         if crash != (wave["recovery_ms"] is not None):
             raise ValueError(f"unexpected restart count at {i}")
         if crash:
+            if not math.isfinite(wave["recovery_ms"]) or wave["recovery_ms"] < 0:
+                raise ValueError(f"invalid recovery time at {i}")
             restarts.append(wave["recovery_ms"])
         items = json.loads((report / f"wave-{i:03d}.json").read_text())
         if len(items) != n or any(not row["boot"] for row in items):
             raise ValueError(f"missing samples at {i}")
-        if driver == "vm" and len({row["boot"] for row in items}) != n:
-            raise ValueError(f"duplicate guest boot identity at {i}")
+        identities = ("id", "pod", "cid", "boot") if driver == "vm" else ("id", "pod", "cid")
         for row in items:
-            for key in ("id", "pod", "cid"):
+            if row.get("errors") or any(not math.isfinite(row[p]) or row[p] < 0 for p in PHASES):
+                raise ValueError(f"invalid sample at {i}")
+            for key in identities:
                 if not row[key] or (key, row[key]) in seen:
                     raise ValueError(f"missing or recycled {key} at {i}")
                 seen.add((key, row[key]))
@@ -84,15 +103,19 @@ def summarize(report):
             raise ValueError(f"timing summary mismatch at {i}")
         totals[driver] += n
         delays.setdefault((driver, n), []).extend(row["ready"] for row in items)
-    if totals != finish["counts"] or len(restarts) != finish["restarts"]:
+    if complete and (totals != finish["counts"] or len(restarts) != finish["restarts"]):
         raise ValueError("totals do not match raw samples")
-    if start["mode"] == "soak" and (finish["elapsed_ms"] < DURATION * 1000 or
-                                    len(restarts) != 100 or totals != {"runc": 10080, "vm": 1008}):
-        raise ValueError("soak duration or coverage incomplete")
-    dwell = check_dwell(events, plan) if start["mode"] == "soak" else None
+    dwell = None
+    if start["mode"] == "soak":
+        dwell = check_dwell(events, plan, scheduled=start["waves"])
+        if complete and (finish["elapsed_ms"] < DURATION * 1000 or len(restarts) != 100 or
+                         totals != {"runc": 10080, "vm": 1008}):
+            raise ValueError("soak duration or coverage incomplete")
     resources = [e[key] for e in events for key in ("live", "after") if key in e]
-    return dict(dwell=dwell, mode=start["mode"], daemon=start["daemon"], duration_ms=finish["elapsed_ms"],
-                totals=totals, restarts=len(restarts), recovery_p95_ms=p95(restarts),
+    return dict(status="complete" if complete else "incomplete",
+                waves_verified=len(clean), waves_planned=start["waves"],
+                dwell=dwell, mode=start["mode"], daemon=start["daemon"], duration_ms=events[-1]["elapsed_ms"],
+                totals=totals, restarts=len(restarts), recovery_p95_ms=p95(restarts) if restarts else None,
                 ready_p95_ms={f"{d}-{n}": p95(times) for (d, n), times in delays.items()},
                 min_available_mib=min(e["available_mib"] for e in resources),
                 min_free_mib=min(e["free_mib"] for e in resources),
@@ -102,4 +125,12 @@ def summarize(report):
 
 
 if __name__ == "__main__":
-    print(json.dumps(summarize(Path(sys.argv[1])), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--progress", action="store_true",
+                        help="verify cleaned soak waves only if incomplete (exit 2)")
+    args = parser.parse_args()
+    result = summarize(args.report, progress=args.progress)
+    print(json.dumps(result, indent=2))
+    if result["status"] != "complete":
+        raise SystemExit(2)

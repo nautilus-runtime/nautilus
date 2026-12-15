@@ -132,6 +132,8 @@ pro6000 上两台 4 vCPU、6 GiB 的隔离节点，Linux 6.8.0-149-generic，嵌
 
 计时包括 kubectl 子进程和每隔 100 ms 的轮询，首次执行另含查找 Pod、crictl 和 guest 文件检查。冷启动阶段从 daemon 成功操作累计耗时取差。RunPodSandbox 为 1013.94 / 1156.17 ms，其中 VM launch 为 925.23 / 1029.72 ms，CNI ADD 为 20.31 / 36.43 ms。CreateContainer 为 93.45 / 107.75 ms，StartContainer 为 8.39 / 11.27 ms。子阶段有嵌套，各分位数不能相加。预热会并行补货，不能把此时的后台启动计入当前领取。
 
+在相同节点和轮次内逐对比较，24 对预热领取的首次 ExecSync 均早于冷启动，每对节省 998.7 至 1510.4 ms，中位数 1154.3 ms。只有 14 对预热领取的释放更快，不能推断预热会稳定缩短回收时间。
+
 热领取均命中领取前唯一的待命 sandbox，释放后补充新实例。冷领取始终使用新 sandbox，原待命实例不变。48 个 claim UID、sandbox ID 和 boot ID 各自唯一。ExecSync 先检查不存在上一租户标记，再写入并读回本次 UID。结束时核对 CRI、VM 服务、网络记录、挂载和命名空间清场。
 
 空闲 35 秒，两台节点单个待命 VM 的 VMM 与 virtiofsd 主进程合计 PSS 终值分别为 130359 和 130401 KiB，两服务平均占 11.4 和 12.64 毫核。该数值不含控制面和 kubelet，也不等同于调度预留。此轮仅测串行领取且有库存的情况。大镜像、并发耗尽、租户自定义卷和长时间闲置需要按实际负载复测。
@@ -160,6 +162,15 @@ guest 内核是运行中 Pod 限额的依据。宿主读回确认后持久化本
 [Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/clh.go#L1238-L1315) 的 Cloud Hypervisor 实现将内存请求按块对齐并调用 VMM 的 resize API。[Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/firecracker/swagger/firecracker.yaml#L679-L731) 提供单独的内存热插拔设备接口。[Cloud Hypervisor v54.1](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v54.1/docs/hotplug.md) 需在启动时指定 hotplug 空间，guest 还需使 CPU 和内存上线。ACPI 缩容要等下一次启动。
 
 [设备试验](../tests/vm_devices.py) 先经 CRI 创建隔离 Pod，再直接调用该测试 VMM 的控制接口并经 ExecSync 读取 guest。仅测试时临时改变 VMM 启动参数。实测 CPU、ACPI 与 virtio-mem 的应答均不足以确认双向生效。balloon 可收回和归还部分内存，但不会增加预留的物理容量。当前保留固定的启动容量，在 guest 中调整可回滚的总预算。若要扩大设备容量，还需验证 guest 驱动、在线与下线协议、宿主预留、内存压力和异常重启。见 [CRI 与设备实测](CRITEST_RESULTS.md#nt-22-验证)。
+
+### 主线跨版本复验
+
+2026-12-15 在 pro6000 另一台隔离的 Linux 6.8.0-149-generic 节点对照主线 `fe74598`。daemon SHA-256 为 `9dbe7167bc14f544c75160433f3cbbe074dafc028ff5e5173b2c6eefc1aa9fa4`。Cloud Hypervisor v54.1、virtiofsd 1.11.1 和 crictl v1.37.0。使用与[长稳](SOAK.md)相同的旧 guest 和 [NT-22 新 guest](CRITEST_RESULTS.md#nt-22-验证)分别运行[双 Pod CRI 用例](../tests/vm_cri_workloads_test.rs)。
+
+- 两个 guest 均通过容器限额调整、回滚、同 Pod 其他容器不受影响、SPDY、端口转发和 daemon 重启接管。仅新 guest 启用 `NAUTILUS_TEST_POD_LIMITS=1`，通过 Pod 总预算调整、失败回滚与重启恢复。旧 guest 拒绝启用总预算并清场。
+- 使用新 guest 运行 [vm_devices.py](../tests/vm_devices.py) 的 `lease-handoff` 和 `pause` 模式。继承的操作描述符仍打开时 VM 可以就绪。暂停时 CRI 为 NOTREADY，暂停用时 5.1 ms，读取状态和生成快照 63.2 ms，恢复至首次 ExecSync 成功 49.9 ms。工作负载身份、内存标记、重启接管和清场均通过。此次为原地恢复的单次复验，未从文件重建 VM。
+
+上述短测覆盖新旧 guest 与操作锁修复的组合。NT-22 和 NT-24 的长稳依赖保持开放。
 
 ### NT-23 VM GPU 归属与验收
 

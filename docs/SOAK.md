@@ -17,6 +17,18 @@ python3 scripts/soak_cri_node.py --base "$BASE" --daemon "$DAEMON" \
 python3 scripts/summarize_soak.py "$RESULTS"
 ```
 
+### 一次性核对进度
+
+运行 `python3 scripts/summarize_soak.py --progress "$RESULTS"`，只读一次事件文件，不轮询。仅对长稳模式支持中途核对。首波清场后可用，截止到最后一个 `clean` 事件。使用完整计划计算每波时间边界，复核已清场成员的原始数据。正在执行的波次不计入生命周期、重启次数、耗时或资源统计。输出反映证据完整度，不能据此判断后台进程是否仍在运行。
+
+| 情况 | 结果 | 退出码 |
+|---|---|---:|
+| 已有完整波次，尚无结束事件 | `status=incomplete`，即使最后一波已清场也不能验收 | 2 |
+| 运行失败、证据无效或没有可核对的波次 | 拒绝生成报告 | 1 |
+| 有结束事件且通过完整校验 | `status=complete`，仍需审查资源趋势和性能变化 | 0 |
+
+省略 `--progress` 时只接受完整结果。所有模式都会拒绝含有成员错误、负耗时或非有限耗时的报告，并核对 VM 各波间 boot ID 不重复。用 `python3 -B tests/soak_report_test.py` 测试汇总逻辑，合成时间线只用于测试解析器。
+
 ## 判定方式
 
 - 每波按指定并发创建 Pod、创建和启动容器、同步 Exec 读取初始进程写入的唯一标记及 boot ID。所有成员必须同时存活，同一波的 VM boot ID 必须互不相同。耗时从调用 crictl 到返回，包含客户端启动和本地排队。表中 P95 使用最近秩，ready 从第一次 RunPodSandbox 计至首次 Exec 成功。
@@ -111,3 +123,9 @@ python3 scripts/density.py --base "$BASE" --daemon "$DAEMON" \
 北京时间 2026-12-15 02:22:24 用 `0229f12` 的 release daemon 和 `bf62bcb` 的测试驱动从零开始，共 162 波。最早在 2026-12-18 02:22:24 后完成最后清场。未结束前 NT-09 保持开放。
 
 长稳结论需独立核对 10080 个 OCI、1008 个 VM、100 次重启、每波清场、资源趋势及 P95。
+
+#### 前 8 小时的阶段证据
+
+2026-12-15，归档 `2b9f51c5bb414c4d90d50aade5a0250e` 的事件和前 18 波样本。归档事件文件 SHA-256 为 `171ac22e1d8a0e53452e17d70963e7af2cea9aa33fde2aaa0cac1c2ce2b19bd8`。使用 `--progress` 回放得到 `incomplete` 和退出码 2。18 / 162 波共 1120 个 OCI、112 个 VM、11 次强制重启。108 次驻留复验的最大间隔为 300.961 秒，重启恢复 P95 为 2690.64 ms。清场后 daemon 文件描述符为 12 至 13 个。全程采样可用内存最低 6657 MiB。默认汇总拒绝该归档，首轮失败记录在两种模式下都不可验收。
+
+该归档使用旧版 guest。新版 Pod 总预算与暂停恢复另见[主线复验](VM_RUNTIME.md#主线跨版本复验)，不计入本轮长稳。
