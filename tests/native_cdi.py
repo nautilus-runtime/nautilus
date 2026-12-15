@@ -35,7 +35,7 @@ def fixture(base):
             env=["LAB_MODE=assigned"], deviceNodes=[dict(
                 hostPath="/dev/fuse", path="/dev/assigned", permissions="rw", major=10, minor=229)]))])
     (specs / "accel.json").write_text(json.dumps(spec))
-    (specs / "other.yaml").write_text("""cdiVersion: 0.7.0
+    (specs / "other.yaml").write_text("""cdiVersion: 0.5.0
 kind: lab.example/control
 devices:
   - name: loop
@@ -85,6 +85,7 @@ def verify(base, cli, unit, specs, spec):
         create([name], "CDI")
         path.chmod(0o644)
         for bad in [text.replace("/dev/fuse", "/dev/absent"), text.replace("229", "228"),
+                    text.replace("0.7.0", "0.5.0"), text.replace("0.7.0", "0.6.0"),
                     text.replace(str(base / "hook"), "/bin/false"), "{"]:
             path.write_text(bad)
             create([name], "CDI")
