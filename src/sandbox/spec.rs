@@ -38,7 +38,7 @@ pub fn resolve_seccomp_path(requested: &str, profile_root: &str) -> Option<Strin
 /// Embedded `runtime/default` profile: a compact SCMP_ACT_ERRNO allowlist
 /// covering the syscalls real workloads (busybox/nginx/redis) need on
 /// x86_64 and aarch64. Deliberately conservative but not exhaustive.
-pub const DEFAULT_SECCOMP_PROFILE: &str = include_str!("default_seccomp.json");
+pub const DEFAULT_SECCOMP_PROFILE: &str = include_str!("../../guest/agent/default_seccomp.json");
 
 /// Apply CRI security context + daemon defaults onto an OCI spec object.
 ///

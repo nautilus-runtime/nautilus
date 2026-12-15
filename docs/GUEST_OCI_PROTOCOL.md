@@ -80,6 +80,7 @@ exec 和 attach 的 `stream` 带有可选布尔值 `stdin`、`stdout`、`stderr`
 
 - `ociVersion` 支持 1.0.2、1.1.0、1.2.0。`root.path` 必须是 `rootfs`，接受 `root.readonly`。配置不超过 256 KiB。
 - `process` 接受 `args`、`env`、规范的绝对 `cwd`、数字 `user.uid/gid/additionalGids`。`terminal=true` 分配真实 PTY，要求 `noNewPrivileges=true`，能力集仅接受空集合。exec 复用该进程的环境、安全设置、用户和目录。guest 拒绝未实现的配置字段。
+- `io.nautilus.seccomp=runtime/default` 选择 agent 内置的 OCI seccomp profile。agent 将 profile 写入私有 bundle，由 guest runc 安装过滤器。旧版 agent 会拒绝该标记。省略标记时沿用现有的未过滤行为。
 - `linux.namespaces` 必须包含 `mount` 和 `pid`。每种类型最多一次，只接受 `{"type":"…"}`。默认共享 Pod guest 的 network、IPC、UTS；增加 `ipc` 或 `uts` 可请求容器私有的对应 namespace。Pod IPC 共享 `/dev/shm`，私有 IPC 使用单独的 tmpfs。`linux.resources` 支持 `cpu.{shares,quota,period}` 与 `memory.limit`，由 runc 写入该容器自己的 cgroup。
 - agent 提供 proc、私有 dev tmpfs、shm 和 mqueue，屏蔽敏感 proc 节点并将内核参数只读挂载，设备访问使用拒绝优先的规则。guest 中配置了 DNS 时，容器默认使用 guest 的只读 `/etc/resolv.conf`。
 - `mounts[]` 只接受 `{"type":"bind","source":"volumes/<UUID>","destination":"/absolute/path","options":["bind","ro"]}` 或将最后一项替换成 `rw`。来源是宿主为本容器在该 Pod 的只读卷目录中创建的不透明标识。agent 拒绝选择器中的符号链接和特殊文件，保留获授权文件的 UID/GID 与硬链接语义。目标必须处于容器 rootfs 内。挂载附加 nosuid/nodev/noexec。guest 拒绝覆盖根目录、/dev、/sys 或 /proc 的请求。宿主需在接受 CRI mount 前确认数据来源、读写和传播语义能够兑现。

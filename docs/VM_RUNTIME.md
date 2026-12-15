@@ -31,6 +31,12 @@ VM 探针有独立的沙箱记录。收到 SIGTERM 或 SIGINT 后，daemon 取�
 
 [中断回归](../tests/vm_probe_shutdown.py) 在测试节点延迟 CNI ADD，经 CRI Version 确认 daemon 已服务，停止 daemon，检查重启前网络命名空间为空。重启后通过 CRI Status 再次确认 vm handler 就绪，检查沙箱和容器清场。
 
+## Guest seccomp
+
+Kata Containers 4.4.0 通过 guest agent 将容器的 seccomp profile 应用在 guest 内。Firecracker v1.18.0 的 seccomp 则约束宿主上的 VMM 线程。Nautilus 将 CRI 的 `RuntimeDefault` 映射为 guest bundle 的 profile 选择标记，guest agent 使用与原生 OCI 共用的内置 profile，由 guest runc 应用。节点需更新 workload initramfs。旧 agent 收到该标记会拒绝创建，`Localhost` profile 目前也会被 VM 后端拒绝。[Kata guest seccomp](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime-rs/config/configuration-clh-runtime-rs.toml.in) · [Firecracker seccomp](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/seccomp.md)
+
+验收用例经真实 kubelet 将带 `seccompProfile.type: RuntimeDefault` 的 Pod 路由到 `vm` handler。检查 guest 内 init 和 `kubectl exec` 进程的 `Seccomp: 2` 和正数 `Seccomp_filters`，并在 daemon 接管后复查。[kubelet 验收脚本](../tests/kubelet_vm_acceptance.py)
+
 ## 创建、恢复与删除
 
 1. `RunPodSandbox` 先解析 handler、策略和所请求的 namespace、资源、网络配置。以原子方式登记 Pending attempt，再分配该 attempt 的资源。拒绝无法满足的请求，禁止回退到宿主容器执行。

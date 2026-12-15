@@ -144,6 +144,13 @@ def main():
         assert exec_in("beta", "client", "wget", "-qO-", "-T", "5",
                        "http://" + facts[0][0] + ":8080/host.txt") == "host-visible"
         assert exec_in("alpha", "web", "cat", "/settings/mode") == projected
+        for path in ("/proc/1/status", "/proc/self/status"):
+            fields = dict(re.findall(
+                r"^(Seccomp|Seccomp_filters):\s*(\d+)$",
+                exec_in("beta", "client", "cat", path),
+                re.MULTILINE,
+            ))
+            assert fields.get("Seccomp") == "2" and int(fields.get("Seccomp_filters", "0")) > 0, fields
         assert subprocess.run([*k, "exec", "beta", "-c", "client", "--", "sh", "-c", "exit 35"]).returncode == 35
         attached_init(k)
         forwarded_http(k)
@@ -185,7 +192,8 @@ def main():
             web = workload("web", "echo web-ready; exec httpd -f -p 8080 -h /public", args.image,
                            volumeMounts=[dict(name="host", mountPath="/public"),
                                          dict(name="settings", mountPath="/settings", readOnly=True)])
-            client = workload("client", "echo client-ready; exec sleep 3600", args.image)
+            client = workload("client", "echo client-ready; exec sleep 3600", args.image,
+                              securityContext={"seccompProfile": {"type": "RuntimeDefault"}})
             client["resources"]["limits"] = {"cpu": "1", "memory": "384Mi"}
             apply(pod("alpha", [console, web], [dict(name="host", hostPath=dict(path=volume, type="Directory")),
                                                  dict(name="settings", configMap={"name": "settings"})]))

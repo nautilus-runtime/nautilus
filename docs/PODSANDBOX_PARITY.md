@@ -29,7 +29,7 @@
 | 容器安全 | `NoNewPrivs=1`，`Seccomp=2`，一个过滤器 | `NoNewPrivs=1`，`Seccomp=0`，零过滤器。显式申请 `RuntimeDefault` 的容器在 `CreateContainer` 被拒绝 |
 | 回收 | 两次调用结束后私有 session 状态均已释放 | CRI Pod 和容器、VM 状态、网络命名空间及 IPAM 租约均已清空 |
 
-正常产物 SHA-256 为 `26df097f3a92b719e2bf4faaf6043d987de5a29612bbb744b6432723b3d07e90`，超时产物为 `1e761275cad46139e5f2e02fe2cddf88b55a5639a06c1b0be7506383222e48bb`。工作负载和产物已对照通过。Linux VM 的 seccomp 仍是策略差异，要求 `RuntimeDefault` 的工作负载会在创建阶段返回错误。[Linux VM profile 校验](../src/sandbox/vm_backend.rs) · [CRI 回归基线](CRITEST_RESULTS.md)
+正常产物 SHA-256 为 `26df097f3a92b719e2bf4faaf6043d987de5a29612bbb744b6432723b3d07e90`，超时产物为 `1e761275cad46139e5f2e02fe2cddf88b55a5639a06c1b0be7506383222e48bb`。工作负载和产物已对照通过。表格记录 M3 当时的行为。当前 Linux 复验脚本包含显式 `RuntimeDefault` 过滤器检查，需使用新版 workload initramfs。[Guest seccomp](VM_RUNTIME.md#guest-seccomp) · [CRI 回归基线](CRITEST_RESULTS.md)
 
 ## 复验
 

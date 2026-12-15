@@ -1,6 +1,7 @@
 package main
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,9 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+//go:embed default_seccomp.json
+var defaultSeccomp []byte
 
 type user struct {
 	UID    uint32   `json:"uid"`
@@ -175,8 +179,11 @@ func prepare(id, private string) (process, error) {
 		return s.Process, errors.New("unsupported OCI process, root, or version")
 	}
 	for k, v := range s.Annotations {
+		if k == "io.nautilus.seccomp" && v == "runtime/default" {
+			continue
+		}
 		if (k != "io.nautilus.stdin" && k != "io.nautilus.stdinOnce") || (v != "true" && v != "false") {
-			return s.Process, errors.New("invalid guest stdin annotation")
+			return s.Process, errors.New("unsupported guest annotation")
 		}
 	}
 	s.Process.OpenStdin = s.Annotations["io.nautilus.stdin"] == "true"
@@ -272,6 +279,9 @@ func prepare(id, private string) (process, error) {
 	linux := map[string]any{"namespaces": s.Linux.Namespaces, "cgroupsPath": "/nautilus/" + id,
 		"maskedPaths":   append([]string{"/proc/cmdline", "/proc/kcore", "/proc/keys", "/proc/timer_list", "/proc/sysrq-trigger"}, s.Linux.MaskedPaths...),
 		"readonlyPaths": append([]string{"/proc/sys", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/asound"}, s.Linux.ReadonlyPaths...)}
+	if s.Annotations["io.nautilus.seccomp"] == "runtime/default" {
+		linux["seccomp"] = json.RawMessage(defaultSeccomp)
+	}
 	r := map[string]any{"devices": []map[string]any{{"allow": false, "access": "rwm"}}}
 	if s.Linux.Resources != nil {
 		for key, val := range s.Linux.Resources.Unified {
