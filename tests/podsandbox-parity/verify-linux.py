@@ -299,10 +299,14 @@ def verify(cri, root):
     cid = success.create(probe, require_seccomp=True).stdout.decode().strip()
     success.members[probe["id"]] = cid
     cri.call("start", cid)
-    fields = success.exec(probe["id"], "grep", "-E", "^(Seccomp|Seccomp_filters|NoNewPrivs):", "/proc/1/status")
-    policy = {key: value.strip() for key, value in
-              (line.split(":", 1) for line in fields.decode().splitlines())}
-    if policy.get("NoNewPrivs") != "1" or policy.get("Seccomp") != "2" or int(policy.get("Seccomp_filters", "0")) == 0:
+    fields = success.exec(probe["id"], "cat", "/proc/1/status")
+    policy = {}
+    for line in fields.decode().splitlines():
+        key, _, value = line.partition(":")
+        if key in {"NoNewPrivs", "Seccomp", "Seccomp_filters"}:
+            policy[key] = value.strip()
+    if (policy.get("NoNewPrivs") != "1" or policy.get("Seccomp") != "2"
+            or int(policy.get("Seccomp_filters", "0")) <= 0):
         raise RuntimeError(f"Missing guest security evidence: {policy}")
     print(f"PASS Linux VM RuntimeDefault: Seccomp=2, filters={policy['Seccomp_filters']}, NoNewPrivs=1")
 

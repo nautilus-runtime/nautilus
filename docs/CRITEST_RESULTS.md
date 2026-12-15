@@ -39,6 +39,14 @@
 
 在同一节点运行 [lease-handoff](../tests/vm_devices.py)，NT-22 二进制在 RunPodSandbox 返回同一报错，回滚后无挂载、VM 或网络记录残留。新版在两台节点均通过额外描述符仍打开时的启动验收，并核对容器身份、重启和资源清场。故障注入复现了可导致该报错的机制，首轮长稳没有记录当时持有描述符的进程。
 
+## 2026-12-15 Linux Pod VM RuntimeDefault 验证
+
+在 pro6000 的隔离 x86_64 Linux `6.8.0-149-generic` 节点使用 Cloud Hypervisor v54.1、virtiofsd 1.11.1、guest runc 1.5.3 和 crictl v1.37.0。候选 guest initramfs 使用 `0a15bfa` 的 agent 和既有 guest 内核配套模块。保留原有 profile 的字节。guest agent 的 13 项 Go 测试全部通过。
+
+通过 CRI 对照容器级 RuntimeDefault 和 Unconfined。RuntimeDefault 的 init、ExecSync 在 daemon 重启前后都报告 `Seccomp: 2` 及非零过滤器，Unconfined 报告 `Seccomp: 0`。Localhost 配置和向旧 guest 明确请求 RuntimeDefault 均返回错误。VM 临时资源全部回收。
+
+候选 `0a15bfa` 的 libcontainer 和外部 runc 均使用同一隔离 Unix socket 作为 runtime 和 image endpoint，分别运行完整未过滤的 `critest v1.37.0`。两个驱动均为 **137 通过、0 失败、5 跳过**，并通过原生 Pod、IPC 及 daemon 重启回归。后续更改仅涉及 Rust 格式、测试输出解析和文档。
+
 ## NT-22 验证
 
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `6ca41ad`。Linux 格式与严格 Clippy 通过，串行测试 211 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与 NT-21 逐项一致，跳过 5 项可选基准。
