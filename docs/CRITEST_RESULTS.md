@@ -41,6 +41,9 @@
 
 ## NT-22 验证
 
+2026-12-15，在隔离 Linux `6.8.0-149-generic` 节点，以 `38439c2` 的 Release daemon 和 Cloud Hypervisor v54.1 复验。启用 guest Pod 总预算后，经 CRI 从 1 CPU / 384 MiB 改为 500m / 192 MiB，重复提交，再改为 750m / 256 MiB。持久化预算与 guest 报告一致。超出启动容量的 CPU 请求返回 FailedPrecondition，原预算完整保留。结合快照失败、原 VMM 恢复及 daemon 重启复查仍为 750m / 256 MiB。旧 guest 明确拒绝启用 Pod 预算。两条路径都完成清场。正式验收依赖 NT-09。
+
+
 2026-12-15，pro6000 两台隔离 VM，Linux 6.8.0-149-generic，测试 `6ca41ad`。Linux 格式与严格 Clippy 通过，串行测试 211 通过、0 失败、8 忽略。systemd、cgroup v2、NRI 和用户映射，crictl 和 critest v1.37.0，seed 41，同一 socket 两个端点，完整未过滤。与 NT-21 逐项一致，跳过 5 项可选基准。
 
 | 驱动 | 通过 | 失败 | 跳过 |
