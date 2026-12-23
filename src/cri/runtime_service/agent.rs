@@ -217,7 +217,9 @@ impl NautilusRuntimeService {
             .await?
             .is_some_and(|p| p.agent_expires_at.is_some())
         {
-            return Err(denied("session limits are fixed"));
+            let reason = "session limits are fixed";
+            tracing::warn!(pod_id, reason, "agent_session denied");
+            return Err(Error::Security(format!("agent policy: {reason}")));
         }
         Ok(())
     }
@@ -254,7 +256,7 @@ impl NautilusRuntimeService {
                 let attempt: crate::Result<()> = async {
                     if let Some(pod) = runtime.pod_manager.get_pod_state(&id).await? {
                         if pod.agent_expires_at == Some(end) {
-                            tracing::info!(pod_id=%id,"agent_session expired");
+                            tracing::info!(pod_id=%id, deadline_ms=end.timestamp_millis(), "agent_session expired");
                             runtime.stop_sandbox(&id).await?;
                             runtime.pod_manager.remove_pod_locked(&id).await?;
                         }
@@ -328,6 +330,14 @@ mod tests {
         assert!(runtime
             .constrain_agent_sandbox(&mut sandbox, true, "vm")
             .is_err());
+    }
+
+    #[test]
+    fn legacy_pods_have_no_agent_deadline() {
+        let mut old = serde_json::to_value(PodState::default()).unwrap();
+        old.as_object_mut().unwrap().remove("agent_expires_at");
+        let loaded: PodState = serde_json::from_value(old).unwrap();
+        assert!(loaded.agent_expires_at.is_none());
     }
 
     #[tokio::test]
