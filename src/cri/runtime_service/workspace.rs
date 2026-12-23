@@ -118,7 +118,7 @@ impl Store {
         if let Some(file) = file {
             archive::unpack(file, &path)?;
         } else if !req.source.is_empty() {
-            archive::unpack(self.snapshot(&req.source)?, &path)?;
+            archive::clone_tree(&self.resolve(&req.source)?, &path)?;
         } else {
             fs::create_dir(&path)?;
         }
