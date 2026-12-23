@@ -4,6 +4,19 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 148 跨期限恢复和清场重试
+
+2026-12-24，DGX Spark ARM64，内核 7.0.0-1019-nvidia、Cloud Hypervisor v55.0、virtiofsd 1.10.0、guest runc 1.5.3、crictl 1.37.0。运行时代码 `3c18989`，仅补充固定原因的拒绝日志和到期时间，沿用 #144 的持久化、隔离和 CRI 行为。在同一节点执行 [native_agent.py](../tests/native_agent.py) 的 `--driver libcontainer --faults`，第二次增加 `--assets "$ASSETS"`。需支持 HTTP/2 的 curl。测试仅用于隔离的临时 systemd 服务，省略 `--faults` 可关闭故障注入。
+
+| 后端 | 任务期限 | 中途重启后从启动请求到清场 | 跨期限重启到就绪 | 从名义期限到确认清场 | 就绪到确认清场 |
+|---|---:|---:|---:|---:|---:|
+| 原生 OCI | 12 s | 12.15 s | 6.293 s | 3.298 s | 4 ms |
+| Pod VM | 30 s | 30.10 s | 6.975 s | 3.979 s | 3 ms |
+
+跨期限场景仅延迟下一次激活 6 秒。名义期限从客户端发起请求算起，包含准入时间。就绪后第一次查询已为空，表中为确认延迟上界。中途重启保留 boot ID 和工作区内容，竞争写入被拒绝。模拟 guest 丢失时对本次 Pod 的 VMM 发 SIGKILL，并用未登记的文件阻断最终目录删除，观察到同一 Pod 的清场重试且文件未被误删。移除障碍后自动完成清理，重新打开工作区读回原值。按 Pod ID 关联准入、拒绝、到期、重试、移除，日志未包含私有环境标记。最终核验 CRI 清单、进程、挂载、命名空间、VM 服务与记录为空。
+
+首轮 `crictl rmp` 在已删除对象上预查状态即返回 NotFound。改为直接向同一 CRI socket 各重放两次 StopPodSandbox 和 RemovePodSandbox，均返回 gRPC OK。旧 Pod 记录不含过期字段时仍可读取。此次为专项故障测试，全量 CRI 行为基线仍见 #144。
+
 ## 144 离线限时会话
 
 2026-12-23，DGX Spark ARM64，Linux `7.0.0-1019-nvidia`，Cloud Hypervisor v55.0、virtiofsd 1.10.0、guest runc 1.5.3。运行时代码 `6997243`，Release daemon SHA-256 为 `c2e266e73504577e14c3ed52ffa2fb182b015bf8560228e1e9de1488d0cac157`。按 Linux CI 的 Rust 1.90.0 用隔离命名空间运行 [test-linux.sh](../scripts/test-linux.sh)，格式和严格 Clippy 通过，Rust 214 通过、0 失败、8 忽略，不重复计算清场测试的子进程。Release 用 Rust 1.100.1 构建。核对 CRI v0.37.2 后仍仅有[两项既有 Image 扩展](CRI_VM_CONTRACT.md)。

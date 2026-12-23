@@ -351,3 +351,25 @@ sudo python3 tests/native_agent.py --daemon "$DAEMON" --client "$CLIENT" --drive
 ```
 
 [专项测试](../tests/native_agent.py) 在 daemon socket 上比较同一后端、同一已缓存签名镜像的普通启动与策略启动，三对交替计时至首次读取 boot ID。普通 VM 与限时 VM 配置相同的 224 MiB guest RAM 和 0.5 CPU，普通路径包含 CNI，限时 VM 另给 VMM 64 MiB 余量并把工具限制到 96 MiB。差值反映两种完整启动路径，不能单独归因于验签。验证签名拒绝、工作区单挂载、只读根、空能力集、无外部路由、guest 与宿主 boot ID 不同、CRI 返回的工具资源约束、按容器 ID 查询的统计和 VMM 实际 cgroup 限制，再确认 daemon 重启后 boot ID 不变、到期释放工作区且数据仍可读。
+
+### VM cleanup under churn
+
+[#155](https://github.com/nautilus-runtime/nautilus/issues/155) 保留 Pod 对 VM 的所有权。[Kata 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/agent/src/rpc.rs#L470-L491) 在 guest agent 中处理容器删除，[Firecracker 1.19.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L1750-L1760) 的 VM 操作作用于整台机器。这里单独删除容器时仍保留同 Pod 的其他容器。仅当 init 已退出、exec 已收回且 cgroup.events 确认子树为空时使用普通 runc delete，避开 [runc 1.5.3 强制删除的轮询](https://github.com/opencontainers/runc/blob/v1.5.3/delete.go#L16-L26)。状态不明、仍有进程或普通删除失败都走原强制路径。成功回复仍等待删除和持久化，恢复旧 initramfs 即可回退新建 VM。
+
+沿用 [#151 ARM64 环境和固定 Node 镜像](VM_AGENT_LOOP.md)，daemon SHA-256 为 `c2e266e73504577e14c3ed52ffa2fb182b015bf8560228e1e9de1488d0cac157`。分别用 Go 1.26.12 从 `8e5fa06` 和 `8ee614f` 构建 guest，initramfs SHA-256 前缀为 `9d862c91987c` 和 `85b3ce9450e7`。按基线命令运行 [CRI 脚本](../tests/vm_agent_loop_benchmark.py)，使用候选脚本、每轮新 daemon、对应 guest 和提交号，指定 `--runtime vm --levels 16 --waves 20`。两组 AB BA AB 和一组 BA AB BA 共 360 波，5,760 个不同的 boot ID，57,600 次有状态热调用。[逐轮统计和原始 JSONL 校验值](benchmarks/release-arm64.csv)中每项延迟均为最近秩 P95，daemon 为每波结束后的 PSS 中位数。下表取每侧九轮中位数，变化列先配对再取中位数。
+
+| 项目 | A | B | 配对变化 |
+|---|---:|---:|---:|
+| 整波回收 ms | 625.36 | 507.07 | −17.14% |
+| 含资源核查 ms | 632.68 | 512.81 | −16.71% |
+| StopContainer ms | 39.44 | 39.44 | −0.10% |
+| RemoveContainer ms | 198.27 | 103.50 | −49.81% |
+| StopPodSandbox ms | 377.35 | 380.24 | +0.81% |
+| RemovePodSandbox ms | 55.34 | 50.79 | −11.40% |
+| 下一波各会话冷启动 ms | 2425.47 | 2411.99 | +0.65% |
+| 下一波整波启动 ms | 2555.47 | 2545.15 | +2.29% |
+| daemon MiB | 169.88 | 169.13 | −0.39% |
+
+九对中八对回收改善，三组分别为 −16.59%、−16.12%、−18.65%，均超过 1.51% 波动带。两次顺序相同的第二对出现下一波冷启动 +14.56%、+26.49%，集中在不同波次，第一组还延续到对照版。反序三对均未复现，原因未确定。保留全部样本。独立诊断版两波共 32 个会话，排队、guest 停止、guest 删除、卸载、宿主删除记录、停止 VM 和共享服务、网络清理的中位耗时分别为 0.00、0.53、4.61、29.31、1.13、163.11、80.71 ms。并发阶段不可相加。
+
+验收包含 guest 的 TestDeleteStopped 和 TestDeleteWaitsForRuntimeIO（管道阻塞模拟删除 I/O）、vm_cri_workloads_test 的真实 CRI 重启与同 Pod 隔离，以及使用新 guest 和 #148 日志版 daemon 的 `tests/native_agent.py --faults --assets "$ASSETS"`。强制丢失 guest 后用外来文件阻止最后一次删除，保留该文件，解除阻塞后自动回收并重复 Stop/Remove。没有遗留 CRI 对象、guest 服务、挂载、网络命名空间、IP 租约或 VM 记录。18 轮 daemon 文件描述符均从 11 回到 11。
