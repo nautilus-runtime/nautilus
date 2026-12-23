@@ -365,9 +365,14 @@ impl PodVmStore {
             share: assets.virtiofsd.as_ref().map(|_| Share::default()),
         };
         // Confirm the system manager can be reached before recording intent.
-        if lease.unit(&owner, Service::Vmm).await?.is_some()
-            || (owner.share.is_some() && lease.unit(&owner, Service::Virtiofsd).await?.is_some())
-        {
+        let (vmm, share) = tokio::try_join!(lease.unit(&owner, Service::Vmm), async {
+            if owner.share.is_some() {
+                lease.unit(&owner, Service::Virtiofsd).await
+            } else {
+                Ok(None)
+            }
+        })?;
+        if vmm.is_some() || share.is_some() {
             return Err(invalid("VM unit already exists before launch"));
         }
         lease.save(&owner)?;
