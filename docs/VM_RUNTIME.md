@@ -373,3 +373,17 @@ sudo python3 tests/native_agent.py --daemon "$DAEMON" --client "$CLIENT" --drive
 九对中八对回收改善，三组分别为 −16.59%、−16.12%、−18.65%，均超过 1.51% 波动带。两次顺序相同的第二对出现下一波冷启动 +14.56%、+26.49%，集中在不同波次，第一组还延续到对照版。反序三对均未复现，原因未确定。保留全部样本。独立诊断版两波共 32 个会话，排队、guest 停止、guest 删除、卸载、宿主删除记录、停止 VM 和共享服务、网络清理的中位耗时分别为 0.00、0.53、4.61、29.31、1.13、163.11、80.71 ms。并发阶段不可相加。
 
 验收包含 guest 的 TestDeleteStopped 和 TestDeleteWaitsForRuntimeIO（管道阻塞模拟删除 I/O）、vm_cri_workloads_test 的真实 CRI 重启与同 Pod 隔离，以及使用新 guest 和 #148 日志版 daemon 的 `tests/native_agent.py --faults --assets "$ASSETS"`。强制丢失 guest 后用外来文件阻止最后一次删除，保留该文件，解除阻塞后自动回收并重复 Stop/Remove。没有遗留 CRI 对象、guest 服务、挂载、网络命名空间、IP 租约或 VM 记录。18 轮 daemon 文件描述符均从 11 回到 11。
+
+### Cold VM launch
+
+[#152](https://github.com/nautilus-runtime/nautilus/issues/152) 以 CRI RunPodSandbox 发起到容器首次返回有效的新 boot ID 为界。[Kata 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/runtime/virtcontainers/clh.go#L887) 在启动 Cloud Hypervisor 时编排共享服务，[Firecracker 1.19.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L1750-L1760) 将设备配置和启动动作分开。Nautilus 在持久化 VM 归属和网络预留后并行启动 virtiofsd 和接入 CNI。两个操作都结束且成功才提交 VMM。任一失败都由原有清场路径收回资源。批量 ip 和 tc 命令仍持有操作锁，遇错停止。启动后仍验证 systemd 单元、API 对端、socket、guest 身份、网络回执和工作负载通道。回退 daemon 即可恢复顺序启动，持久化格式不变。
+
+复用 [ARM64 基线环境与命令](VM_AGENT_LOOP.md) 和同一预拉取 Node 镜像，均为全新 VM，未使用 NT-18。基准 `8e5fa06`，首版 `e49c753` 的 16 路冷启动 P95 下降 9.34%，未达标。第二版 `f5f69ad` 同时批量设置 TAP 并并行执行独立查询。每版三对 AB BA AB，单份 20/6/6 波，1/4/16 路。每组 840 个会话和 8,400 次热调用。第二版 daemon SHA-256 为 `861095bc3b3d407bdaf9dbc8aba64e22f145a40179c2f7b12028a3b903a97045`。两组 [逐轮统计与校验值](benchmarks/cold-arm64.csv) 保留失败的优化尝试。
+
+| 并发 | 对照 P95 ms | 第二版 P95 ms | 冷启动配对变化 | 空闲 PSS 变化 | 整波回收 P95 变化 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 821.22 | 758.47 | −7.64% | +0.01% | −0.03% |
+| 4 | 994.25 | 895.27 | −9.96% | +0.02% | −0.96% |
+| 16 | 2341.00 | 2028.34 | −15.82% | −0.01% | −0.91% |
+
+16 路三对分别为 −16.37%、−15.82%、−9.37%，波动带 3.22%。开启 `nautilus::vm::owner=debug,nautilus::runtime::pod::vm=debug,nautilus::cri::runtime_service=debug`，按 pod_id 关联每轮 96 个会话。三轮阶段中位数的中位数分别为 Pod 操作锁 <0.01 ms、网络预留到接入 584.41 ms（含等待进入启动路径）、共享目录和服务准备 220.91 ms、提交 VMM 到记录 invocation 101.22 ms、确认 guest 827.80 ms、CreateContainer 含存储准备 105.47 ms、StartContainer 19.61 ms、首次 ExecSync 71.75 ms。guest 确认仍是最长阶段，网络和共享准备时间重叠。全部会话校验独立写入，CRI 清场无残留，daemon FD 均从 11 回到 11。

@@ -51,6 +51,7 @@ Each row compares matched builds on DGX Spark. The change is the median of paire
 
 | 16 concurrent sessions | Control | Candidate | Change | Evidence |
 | --- | ---: | ---: | ---: | --- |
+| Cold start to first valid boot ID P95 | 2,341.00 ms | 2,028.34 ms | −15.82% | [Launch phases and guards](docs/VM_RUNTIME.md#cold-vm-launch) |
 | Whole-wave cleanup P95 | 625.36 ms | 507.07 ms | −17.14% | [360 waves, including release checks](docs/VM_RUNTIME.md#vm-cleanup-under-churn) |
 
 ## Quick start
