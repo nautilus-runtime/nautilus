@@ -318,16 +318,16 @@ impl PodVmStore {
         config: &VmConfig,
         resources: &VmResources,
     ) -> io::Result<String> {
-        self.start_with_network(id, config, resources, async { Ok(None) })
+        self.start_with_network(id, config, resources, None)
             .await
     }
 
-    pub(crate) async fn start_with_network<'a>(
+    pub(crate) async fn start_with_network(
         &self,
         id: &str,
         config: &VmConfig,
         resources: &VmResources,
-        network: impl std::future::Future<Output = io::Result<Option<&'a VmNetwork>>>,
+        network: Option<tokio::sync::oneshot::Receiver<VmNetwork>>,
     ) -> io::Result<String> {
         let lease = self
             .lease(id, Operation::Start)
@@ -337,7 +337,6 @@ impl PodVmStore {
             if owner.removing || owner.boot.is_none() {
                 return Err(io::Error::other("VM attempt requires recovery"));
             }
-            network.await?;
             return lease.online_with_deadline(&owner).await?.ok_or_else(|| {
                 io::Error::other("VM attempt has exited or is incomplete; remove before retrying")
             });
@@ -732,12 +731,12 @@ impl Lease {
         cmd
     }
 
-    async fn launch<'a>(
+    async fn launch(
         &self,
         owner: &mut Owner,
         assets: &VmConfig,
         resources: &VmResources,
-        network: impl std::future::Future<Output = io::Result<Option<&'a VmNetwork>>>,
+        network: Option<tokio::sync::oneshot::Receiver<VmNetwork>>,
     ) -> io::Result<String> {
         let start = Instant::now();
         // Journal the directory inode before publishing it at the canonical path.
@@ -756,18 +755,16 @@ impl Lease {
         File::open(&self.root)?.sync_all()?;
         self.publish_api_lock(owner)?;
         File::open(&self.directory)?.sync_all()?;
-        // Both resources have durable owners. Drain both operations on error
-        // and never submit a VMM until the TAP and export are ready.
-        let share = async {
-            if let Some(executable) = &assets.virtiofsd {
-                self.start_share(owner, executable, resources.slice.as_deref())
-                    .await?;
-            }
-            Ok::<_, io::Error>(start.elapsed())
+        if let Some(executable) = &assets.virtiofsd {
+            self.start_share(owner, executable, resources.slice.as_deref())
+                .await?;
+        }
+        let share_ready = start.elapsed();
+        // A failed or canceled CNI operation must never launch an offline VMM.
+        let network = match network {
+            Some(rx) => Some(rx.await.map_err(|_| io::Error::other("VM network setup failed"))?),
+            None => None,
         };
-        let (share, network) = tokio::join!(share, network);
-        let share_ready = share?;
-        let network = network?;
         let prepared = start.elapsed();
         let mut cmd = self.service_command(owner, Service::Vmm);
         if let Some(slice) = &resources.slice {
@@ -785,7 +782,7 @@ impl Lease {
             "rdinit=/init panic=1 nautilus.sandbox_id={} nautilus.nonce={}",
             owner.id, owner.nonce
         );
-        if let Some(nic) = network {
+        if let Some(nic) = &network {
             cmd.arg("--property")
                 .arg(format!("NetworkNamespacePath={}", nic.netns_path));
             cmdline.push(' ');
@@ -817,7 +814,7 @@ impl Lease {
                 "--cmdline",
             ])
             .arg(cmdline);
-        if let Some(nic) = network {
+        if let Some(nic) = &network {
             cmd.arg("--net").arg(format!("tap=nttap0,mac={}", nic.mac));
         }
         if assets.virtiofsd.is_some() {
