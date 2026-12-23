@@ -350,4 +350,4 @@ sudo python3 tests/native_agent.py --daemon "$DAEMON" --client "$CLIENT" --drive
 sudo python3 tests/native_agent.py --daemon "$DAEMON" --client "$CLIENT" --driver libcontainer --cache "$CACHE" --assets "$ASSETS"
 ```
 
-[专项测试](../tests/native_agent.py) 在 daemon socket 上比较同一后端、同一已缓存签名镜像的普通启动与策略启动，三对交替计时至首次读取 boot ID。普通 VM 与限时 VM 配置相同的 224 MiB guest RAM 和 0.5 CPU，普通路径包含 CNI，限时 VM 另给 VMM 64 MiB 余量并把工具限制到 96 MiB。差值反映两种完整启动路径，不能单独归因于验签。验证签名拒绝、工作区单挂载、只读根、空能力集、无外部路由、guest 与宿主 boot ID 不同、guest 内存计数和 VMM cgroup 限制，再确认 daemon 重启后 boot ID 不变、到期释放工作区且数据仍可读。
+[专项测试](../tests/native_agent.py) 在 daemon socket 上比较同一后端、同一已缓存签名镜像的普通启动与策略启动，三对交替计时至首次读取 boot ID。普通 VM 与限时 VM 配置相同的 224 MiB guest RAM 和 0.5 CPU，普通路径包含 CNI，限时 VM 另给 VMM 64 MiB 余量并把工具限制到 96 MiB。差值反映两种完整启动路径，不能单独归因于验签。验证签名拒绝、工作区单挂载、只读根、空能力集、无外部路由、guest 与宿主 boot ID 不同、CRI 返回的工具资源约束、按容器 ID 查询的统计和 VMM 实际 cgroup 限制，再确认 daemon 重启后 boot ID 不变、到期释放工作区且数据仍可读。

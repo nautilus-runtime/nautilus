@@ -4,7 +4,7 @@
 
 ## 当前能力
 
-截至 2026-12-15，kubelet 和 Nautilus CLI 通过同一 CRI v1 socket 管理三类工作负载。节点默认可运行原生 OCI 容器和 WASI Preview 1 命令。按 [Pod VM 节点指南](VM_RUNTIMECLASS.md) 配置 KVM、系统级 systemd、Cloud Hypervisor、virtiofsd、guest 镜像和网络后，kubelet 可以通过 RuntimeClass 为每个 Pod 创建独立的 Linux guest。
+截至 2026-12-23，kubelet 和 Nautilus CLI 通过同一 CRI v1 socket 管理三类工作负载。节点默认可运行原生 OCI 容器和 WASI Preview 1 命令。按 [Pod VM 节点指南](VM_RUNTIMECLASS.md) 配置 KVM、系统级 systemd、Cloud Hypervisor、virtiofsd、guest 镜像和网络后，kubelet 可以通过 RuntimeClass 为每个 Pod 创建独立的 Linux guest。
 
 | 范围 | 已验证的行为 |
 |---|---|

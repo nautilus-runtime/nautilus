@@ -120,7 +120,9 @@ def verify(args, base, bridge, unit, registry):
         upgrade = ["--upgrade-to", args.upgrade_to]
         meta["upgraded_daemon"] = hashlib.sha256(args.upgrade_to.read_bytes()).hexdigest()
     (report / "environment.json").write_text(json.dumps(meta, indent=2))
-    run("systemd-run", "--unit", unit, "--collect", "-p", "TimeoutStopSec=10",
+    # The restart tests deliberately cycle this isolated unit several times in ten seconds.
+    run("systemd-run", "--unit", unit, "--collect", "-p", "StartLimitBurst=12",
+        "-p", "TimeoutStopSec=10",
         "-p", "KillMode=process", "-p", "Restart=on-failure", "-p", "RestartSec=1",
         link, "--config", base / "config.toml")
     try:
