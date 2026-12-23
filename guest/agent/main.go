@@ -108,14 +108,6 @@ func writeFrame(w io.Writer, data any) error {
 	if len(body) > 1<<20 {
 		return errResponseTooLong
 	}
-	// Keep the common small reply and its length in one vsock write.
-	if len(body) <= 4096 {
-		frame := make([]byte, 4+len(body))
-		binary.BigEndian.PutUint32(frame, uint32(len(body)))
-		copy(frame[4:], body)
-		_, err = w.Write(frame)
-		return err
-	}
 	if err = binary.Write(w, binary.BigEndian, uint32(len(body))); err != nil {
 		return err
 	}

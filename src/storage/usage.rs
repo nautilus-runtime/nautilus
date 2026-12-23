@@ -14,12 +14,16 @@ pub(crate) struct Usage {
     pub inodes: u64,
 }
 
+#[derive(Debug)]
 pub(crate) struct Sample {
     pub path: PathBuf,
     pub usage: Option<Usage>,
 }
 
+#[derive(Debug)]
 pub(crate) struct Report {
+    pub started: Instant,
+    pub timestamp: i64,
     pub images: Vec<Sample>,
     pub containers: Vec<Sample>,
 }
@@ -102,6 +106,8 @@ impl Scan {
 }
 
 pub(crate) fn measure(images: PathBuf, containers: PathBuf, deadline: Instant) -> Report {
+    let started = Instant::now();
+    let timestamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
     let mut scan = Scan {
         deadline,
         seen: HashSet::new(),
@@ -118,6 +124,8 @@ pub(crate) fn measure(images: PathBuf, containers: PathBuf, deadline: Instant) -
         .map(|m| (m.dev(), m.ino()));
     let usage = image_root.and_then(|root| scan.walk(root, container_id));
     let mut report = Report {
+        started,
+        timestamp,
         images: vec![Sample {
             path: images,
             usage,

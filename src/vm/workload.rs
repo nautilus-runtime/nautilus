@@ -263,19 +263,16 @@ impl Channel {
             container_id: id,
             operation,
         };
-        let mut frame = Vec::with_capacity(512);
-        frame.extend_from_slice(&[0; 4]);
-        serde_json::to_writer(&mut frame, &request).map_err(invalid)?;
-        let length = frame.len() - 4;
-        if length > 65536 {
+        let body = serde_json::to_vec(&request).map_err(invalid)?;
+        if body.len() > 65536 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "workload request exceeds 64 KiB",
             ));
         }
         let exchange = async {
-            frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
-            self.stream.get_mut().write_all(&frame).await?;
+            self.stream.get_mut().write_u32(body.len() as u32).await?;
+            self.stream.get_mut().write_all(&body).await?;
             let result: Reply = read_frame(&mut self.stream, 1 << 20).await?;
             if result.version != 1 || result.request_id != request.request_id {
                 return Err(invalid("guest response does not match the request"));
