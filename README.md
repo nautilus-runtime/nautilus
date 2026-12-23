@@ -28,6 +28,17 @@ On a real Kubernetes node, Pod VMs were tested with `kubectl exec`, `attach`, `l
 
 In a single-node benchmark with a pre-pulled Node.js image and 16 concurrent Pods, OCI snapshot reuse reduced the P95 time from starting a new Pod sandbox to the first successful exec from **9.90 s to 5.62 s**. [VM benchmarks and methodology](docs/VM_AGENT_LOOP.md#oci-rootfs-快照复用-ab)
 
+### Repeated tool calls
+
+On one ARM64 DGX Spark, 16 concurrent Pods ran two bursts of five stateful calls per session. Each session had a one-core, 384 MiB workload budget. VM Pods also reserved 128 MiB for host overhead. Values below are medians of six runs of the same release build (`60c7092`), including the CRI client.
+
+| Handler | Cold to first exec P95 | Hot exec P95 | Hot exec P99 | Burst calls/s P50 | Whole-wave cleanup P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native OCI (libcontainer) | 743 ms | 370 ms | 397 ms | 47.61 | 197 ms |
+| Pod VM | 2,624 ms | 275 ms | 288 ms | 62.57 | 676 ms |
+
+The VM took longer to launch and reclaim. In these short bursts it completed more calls per second. The two handlers ran separately. The earlier snapshot comparison used a different setup. [Full 1/4/16 results and variability](docs/VM_AGENT_LOOP.md) · [Raw statistics](docs/benchmarks/burst-arm64.csv)
+
 ## Quick start
 
 ### Install from GitHub Releases

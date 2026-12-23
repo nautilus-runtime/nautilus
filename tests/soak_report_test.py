@@ -13,6 +13,19 @@ from soak_cri_node import Node
 import summarize_soak as summary
 
 
+class DensityEvidence(unittest.TestCase):
+    def test_reserve_and_partial_report(self):
+        from burst_density import guard
+        point = dict(available_mib=4096, oom=0, swap_free=100000,
+                     psi=dict(cpu=0, memory=0, io=0))
+        guard(point, point, 4)
+        for change in (dict(available_mib=4095), dict(oom=1), dict(swap_free=0)):
+            with self.assertRaises(RuntimeError):
+                guard(point, {**point, **change}, 4)
+        with self.assertRaisesRegex(ValueError, "expected density live"):
+            summary.density([dict(event="begin", index=0, driver="runc")])
+
+
 class BatchEvidence(unittest.TestCase):
     def test_all_failures_survive_cleanup(self):
         def launch(item):
