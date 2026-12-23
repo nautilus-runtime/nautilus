@@ -438,18 +438,26 @@ impl PodNet {
         .await?;
         // CNI's namespace retains the endpoint name and MAC until DEL. Move
         // all ingress to the peer; only the guest should own the IPv4 address.
-        for (from, to) in [("nttap0", "eth0"), ("eth0", "nttap0")] {
-            in_namespace(&lease, ns, &["tc", "qdisc", "add", "dev", from, "clsact"]).await?;
-            in_namespace(
-                &lease,
-                ns,
-                &[
-                    "tc", "filter", "add", "dev", from, "ingress", "protocol", "all", "matchall",
-                    "action", "mirred", "egress", "redirect", "dev", to,
-                ],
-            )
+        let mut tc = tokio::process::Command::new("nsenter");
+        keep_operation_lease(&mut tc, &lease);
+        let mut child = tc
+            .arg(format!("--net={ns}"))
+            .args(["--", "tc", "-batch", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let rules = b"qdisc add dev nttap0 clsact\n\
+            filter add dev nttap0 ingress protocol all matchall action mirred egress redirect dev eth0\n\
+            qdisc add dev eth0 clsact\n\
+            filter add dev eth0 ingress protocol all matchall action mirred egress redirect dev nttap0\n";
+        use tokio::io::AsyncWriteExt;
+        child
+            .stdin
+            .take()
+            .expect("piped tc stdin")
+            .write_all(rules)
             .await?;
-        }
+        checked("tc -batch", child.wait_with_output().await?)?;
         in_namespace(
             &lease,
             ns,

@@ -119,16 +119,24 @@ impl PodManager {
             let begin = std::time::Instant::now();
             let net = PodNet::new(self.config.clone());
             let mut info = net.reserve_vm(id)?;
-            let mut nic = net.attach_vm(id, &mut info, dns).await?;
-            tracing::debug!(
-                pod_id = id,
-                network_us = begin.elapsed().as_micros() as u64,
-                "VM network ready"
-            );
-            nic.hostname.clone_from(&pod.hostname);
+            let mut attached = None;
+            let attach = async {
+                let mut nic = net
+                    .attach_vm(id, &mut info, dns)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                tracing::debug!(
+                    pod_id = id,
+                    network_us = begin.elapsed().as_micros() as u64,
+                    "VM network ready"
+                );
+                nic.hostname.clone_from(&pod.hostname);
+                Ok(Some(&*attached.insert(nic)))
+            };
             store
-                .start_with_network(id, images, resources, Some(&nic))
+                .start_with_network(id, images, resources, attach)
                 .await?;
+            let nic = attached.ok_or_else(|| Error::Network("missing VM network".into()))?;
             store.verify_network(id, &nic).await?;
             pod.network_ip = info.ip;
             pod.network_namespace = Some(info.netns_path);

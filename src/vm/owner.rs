@@ -318,15 +318,16 @@ impl PodVmStore {
         config: &VmConfig,
         resources: &VmResources,
     ) -> io::Result<String> {
-        self.start_with_network(id, config, resources, None).await
+        self.start_with_network(id, config, resources, async { Ok(None) })
+            .await
     }
 
-    pub(crate) async fn start_with_network(
+    pub(crate) async fn start_with_network<'a>(
         &self,
         id: &str,
         config: &VmConfig,
         resources: &VmResources,
-        network: Option<&VmNetwork>,
+        network: impl std::future::Future<Output = io::Result<Option<&'a VmNetwork>>>,
     ) -> io::Result<String> {
         let lease = self
             .lease(id, Operation::Start)
@@ -336,6 +337,7 @@ impl PodVmStore {
             if owner.removing || owner.boot.is_none() {
                 return Err(io::Error::other("VM attempt requires recovery"));
             }
+            network.await?;
             return lease.online_with_deadline(&owner).await?.ok_or_else(|| {
                 io::Error::other("VM attempt has exited or is incomplete; remove before retrying")
             });
@@ -725,12 +727,12 @@ impl Lease {
         cmd
     }
 
-    async fn launch(
+    async fn launch<'a>(
         &self,
         owner: &mut Owner,
         assets: &VmConfig,
         resources: &VmResources,
-        network: Option<&VmNetwork>,
+        network: impl std::future::Future<Output = io::Result<Option<&'a VmNetwork>>>,
     ) -> io::Result<String> {
         let start = Instant::now();
         // Journal the directory inode before publishing it at the canonical path.
@@ -749,11 +751,19 @@ impl Lease {
         File::open(&self.root)?.sync_all()?;
         self.publish_api_lock(owner)?;
         File::open(&self.directory)?.sync_all()?;
-        if let Some(executable) = &assets.virtiofsd {
-            self.start_share(owner, executable, resources.slice.as_deref())
-                .await?;
-        }
-        let share_ready = start.elapsed();
+        // Both resources have durable owners. Drain both operations on error
+        // and never submit a VMM until the TAP and export are ready.
+        let share = async {
+            if let Some(executable) = &assets.virtiofsd {
+                self.start_share(owner, executable, resources.slice.as_deref())
+                    .await?;
+            }
+            Ok::<_, io::Error>(start.elapsed())
+        };
+        let (share, network) = tokio::join!(share, network);
+        let share_ready = share?;
+        let network = network?;
+        let prepared = start.elapsed();
         let mut cmd = self.service_command(owner, Service::Vmm);
         if let Some(slice) = &resources.slice {
             cmd.arg("--slice").arg(slice);
@@ -820,23 +830,11 @@ impl Lease {
         self.save(owner)?;
         let submitted = start.elapsed();
         timeout(BOOT_BUDGET, async {
-            // Avoid repeatedly spawning systemctl for both services while the
-            // guest is booting. This hint never authorizes a ready response.
-            let (_dir, dir) = self.open_socket_directory(owner)?;
-            let socket = dir.join("vsock.sock");
-            let until = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < until {
-                match crate::vm::guest::identify(&socket, &owner.id, &owner.nonce).await {
-                    Err(e) if boot_pending(e.kind()) => sleep(Duration::from_millis(20)).await,
-                    Ok(_) => break,
-                    Err(e) => return Err(e),
-                }
-            }
             loop {
                 match self.online(owner).await {
                     Ok(Some(guest)) => {
                         tracing::debug!(pod_id=%owner.id, share_us=share_ready.as_micros() as u64,
-                            launch_us=(submitted-share_ready).as_micros() as u64,
+                            launch_us=(submitted-prepared).as_micros() as u64,
                             handshake_us=(start.elapsed()-submitted).as_micros() as u64, "VM boot phases");
                         return self.commit_guest(owner, guest);
                     }
