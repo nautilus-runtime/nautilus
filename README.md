@@ -20,6 +20,10 @@ OCI containers support CNI pod networking, host port mappings, resource limits, 
 - **VM isolation for existing OCI workloads.** Run an agent tool workspace in a dedicated Linux guest per Pod. Containers within a Pod share the guest kernel and Pod network. Repeated tool calls can use the same workspace for the life of the container.
 - **Reuse image data across launches.** On supported hosts, Pod VM containers share a read-only OCI image snapshot and keep their own writable layers. Concurrent launches can reuse the unpacked image while keeping writes separate.
 
+### Detached workspace clones
+
+On ARM64 with a dedicated ext4 volume, cloning a 1 GiB file directly into private staging reduced P95 from **5.24 s to 150 ms** for a single clone and **21.29 s to 1.08 s** for four concurrent requests. For 10,000 small files, single-clone P95 fell from 407 ms to 192 ms. Peak additional space for one large clone fell from 2 GiB to 1 GiB. Each finished copy still owns its data. [Paired measurements and limitations](docs/PERFORMANCE.md#detached-workspace-clones)
+
 ## Pod VM support
 
 The experimental `vm` handler is disabled by default. To enable it, prepare a Linux KVM node with systemd, cgroup v2, Cloud Hypervisor, virtiofsd, and a guest kernel with a Nautilus workload initramfs. Follow the [node setup and RuntimeClass guide](docs/VM_RUNTIMECLASS.md) to select `runtimeClassName: nautilus-vm` in Kubernetes, or [run an OCI image locally with `--runtime vm`](#run-a-container-in-a-pod-vm).
