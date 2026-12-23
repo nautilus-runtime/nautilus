@@ -133,3 +133,30 @@ done
 | 16 | 74.4 / 85.6 | 289.2 / 254.9 | 127.9 / 136.2 | 1,650.1 / 2,847.6 |
 
 与优化前使用相同镜像和配额的 Nautilus 构建 `4e5c076` 相比，1、4、16 并发的 CreateContainer P95 从 1,579、1,664、4,822 毫秒降到 138、141、386 毫秒。16 并发的冷启动 P95 从 9.90 秒降到 5.62 秒，同轮 Kata 为 5.56 秒。该档位冷启动时间主要用在 RunPodSandbox。
+
+## 间歇型工具负载的配对基线（#151）
+
+在专用 Linux 节点使用已启动的测试 daemon 和预拉取的镜像。测量阶段不访问模型或镜像仓库。固定同一台节点、CPU 和内存预算、文件系统、CNI、客户端及 guest 资产。使用不同发行二进制时，在每次测量前切到对应的构建并重新确认 readiness。先在同一发行构建上冻结各档噪声，再开始候选版本测试。
+
+以下 Bash 命令为一个后端生成六份原始 JSONL，每份 32 波、140 个新 Pod、1,400 次热调用。在同一节点将 `HANDLER` 分别设为 `runc` 和 `vm`，各执行一次。环境变量 `RELEASE` 为被测 daemon 的完整提交号，实际二进制 SHA-256 从 systemd 主进程采集。`IMAGE` 必须是已缓存的平台摘要，`IPAM` 指向本网络的 host-local 租约目录。
+
+```bash
+set -euo pipefail
+mkdir -p "$OUT"
+for trial in 1A 1B 2B 2A 3A 3B; do
+  sudo env GOMAXPROCS=2 python3 -B tests/vm_agent_loop_benchmark.py \
+    --config "$CONFIG" --ipam-dir "$IPAM" --daemon-unit "$UNIT" \
+    --release "$RELEASE" --runtime "$HANDLER" --image "$IMAGE" \
+    --levels 1 4 16 --singles 20 --waves 6 --execs 10 --idle-seconds 1 \
+    --report "$OUT/$HANDLER-$trial.jsonl"
+done
+python3 -B tests/vm_agent_loop_compare.py \
+  "$OUT/$HANDLER-"{1A,1B,2B,2A,3A,3B}.jsonl > "$OUT/$HANDLER-noise.json"
+python3 -B tests/vm_agent_loop_benchmark.py --summarize --report "$OUT/$HANDLER-1A.jsonl"
+python3 -B tests/vm_agent_loop_report_test.py
+```
+
+- `--release` 启用固定负载。每个容器限 1 核和 384 MiB，VM 使用同额 guest 预算，额外给宿主 128 MiB。首次 ExecSync 读取 boot ID，整波就绪后空闲 1 秒并采样。接着并发执行 5 次有状态调用，等待 1 秒，再执行 5 次。第六次必须读到第五次的值。吞吐量只计两段调用的墙钟时间。省略 `--release` 保留原有连续调用模式。
+- 记录各阶段及端到端时延的最近秩分位数。每份报告在 1、4、16 路分别有 200、240、960 个热调用样本。P99 只作该样本规模下的观察。空闲 PSS 分列 VMM 与 virtiofsd 合计、daemon 服务组。节点 CPU 为整波主机忙碌 ticks 占比，内存为 MemAvailable，磁盘为存储目录所在卷剩余空间，均受同机活动影响。
+- 比较器按时间顺序读取 A/B、B/A、A/B。每项变化率按 `100 × (B / A - 1)` 计算，保留六个原值、三对变化及中位数。两侧提交和二进制均相同时，三对变化绝对值的中位数为 `noise_pct`。该值是经验波动范围，只有三对样本，不作统计显著性结论。候选指标应达到各 Issue 目标，改善超过同档噪声，且至少两对改善。其他指标若重复劣化超过 5% 且超过噪声，按 [#143](https://github.com/nautilus-runtime/nautilus/issues/143) 处理。
+- 原始报告采用排他创建。环境不一致、波次缺失、状态校验失败、回收失败或进程重启的报告不能纳入比较。保留失败报告并以新路径重测。用 [NT-09 容量和清场记录](SOAK.md) 检查资源瓶颈，用 [NT-18 预热领取实测](benchmarks/vm-claims-amd64.csv) 单独分析已有待命 Pod。预热领取包含控制器与客户端开销，不与本节冷启动合并。
