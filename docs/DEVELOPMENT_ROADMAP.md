@@ -13,7 +13,7 @@
 | 镜像和存储 | PullImage 缓存压缩层并准备可复用的镜像树。流式解包覆盖 tar、gzip 和 zstd。21 层镜像的配对测试中，两版各完成 110 个 VM Pod、1,100 次热 ExecSync，清理并发为 4；清场后 daemon PSS 从 705.0 MiB 降到 71.9 MiB。[测量条件](VM_AGENT_LOOP.md#daemon-解包内存复验) |
 | 镜像交付 | 支持按源配置 Registry、单平台 OCI 离线导入导出和按仓库校验 P-256 分离签名。删除最后一个引用时回收独占内容，CLI 可预览空间。[配置](CONFIGURATION.md#按源域配置-registry) · [验签测试](CRITEST_RESULTS.md#nt-12-验证) |
 | 节点运维 | 可选 Prometheus 和 OTLP 导出，支持离线配置检查和依赖诊断。[配置与限制](CONFIGURATION.md#prometheus-指标) |
-| Agent | 原生 OCI 与 VM 可使用单写者工作区，支持离线克隆、快照与恢复。限时会话策略只覆盖原生 OCI。VM 可由 Agent Sandbox 管理预热库存。[工作区](CONFIGURATION.md#节点工作区) · [领取实测](VM_RUNTIME.md#nt-18-vm-冷启动与预热领取) |
+| Agent | 原生 OCI 与 VM 可使用单写者工作区，支持离线克隆、快照与恢复。两者均支持可信 standalone 调用方显式选择[离线限时会话](CONFIGURATION.md#限时-agent-会话)。VM 可由 Agent Sandbox 管理预热库存。[工作区](CONFIGURATION.md#节点工作区) · [领取实测](VM_RUNTIME.md#nt-18-vm-冷启动与预热领取) |
 | CRI 指标 | 原生 OCI 和 VM 通过 kubelet 暴露 cAdvisor 兼容指标。VM 包含可归属的 guest 文件系统、进程和 Pod 网卡，设备 I/O 取决于 guest 的块设备。 [CRI 验证记录](CRITEST_RESULTS.md) |
 | 网络与安全 | 原生 OCI 支持 CNI、hostPort、seccomp 和 AppArmor。Pod VM 当前使用 IPv4 bridge 和 host-local CNI。Wasm 策略可在创建 Pod、创建容器和启动容器时检查请求。[架构](ARCHITECTURE.md) · [VM 设计](VM_RUNTIME.md) |
 

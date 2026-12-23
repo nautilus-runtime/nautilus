@@ -6,7 +6,7 @@
 
 ### 双驱动节点回归
 
-在两台空闲、可丢弃的 Linux amd64 VM 各执行一次下面的命令，分别设置 `DRIVER=libcontainer` 和 `DRIVER=exec`。也可在同一台 VM 上按顺序执行，结果目录每次须为新目录。需有 systemd、cgroup v2、Python 3.10+、iproute2、util-linux、runc、crictl 和 critest v1.37.0，及 /opt/cni/bin 下的 loopback、bridge、host-local。预留 UID/GID 1000–1049575 和 10.238.91.0/24，节点应有非回环主机地址。不要在工作节点或共享构建机执行。按下一节第 1 步准备镜像缓存，复制到 VM 后可断网。
+在两台空闲、可丢弃的 Linux amd64 或 arm64 VM 各执行一次下面的命令，分别设置 `DRIVER=libcontainer` 和 `DRIVER=exec`。也可在同一台 VM 上按顺序执行，结果目录每次须为新目录。需有 systemd、cgroup v2、Python 3.10+、iproute2、util-linux、runc、crictl 和 critest v1.37.0，及 /opt/cni/bin 下的 loopback、bridge、host-local。预留 UID/GID 1000–1049575 和 10.238.91.0/24，节点应有非回环主机地址。不要在工作节点或共享构建机执行。按下一节第 1 步准备镜像缓存，复制到 VM 后可断网。
 
 ```sh
 sudo python3 scripts/verify_cri_node.py --daemon "$DAEMON" --cache "$CACHE" \
@@ -19,9 +19,9 @@ sudo python3 scripts/verify_cri_node.py --daemon "$DAEMON" --cache "$CACHE" \
 
 ## 在隔离节点运行 critest v1.37.0
 
-[`critest_registry.py`](critest_registry.py) 为 Linux/amd64 验收提供只读的本地镜像源。它按[固定清单](critest-images-v1.37.0.txt)解析 22 个引用，对每个索引、平台 manifest、配置和层核对 SHA-256，并核对描述符中的字节数。清单保留同一镜像的多标签、跨仓库引用和原始摘要，适合验证镜像 ID、状态和删除。切换 cri-tools 版本时需重新核对引用和摘要。
+[`critest_registry.py`](critest_registry.py) 为 Linux amd64 和 arm64 验收提供只读的本地镜像源。它按目标架构从[固定清单](critest-images-v1.37.0.txt)解析 22 个引用，对每个索引、平台 manifest、配置和层核对 SHA-256，并核对描述符中的字节数。清单保留同一镜像的多标签、跨仓库引用和原始摘要，适合验证镜像 ID、状态和删除。切换 cri-tools 版本时需重新核对引用和摘要。
 
-1. 在可访问上游仓库及其重定向地址的机器上，用 Python 3.9+ 和 curl 准备缓存。中断后可重跑。已存在的文件也会校验，摘要不符时先移走对应文件再重试。
+1. 在可访问上游仓库及其重定向地址的机器上，用 Python 3.9+ 和 curl 准备缓存。跨架构准备时指定 `--arch amd64` 或 `--arch arm64`。脚本在 aarch64 节点默认选择 arm64，其他机器默认选择 amd64。清单按 [cri-tools v1.37.0 的 GOARCH](https://github.com/kubernetes-sigs/cri-tools/blob/v1.37.0/pkg/validate/consts_linux.go#L31) 选择独立的 hostnet-nginx 镜像。中断后可重跑。已存在的文件也会校验，摘要不符时先移走对应文件再重试。
 
    ```sh
    python3 scripts/critest_registry.py fetch "$CACHE"

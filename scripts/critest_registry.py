@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Fetch and serve the pinned Linux/amd64 images for critest v1.37.0."""
+"""Fetch and serve the pinned Linux amd64 and arm64 images for critest v1.37.0."""
 
 import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import platform
 import re
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
+ARCH = "arm64" if platform.machine() == "aarch64" else "amd64"
 IMAGES = Path(__file__).with_name("critest-images-v1.37.0.txt")
 ACCEPT = ", ".join([
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -29,7 +31,7 @@ def check(path, digest):
         raise ValueError(f"digest mismatch for {path}, expected {digest}")
 
 
-def inventory(cache, fetch):
+def inventory(cache, fetch, arch=ARCH, image=None):
     routes = {}
     verified = set()
 
@@ -63,14 +65,21 @@ def inventory(cache, fetch):
 
     for line in IMAGES.read_text().splitlines():
         repo, ref, digest = line.split()
+        if image and f"{repo}:{ref}" != image:
+            continue
+        # cri-tools selects the single-platform hostnet image by GOARCH.
+        if "/hostnet-nginx-" in repo and not repo.endswith("-" + arch):
+            continue
         manifest = add(repo, "manifests", digest)
         routes[f"/v2/{repo}/manifests/{ref}"] = routes[f"/v2/{repo}/manifests/{digest}"]
         if "manifests" in manifest:
             linux = next(d for d in manifest["manifests"]
-                         if d["platform"]["os"] == "linux" and d["platform"]["architecture"] == "amd64")
+                         if d["platform"]["os"] == "linux" and d["platform"]["architecture"] == arch)
             manifest = add(repo, "manifests", linux["digest"], linux["size"])
         for desc in [manifest["config"], *manifest["layers"]]:
             add(repo, "blobs", desc["digest"], desc["size"])
+    if not verified:
+        raise ValueError(f"no matching image for {image} on {arch}")
     print(f"Verified {len(verified)} objects from {IMAGES.name}", flush=True)
     return routes
 
@@ -103,11 +112,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["fetch", "check", "serve"])
     parser.add_argument("cache", type=Path)
+    parser.add_argument("--arch", choices=["amd64", "arm64"], default=ARCH)
+    parser.add_argument("--image", help="fetch or check just one pinned repo:tag")
     parser.add_argument("--port", type=int, default=5151)
     args = parser.parse_args()
     if args.action == "fetch":
         args.cache.mkdir(parents=True, exist_ok=True)
-    routes = inventory(args.cache, args.action == "fetch")
+    routes = inventory(args.cache, args.action == "fetch", args.arch, args.image)
     if args.action == "serve":
         with ThreadingHTTPServer(("127.0.0.1", args.port), Registry) as server:
             server.routes = routes
