@@ -235,9 +235,19 @@ virtiofsd = "{assets}/virtiofsd"
                         return json.loads(run(*cli, "inspect", container))["Sandbox"]["Id"]
 
                     def retry_cleanup(owner):
-                        for _ in range(2):
-                            run(*cri, "stopp", owner)
-                            run(*cri, "rmp", owner)
+                        # crictl rmp preflights PodSandboxStatus, which returns NotFound
+                        # after expiry. Send the CRI requests directly (field 1 is the ID).
+                        raw = str(uuid.UUID(owner)).encode()
+                        payload = bytes([10, len(raw)]) + raw
+                        frame = bytes([0]) + len(payload).to_bytes(4, "big") + payload
+                        for method in ("StopPodSandbox", "RemovePodSandbox") * 2:
+                            headers = subprocess.check_output([
+                                "curl", "-sS", "--unix-socket", sock, "--http2-prior-knowledge",
+                                "-H", "Content-Type: application/grpc", "-H", "te: trailers",
+                                "-D", "-", "-o", "/dev/null", "--data-binary", "@-",
+                                "http://localhost/runtime.v1.RuntimeService/" + method,
+                            ], input=frame, timeout=30)
+                            assert b"grpc-status: 0" in headers.splitlines(), (method, headers)
                         wait_empty(10)
 
                     started = time.monotonic()
