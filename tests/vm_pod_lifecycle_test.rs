@@ -922,6 +922,14 @@ async fn cri_pod_network_survives_daemon_restart_and_releases_on_stop() -> Resul
             "CRI VM Pod IPs {} and {}, preserved across SIGKILL, DEL failure recovered",
             records[0].1, records[1].1
         );
+        let mut bad_dns = request("bad-dns");
+        bad_dns.config.as_mut().unwrap().dns_config = Some(rt::DnsConfig {
+            servers: vec!["::1".into()],
+            ..Default::default()
+        });
+        let error = cri.run_pod_sandbox(bad_dns).await.unwrap_err();
+        ensure!(error.code() == tonic::Code::Unavailable, "{error}");
+        ensure!(error.message().contains("VM DNS requires IPv4"));
         if let Some(legacy) = std::env::var_os("NAUTILUS_VM_IDENTITY_INITRAMFS") {
             daemon.kill().await?;
             config.runtime.sandboxes.vm.as_mut().unwrap().initramfs = legacy.into();

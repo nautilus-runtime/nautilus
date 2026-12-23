@@ -135,7 +135,9 @@ impl PodManager {
             };
             store
                 .start_with_network(id, images, resources, attach)
-                .await?;
+                .await
+                // Preserve the CNI error's CRI status across the VMM I/O boundary.
+                .map_err(|e| e.downcast::<Error>().unwrap_or_else(Error::Io))?;
             let nic = attached.ok_or_else(|| Error::Network("missing VM network".into()))?;
             store.verify_network(id, &nic).await?;
             pod.network_ip = info.ip;
