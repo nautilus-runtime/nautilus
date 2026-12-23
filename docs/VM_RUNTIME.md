@@ -351,3 +351,9 @@ sudo python3 tests/native_agent.py --daemon "$DAEMON" --client "$CLIENT" --drive
 ```
 
 [专项测试](../tests/native_agent.py) 在 daemon socket 上比较同一后端、同一已缓存签名镜像的普通启动与策略启动，三对交替计时至首次读取 boot ID。普通 VM 与限时 VM 配置相同的 224 MiB guest RAM 和 0.5 CPU，普通路径包含 CNI，限时 VM 另给 VMM 64 MiB 余量并把工具限制到 96 MiB。差值反映两种完整启动路径，不能单独归因于验签。验证签名拒绝、工作区单挂载、只读根、空能力集、无外部路由、guest 与宿主 boot ID 不同、CRI 返回的工具资源约束、按容器 ID 查询的统计和 VMM 实际 cgroup 限制，再确认 daemon 重启后 boot ID 不变、到期释放工作区且数据仍可读。
+
+### 空闲页上报试验（#154）
+
+[Kata 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/runtime/virtcontainers/clh.go#L639-L645) 使用容量为零的 balloon 启用 Cloud Hypervisor 空闲页上报。[Firecracker v1.19.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L63-L120) 也提供显式调整 balloon 的接口。这里保持 guest RAM 和 cgroup 预算不变，仅在节点显式设置 `[runtime.sandboxes.vm] free_page_reporting = true` 时为新 VM 请求上报。需要支持该设备的 VMM 和内核。关闭配置并重启 daemon 只影响以后启动的 VM。旧 VM 不热插拔设备。
+
+通过 CRI 创建 1、4、16 个会话的三组 Pod，分别在未额外分配、持有 48 MiB tmpfs 文件和删除文件后采样。三组同时空闲，按组依次执行有状态突发调用，校验 boot ID、资源预算和清场。300 秒为采样时刻，各组实际恢复时刻还包括采样及前组执行时间。长空闲之后额外进行九次 5 秒循环。

@@ -247,6 +247,9 @@ pub struct VmConfig {
     /// Rust virtiofsd executable for a private, writable Pod export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtiofsd: Option<PathBuf>,
+    /// Let the guest report unused pages without reducing its memory budget.
+    #[serde(default)]
+    pub free_page_reporting: bool,
 }
 
 impl Default for SandboxesConfig {
