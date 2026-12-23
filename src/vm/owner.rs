@@ -318,8 +318,7 @@ impl PodVmStore {
         config: &VmConfig,
         resources: &VmResources,
     ) -> io::Result<String> {
-        self.start_with_network(id, config, resources, None)
-            .await
+        self.start_with_network(id, config, resources, None).await
     }
 
     pub(crate) async fn start_with_network(
@@ -762,7 +761,10 @@ impl Lease {
         let share_ready = start.elapsed();
         // A failed or canceled CNI operation must never launch an offline VMM.
         let network = match network {
-            Some(rx) => Some(rx.await.map_err(|_| io::Error::other("VM network setup failed"))?),
+            Some(rx) => Some(
+                rx.await
+                    .map_err(|_| io::Error::other("VM network setup failed"))?,
+            ),
             None => None,
         };
         let prepared = start.elapsed();
