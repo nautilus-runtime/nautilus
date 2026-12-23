@@ -928,10 +928,18 @@ async fn cri_pod_network_survives_daemon_restart_and_releases_on_stop() -> Resul
             ..Default::default()
         });
         let error = cri.run_pod_sandbox(bad_dns).await.unwrap_err();
+        // Failed ADD triggers a readiness probe. Drain it before removing the
+        // temporary state directory, otherwise SIGKILL strands its services.
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(daemon.id().context("daemon exited")? as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        )?;
+        ensure!(timeout(Duration::from_secs(15), daemon.wait())
+            .await??
+            .success());
         ensure!(error.code() == tonic::Code::Unavailable, "{error}");
         ensure!(error.message().contains("VM DNS requires IPv4"));
         if let Some(legacy) = std::env::var_os("NAUTILUS_VM_IDENTITY_INITRAMFS") {
-            daemon.kill().await?;
             config.runtime.sandboxes.vm.as_mut().unwrap().initramfs = legacy.into();
             config.to_file(&config_file)?;
             (daemon, cri) = start_daemon_in(root, false).await?;
@@ -945,17 +953,18 @@ async fn cri_pod_network_survives_daemon_restart_and_releases_on_stop() -> Resul
                 .into_inner()
                 .items
                 .is_empty());
-            ensure!(fs::read_dir(root.join("vms"))?
-                .flatten()
-                .all(|e| e.path().extension().is_none()));
-            ensure!(fs::read_dir(&config.network.netns_dir)?.next().is_none());
-            ensure!(fs::read_dir(leases.join("network13"))?.flatten().all(|e| e
-                .file_name()
-                .to_string_lossy()
-                .parse::<std::net::Ipv4Addr>()
-                .is_err()));
+            daemon.kill().await?;
         }
-        daemon.kill().await?;
+        ensure!(fs::read_dir(root.join("vms"))?
+            .flatten()
+            .all(|e| e.path().extension().is_none()));
+        ensure!(fs::read_dir(&config.network.netns_dir)?.next().is_none());
+        ensure!(fs::read_dir(leases.join("network13"))?.flatten().all(|e| e
+            .file_name()
+            .to_string_lossy()
+            .parse::<std::net::Ipv4Addr>()
+            .is_err()));
+
         Ok::<(), anyhow::Error>(())
     }
     .await;
