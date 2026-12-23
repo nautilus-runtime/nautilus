@@ -207,3 +207,26 @@ For warm workloads, add `--baseline "$BEFORE_SOCK"` to the `benchmark_cri.py` co
 | Pod networking | Repeat with the same CNI configuration in isolated networks and verify pod connectivity. | Sandbox P95, DNS/connectivity result, IP lease cleanup |
 | Concurrent capacity | Ramp batch size on a dedicated host. Record errors, resource saturation and recovery at each level. | Throughput, latency, CPU pressure, peak memory, I/O, remaining objects |
 | Kubernetes path | Run the same Pod on equivalent kubelet nodes, one runtime per node. | Pod scheduled to Ready, image-pull events, container start and readiness timestamps |
+
+## Detached workspace clones
+
+On 2026-12-23 UTC, DGX Spark ARM64 with Linux 7.0.0-1019-nvidia and an 8 GiB loop-backed ext4 volume, release `a63f479` copied a detached tree into a private staging directory. The previous release (`8e5fa06`, same runtime binary as #144) packed a checksummed archive and unpacked it. The new path retains writer exclusion, USTAR name and size limits, ownership and permission checks, exclusive creation and atomic publication. The portable bounded stream copy works without reflinks. External snapshots and restores still use the checksummed archive.
+
+| Fixture | Concurrent | P50 ms A → B | P95 ms A → B | Paired P95 change | List P95 ms A → B | Peak added MiB A → B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 GiB | 1 | 5162 → 143 | 5240 → 150 | −97.16% | 5230 → 140 | 2048 → 1024 |
+| 1 GiB | 4 | 10664 → 296 | 21285 → 1078 | −94.96% | 21493 → 1115 | 5120 → 4096 |
+| 10,000 × 4 KiB | 1 | 401 → 189 | 407 → 192 | −52.55% | 397 → 182 | 83.25 → 39.30 |
+| 10,000 × 4 KiB | 4 | 807 → 369 | 1585 → 722 | −54.51% | 1592 → 720 | 201.15 → 157.20 |
+
+[480 clone observations](benchmarks/workspace-clone-arm64.csv). Each value is the median of three per-build statistics, with nearest-rank percentiles. Percentage changes use three paired ratios in A/B, B/A, A/B order. Every pair improved. The smallest large-file P95 gain was 94.88%. #151 did not measure clones, so its VM timings cannot supply a clone noise band. The three control P95s and all individual timings are in the linked data. Per-wave wait and peak fields repeat across clones. The unrelated list RPC started 10 ms after dispatch. Each 4-way run supplied only five list samples. Free-space polling every 5 ms captures an approximate peak including finished outputs. The ext4 test volume has no shared file extents. Median allocated space per clone was 1024.01 or 39.30 MiB both before and after overwriting 10% of the data. The reduction is temporary storage. The test measures client time through rename, with writeback and mutation outside timing.
+
+On a disposable node, give each run a fresh empty 8 GiB loop-backed ext4 mount at the private `storage.root_dir/.workspaces-v1` before starting the test daemon. Use mode 0700 and no reserved blocks. Only the benchmark may write there. The harness deliberately fills this volume to exercise ENOSPC, verifies no partial entry, releases the filler and retries. Never use a live workspace volume. Run the same client against both builds.
+
+```sh
+python3 -B tests/workspace_clone_benchmark.py --root "$MOUNT" --socket "$SOCKET" --client "$CLIENT"
+python3 -B tests/native_workspace.py --daemon "$DAEMON" --client "$CLIENT" --driver libcontainer \
+    --assets "$ASSETS" --cache "$CACHE"
+```
+
+The native and VM test passed with Cloud Hypervisor 55.0, virtiofsd 1.10.0 and guest runc 1.5.3, including restart, competing writers, independent writes, corrupt archive rejection and cross-backend restore. Linux Rust 1.90.0 checks passed (215 tests excluding a nested invocation, eight ignored). To use the archive route explicitly, snapshot the detached source and restore to a new name.

@@ -124,12 +124,83 @@ def summarize(report, *, progress=False):
                 max_clean_pss_kib=max(e["after"]["daemon_pss_kib"] for e in clean))
 
 
+def density(events):
+    """Validate fixed four-session ramps separately from NT-09."""
+    from burst_density import distribution, guard
+    rows = iter(events)
+    seen = set()
+    results = []
+
+    def take(kind):
+        row = next(rows, {})
+        if row.get("event") != kind:
+            raise ValueError(f"expected density {kind}")
+        return row
+
+    for i in range(3):
+        for driver in ("runc", "vm"):
+            start = take("begin")
+            if (start["driver"], start["index"]) != (driver, i):
+                raise ValueError("unexpected ramp")
+            samples, rates, memory, cpu = [], [], [], []
+            for level in range(4, 17, 4):
+                live = take("live")
+                if live["level"] != level or len(live["group"]) != 4:
+                    raise ValueError("unexpected live count")
+                for item in live["group"]:
+                    for key in ("pod", "container", "boot") if driver == "vm" else ("pod", "container"):
+                        if not item[key] or item[key] in seen:
+                            raise ValueError(f"recycled {key}")
+                        seen.add(item[key])
+                for tick in range(61 if level == 16 else 1):
+                    event = take("burst")
+                    if (event["level"], event["tick"]) != (level, tick):
+                        raise ValueError("missing burst")
+                    times = event["times"]
+                    flat = sum(times, [])
+                    if (len(times) != level or any(len(row) != 3 for row in times)
+                            or any(not math.isfinite(t) or t < 0 for t in flat)
+                            or event["stats"] != distribution(flat)
+                            or event["stats"]["p95"] > 600 or event["stats"]["p99"] > 1000
+                            or not 0 < event["duration"] < 30000):
+                        raise ValueError("invalid burst")
+                    before, after = event["before"], event["after"]
+                    for point in (before, after):
+                        guard(start["initial"], point)
+                    if level == 16:
+                        offset = event["elapsed_ms"] - event["duration"] - live["elapsed_ms"]
+                        if abs(offset - tick * 30000) > 1000:
+                            raise ValueError("hold cadence mismatch")
+                        samples.extend(flat)
+                        rates.append(48000/event["duration"])
+                        memory.append(after["available_mib"])
+                        delta = [y - x for x, y in zip(before["cpu"], after["cpu"])]
+                        cpu.append(100 * (1 - sum(delta[3:5])/sum(delta)))
+            clean = take("clean")
+            guard(start["initial"], clean["after"])
+            if clean["index"] != i or clean["elapsed_ms"] - live["elapsed_ms"] < 1800000:
+                raise ValueError("incomplete hold")
+            results.append(dict(driver=driver, ramp=i+1, latency=distribution(samples),
+                                burst_calls_s=distribution(rates), cpu=distribution(cpu),
+                                initial=start["initial"]["available_mib"], minimum=min(memory),
+                                recovered=clean["after"]["available_mib"], cleanup_ms=clean["duration"]))
+    take("complete")
+    if next(rows, None) is not None:
+        raise ValueError("trailing records")
+    return results
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--progress", action="store_true",
                         help="verify cleaned soak waves only if incomplete (exit 2)")
+    parser.add_argument("--density", action="store_true", help="verify three 30-minute holds per backend")
     args = parser.parse_args()
+    if args.density:
+        events = (args.report / "events.jsonl").read_text().splitlines()
+        print(json.dumps(density(map(json.loads, events)), indent=2))
+        raise SystemExit
     result = summarize(args.report, progress=args.progress)
     print(json.dumps(result, indent=2))
     if result["status"] != "complete":
