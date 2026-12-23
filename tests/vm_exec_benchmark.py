@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import resource
 from pathlib import Path
 import tempfile
 import time
@@ -15,6 +16,14 @@ from vm_agent_loop_benchmark import (Session, command, distribution, environment
 
 def emit(**row):
     print(json.dumps(row), flush=True)
+
+
+def cpu(paths):
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return [1000*(children.ru_utime + children.ru_stime)] + [
+        sum(int(p.read_text().splitlines()[0].split()[1]) for p in group)/1000
+        for group in paths
+    ]
 
 
 def run(args):
@@ -41,16 +50,25 @@ def run(args):
                 emit(start=[job.result() for job in jobs])
                 if len({s.facts["boot"] for s in sessions}) != level:
                     raise RuntimeError("duplicated guest")
+                root = Path("/sys/fs/cgroup")
+                groups = [[root / Path("/proc", pid, "cgroup").read_text().strip().split("::/")[1] / "cpu.stat"]]
+                for name in ("vm", "virtiofs"):
+                    paths = list(root.rglob(f"nautilus-{name}-*.service/cpu.stat"))
+                    assert len(paths) == level
+                    groups.append(paths)
                 for burst in range((args.bursts + level - 1) // level):
                     time.sleep(args.idle_seconds)
                     before, fd_before = node_sample(args), len(list(fds.iterdir()))
+                    ticks = cpu(groups)
                     start = time.monotonic()
                     jobs = [pool.submit(s.warm, 5) for s in sessions]
                     for job in jobs:
                         job.result()
                     duration = time.monotonic() - start
+                    used = [end-begin for begin, end in zip(ticks, cpu(groups))]
                     after = node_sample(args)
                     emit(level=level, burst=burst, seconds=duration, fds=[fd_before, len(list(fds.iterdir()))],
+                         component_cpu_ms=dict(zip(("client", "daemon", "vmm", "virtiofs"), used)),
                          cpu_ms=(after["busy_ticks"]-before["busy_ticks"])*1000/os.sysconf("SC_CLK_TCK"),
                          samples=[s.facts["warm_exec_ms"][-5:] for s in sessions])
                 emit(level=level, summary=distribution(sum([s.facts["warm_exec_ms"] for s in sessions], [])))

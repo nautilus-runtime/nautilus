@@ -921,9 +921,10 @@ impl ImageManager {
     pub(crate) async fn filesystem_usage(&self) -> Result<Arc<super::usage::Report>> {
         let requested = Instant::now();
         let mut guard = self.usage_lock.clone().lock_owned().await;
-        // Only queued callers may share a scan that started after their request.
-        if let Some(report) = guard.as_ref().filter(|r| r.started > requested) {
-            return Ok(report.clone());
+        // Wake one queued peer per fresh scan. Releasing the entire queue
+        // together causes a CPU spike when CRI clients all start exec at once.
+        if let Some(report) = guard.take().filter(|r| r.started > requested) {
+            return Ok(report);
         }
         let images = self.image_store_path.clone();
         let containers = self.config.storage.container_dir.clone();
@@ -1094,11 +1095,15 @@ mod tests {
         config.storage.container_dir = dir.path().join("containers");
         let store = ImageManager::new(Arc::new(config));
         let hold = store.usage_lock.lock().await;
-        let (a, b, ()) = tokio::join!(store.filesystem_usage(), store.filesystem_usage(), async {
-            drop(hold)
-        });
+        let (a, b, c, ()) = tokio::join!(
+            store.filesystem_usage(),
+            store.filesystem_usage(),
+            store.filesystem_usage(),
+            async { drop(hold) }
+        );
         let a = a.unwrap();
         assert!(Arc::ptr_eq(&a, &b.unwrap()));
+        assert!(!Arc::ptr_eq(&a, &c.unwrap()));
         std::fs::write(dir.path().join("new"), b"data").unwrap();
         let next = store.filesystem_usage().await.unwrap();
         assert_eq!(
