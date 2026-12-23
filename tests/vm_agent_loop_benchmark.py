@@ -473,6 +473,7 @@ def run_wave(args, sessions, wave, base, baseline, log):
         raise
     finally:
         # The start/exec executor has settled all in-flight RPCs.
+        release_start = time.perf_counter_ns()
         with ThreadPoolExecutor(max_workers=level) as reaper:
             results, release_ms = measure(
                 lambda: list(reaper.map(Session.stop, sessions))
@@ -480,6 +481,7 @@ def run_wave(args, sessions, wave, base, baseline, log):
             if errors := [error for result in results for error in result]:
                 raise ExceptionGroup("CRI cleanup errors", errors)
     current = snapshot_resources(args.cfg, args.ipam_dir)
+    observed_release_ms = (time.perf_counter_ns() - release_start) / 1e6
     if current != baseline:
         raise RuntimeError(f"residual node resources {set(current) ^ set(baseline)}")
     if args.release:
@@ -495,6 +497,7 @@ def run_wave(args, sessions, wave, base, baseline, log):
             "warm_wave_ms": warm_ms,
             "launch_and_agent_wave_ms": launch_and_agent_ms if with_agent else None,
             "release_wave_ms": release_ms,
+            "observed_release_ms": observed_release_ms,
             "total_wave_ms": (time.perf_counter_ns() - begin) / 1e6,
             "sessions": facts,
         }

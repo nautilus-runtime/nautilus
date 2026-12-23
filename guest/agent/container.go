@@ -208,6 +208,19 @@ func (c *container) rollbackCreate() error {
 	return os.RemoveAll(c.dir)
 }
 
+// Called with c.mu held after init and concurrent execs have been reaped.
+// runc 1.5.3 force deletion waits at least 100 ms even for a stopped init.
+func deleteStopped(root, id string, run func(...string) error) error {
+	events, err := counters(filepath.Join(root, id, "cgroup.events"), "populated")
+	if err == nil && events["populated"] == 0 {
+		if err := run("delete", id); err == nil {
+			return nil
+		}
+	}
+	// Also handles a previous delete that completed before its reply was lost.
+	return run("delete", "--force", id)
+}
+
 func (c *container) stop(grace time.Duration) error {
 	if c.current().State == "exited" {
 		return nil
@@ -399,7 +412,7 @@ func (s *server) dispatch(ctx context.Context, q request) response {
 		}
 		if q.Op == "remove" {
 			c.execs.Wait()
-			if err := command("delete", "--force", c.id); err != nil {
+			if err := deleteStopped(podCgroup, c.id, command); err != nil {
 				return fail("runtime", err)
 			}
 			if err := os.RemoveAll(c.dir); err != nil {
