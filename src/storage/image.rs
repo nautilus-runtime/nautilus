@@ -70,7 +70,7 @@ enum Source {
 pub struct ImageManager {
     config: Arc<Config>,
     image_store_path: PathBuf,
-    usage_lock: Arc<tokio::sync::Mutex<Option<Arc<super::usage::Report>>>>,
+    usage_lock: Arc<tokio::sync::Mutex<()>>,
     content: Arc<tokio::sync::RwLock<()>>,
     retirements: Arc<tokio::sync::Notify>,
     images: tokio::sync::RwLock<HashMap<String, ImageInfo>>,
@@ -918,24 +918,13 @@ impl ImageManager {
         .map_err(|e| Error::Storage(format!("image usage preview: {e}")))?
     }
 
-    pub(crate) async fn filesystem_usage(&self) -> Result<Arc<super::usage::Report>> {
-        let requested = Instant::now();
-        let mut guard = self.usage_lock.clone().lock_owned().await;
-        // Wake one queued peer per fresh scan. Releasing the entire queue
-        // together causes a CPU spike when CRI clients all start exec at once.
-        if let Some(report) = guard.take().filter(|r| r.started > requested) {
-            return Ok(report);
-        }
+    pub(crate) async fn filesystem_usage(&self) -> Result<super::usage::Report> {
+        let guard = self.usage_lock.clone().lock_owned().await;
         let images = self.image_store_path.clone();
         let containers = self.config.storage.container_dir.clone();
         tokio::task::spawn_blocking(move || {
-            let report = Arc::new(super::usage::measure(
-                images,
-                containers,
-                Instant::now() + Duration::from_secs(5),
-            ));
-            *guard = Some(report.clone());
-            report
+            let _guard = guard;
+            super::usage::measure(images, containers, Instant::now() + Duration::from_secs(5))
         })
         .await
         .map_err(|e| Error::Storage(format!("image usage worker: {e}")))
@@ -1086,31 +1075,6 @@ fn locate_image<'a>(images: &'a HashMap<String, ImageInfo>, image_ref: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn queued_usage_shares_a_fresh_scan() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.storage.image_dir = dir.path().to_owned();
-        config.storage.container_dir = dir.path().join("containers");
-        let store = ImageManager::new(Arc::new(config));
-        let hold = store.usage_lock.lock().await;
-        let (a, b, c, ()) = tokio::join!(
-            store.filesystem_usage(),
-            store.filesystem_usage(),
-            store.filesystem_usage(),
-            async { drop(hold) }
-        );
-        let a = a.unwrap();
-        assert!(Arc::ptr_eq(&a, &b.unwrap()));
-        assert!(!Arc::ptr_eq(&a, &c.unwrap()));
-        std::fs::write(dir.path().join("new"), b"data").unwrap();
-        let next = store.filesystem_usage().await.unwrap();
-        assert_eq!(
-            next.images[0].usage.unwrap().inodes,
-            a.images[0].usage.unwrap().inodes + 1
-        );
-    }
 
     fn facts(id: char) -> super::super::pull::ImageFacts {
         let digest = format!("sha256:{}", id.to_string().repeat(64));

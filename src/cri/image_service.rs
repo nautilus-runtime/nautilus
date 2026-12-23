@@ -340,8 +340,9 @@ impl ImageService for NautilusImageService {
         _request: Request<ImageFsInfoRequest>,
     ) -> Result<Response<ImageFsInfoResponse>, Status> {
         let report = self.image_manager.filesystem_usage().await?;
-        let usage = |sample: &crate::storage::usage::Sample| FilesystemUsage {
-            timestamp: report.timestamp,
+        let timestamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let usage = |sample: crate::storage::usage::Sample| FilesystemUsage {
+            timestamp,
             fs_id: Some(FilesystemIdentifier {
                 mountpoint: sample.path.to_string_lossy().into_owned(),
             }),
@@ -349,8 +350,8 @@ impl ImageService for NautilusImageService {
             inodes_used: sample.usage.map(|v| UInt64Value { value: v.inodes }),
         };
         Ok(Response::new(ImageFsInfoResponse {
-            image_filesystems: report.images.iter().map(usage).collect(),
-            container_filesystems: report.containers.iter().map(usage).collect(),
+            image_filesystems: report.images.into_iter().map(usage).collect(),
+            container_filesystems: report.containers.into_iter().map(usage).collect(),
         }))
     }
 
