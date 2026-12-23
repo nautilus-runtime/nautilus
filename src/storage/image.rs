@@ -1094,7 +1094,9 @@ mod tests {
         config.storage.container_dir = dir.path().join("containers");
         let store = ImageManager::new(Arc::new(config));
         let hold = store.usage_lock.lock().await;
-        let (a, b, ()) = tokio::join!(biased; store.filesystem_usage(), store.filesystem_usage(), async { drop(hold) });
+        let (a, b, ()) = tokio::join!(store.filesystem_usage(), store.filesystem_usage(), async {
+            drop(hold)
+        });
         let a = a.unwrap();
         assert!(Arc::ptr_eq(&a, &b.unwrap()));
         std::fs::write(dir.path().join("new"), b"data").unwrap();
