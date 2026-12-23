@@ -165,6 +165,18 @@ enum Operation {
     Remove,
 }
 
+fn boot_pending(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::NotFound
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+    )
+}
+
 struct OnlineGuest {
     boot: String,
     invocation: String,
@@ -720,6 +732,7 @@ impl Lease {
         resources: &VmResources,
         network: Option<&VmNetwork>,
     ) -> io::Result<String> {
+        let start = Instant::now();
         // Journal the directory inode before publishing it at the canonical path.
         let staging = self.root.join(format!(".{}.work", owner.nonce));
         DirBuilder::new().mode(0o700).create(&staging)?;
@@ -740,6 +753,7 @@ impl Lease {
             self.start_share(owner, executable, resources.slice.as_deref())
                 .await?;
         }
+        let share_ready = start.elapsed();
         let mut cmd = self.service_command(owner, Service::Vmm);
         if let Some(slice) = &resources.slice {
             cmd.arg("--slice").arg(slice);
@@ -804,26 +818,32 @@ impl Lease {
             .ok_or_else(|| io::Error::other("VMM exited during start"))?;
         owner.invocation = Some(unit.invocation);
         self.save(owner)?;
+        let submitted = start.elapsed();
         timeout(BOOT_BUDGET, async {
+            // Avoid repeatedly spawning systemctl for both services while the
+            // guest is booting. This hint never authorizes a ready response.
+            let (_dir, dir) = self.open_socket_directory(owner)?;
+            let socket = dir.join("vsock.sock");
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                match crate::vm::guest::identify(&socket, &owner.id, &owner.nonce).await {
+                    Err(e) if boot_pending(e.kind()) => sleep(Duration::from_millis(20)).await,
+                    Ok(_) => break,
+                    Err(e) => return Err(e),
+                }
+            }
             loop {
                 match self.online(owner).await {
-                    Ok(Some(guest)) => return self.commit_guest(owner, guest),
+                    Ok(Some(guest)) => {
+                        tracing::debug!(pod_id=%owner.id, share_us=share_ready.as_micros() as u64,
+                            launch_us=(submitted-share_ready).as_micros() as u64,
+                            handshake_us=(start.elapsed()-submitted).as_micros() as u64, "VM boot phases");
+                        return self.commit_guest(owner, guest);
+                    }
                     Ok(None) => {
                         return Err(io::Error::other("VMM exited before guest became available"))
                     }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::NotFound
-                                | ErrorKind::ConnectionRefused
-                                | ErrorKind::ConnectionReset
-                                | ErrorKind::UnexpectedEof
-                                | ErrorKind::BrokenPipe
-                                | ErrorKind::TimedOut
-                        ) =>
-                    {
-                        sleep(Duration::from_millis(80)).await
-                    }
+                    Err(e) if boot_pending(e.kind()) => sleep(Duration::from_millis(80)).await,
                     Err(e) => return Err(e),
                 }
             }
@@ -1087,6 +1107,13 @@ mod tests {
         })
         .await
         .expect("test endpoint remained live after its listener was dropped");
+    }
+
+    #[test]
+    fn boot_hint_never_retries_invalid_identity() {
+        assert!(boot_pending(ErrorKind::ConnectionRefused));
+        assert!(!boot_pending(ErrorKind::InvalidData));
+        assert!(!boot_pending(ErrorKind::PermissionDenied));
     }
 
     #[tokio::test]

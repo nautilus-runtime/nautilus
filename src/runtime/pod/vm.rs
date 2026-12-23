@@ -116,9 +116,11 @@ impl PodManager {
             // Keep the authenticated vsock and guest loopback, with no CNI or virtual NIC.
             store.start_with_resources(id, images, resources).await?;
         } else {
+            let begin = std::time::Instant::now();
             let net = PodNet::new(self.config.clone());
             let mut info = net.reserve_vm(id)?;
             let mut nic = net.attach_vm(id, &mut info, dns).await?;
+            tracing::debug!(pod_id=id, network_us=begin.elapsed().as_micros() as u64, "VM network ready");
             nic.hostname.clone_from(&pod.hostname);
             store
                 .start_with_network(id, images, resources, Some(&nic))
