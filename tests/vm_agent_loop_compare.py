@@ -21,6 +21,7 @@ def metrics(records):
     ):
         raise ValueError("requires the complete deterministic 1/4/16 baseline")
     seen = set()
+    guests = set()
     for wave in records[1:-2]:
         if (
             len(wave["bursts_ms"]) != 2
@@ -32,11 +33,19 @@ def metrics(records):
             if identity in seen or "error" in session or session.get("errors"):
                 raise ValueError("duplicate or failed session")
             seen.add(identity)
+            if env["handler"] == "vm":
+                if session["boot"] in guests or set(session["idle"]) != {
+                    "vm",
+                    "virtiofs",
+                }:
+                    raise ValueError("reused VM or incomplete memory evidence")
+                guests.add(session["boot"])
             times = [
                 session[k]
                 for k in ("sandbox_ms", "create_ms", "start_ms", "first_exec_ms")
             ]
-            if sum(times) != session["fresh_to_first_exec_ms"] or any(
+            # Python 3.12 changed float summation. Accept rounding across replay hosts.
+            if not math.isclose(sum(times), session["fresh_to_first_exec_ms"]) or any(
                 not math.isfinite(v) or v <= 0 for v in times + session["warm_exec_ms"]
             ):
                 raise ValueError("invalid per-operation timing")

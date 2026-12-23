@@ -93,6 +93,18 @@ class Baseline(unittest.TestCase):
         with self.assertRaises(SystemExit):
             compare(self.runs)
 
+    def test_exclude_reused_guest(self):
+        records = self.runs[0]
+        records[0]["handler"] = "vm"
+        for wave in records[1:-2]:
+            for session in wave["sessions"]:
+                session["boot"] = "same"
+                session["idle"] = {
+                    name: {"pss_bytes": 1 << 20} for name in ("vm", "virtiofs")
+                }
+        with self.assertRaisesRegex(ValueError, "reused VM"):
+            compare(self.runs)
+
     def test_exclude_mismatched_driver(self):
         self.runs[1][0]["baseline"]["idle_seconds"] = 3
         with self.assertRaises(ValueError):
