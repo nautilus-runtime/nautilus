@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Measure real VM Pod lifecycles on one dedicated, preconfigured Nautilus node."""
+"""Measure real OCI and VM Pod lifecycles on one dedicated, preconfigured Nautilus node."""
 
 import argparse
 import hashlib
 import ipaddress
 import json
 import math
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
-import tomllib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+LIMITS = {"memory_limit_in_bytes": 384 << 20, "cpu_quota": 100000, "cpu_period": 100000}
+OVERHEAD_BYTES = 128 << 20
 
 
 def command(argv, timeout=90):
@@ -46,14 +50,14 @@ def distribution(values):
     ordered = sorted(values)
     return {
         key: round(ordered[math.ceil(fraction * len(ordered)) - 1], 3)
-        for key, fraction in (("p50", 0.5), ("p95", 0.95))
+        for key, fraction in (("p50", 0.5), ("p95", 0.95), ("p99", 0.99))
     } | {"n": len(values)}
 
 
 def snapshot_resources(cfg, ipam):
     state = Path(cfg["runtime"]["state_dir"])
     paths = set((state / "vms").glob("*")) | set((state / "vm-network").glob("*.json"))
-    paths.update(Path(cfg["network"]["netns_dir"]).glob("vm-*"))
+    paths.update(Path(cfg["network"]["netns_dir"]).glob("*"))
     for entry in ipam.glob("*"):
         try:
             ipaddress.ip_address(entry.name)
@@ -119,6 +123,66 @@ def service_memory(unit):
     }
 
 
+def digest(path):
+    with Path(path).open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def environment(args):
+    runtime = args.cfg["runtime"]
+    network = args.cfg["network"]
+    cni = Path(network["cni_config_dir"])
+    assets = [
+        Path(network["cni_bin_dir"]) / name
+        for name in ("bridge", "host-local", "loopback")
+    ]
+    assets += sorted(
+        p for p in cni.iterdir() if p.suffix in (".conf", ".conflist", ".json")
+    )
+    if args.runtime == "vm":
+        assets += [
+            Path(runtime["sandboxes"]["vm"][key])
+            for key in ("kernel", "initramfs", "vmm", "virtiofsd")
+        ]
+    return {
+        "host": command(["uname", "-n"]),
+        "arch": command(["uname", "-m"]),
+        "cpu_count": os.cpu_count(),
+        "gomaxprocs": os.getenv("GOMAXPROCS"),
+        "mem_total": Path("/proc/meminfo").read_text().splitlines()[0],
+        "filesystem": command(
+            ["findmnt", "-n", "-o", "FSTYPE", "-T", args.cfg["storage"]["root_dir"]]
+        ),
+        "driver": runtime.get("runc", {}).get("driver", "libcontainer"),
+        "config_sha256": digest(args.config),
+        "driver_sha256": digest(__file__),
+        "client_sha256": digest(shutil.which(args.crictl)),
+        "assets_sha256": {str(p): digest(p) for p in assets},
+        "idle_seconds": args.idle_seconds,
+        "resources": LIMITS,
+        "overhead_bytes": OVERHEAD_BYTES if args.runtime == "vm" else 0,
+    }
+
+
+def node_sample(args):
+    fields = Path("/proc/stat").read_text().splitlines()[0].split()
+    # CPU ticks through steal. Guest time is already included in user/nice.
+    ticks = list(map(int, fields[1:9]))
+    available = next(
+        int(line.split()[1])
+        for line in Path("/proc/meminfo").read_text().splitlines()
+        if line.startswith("MemAvailable:")
+    )
+    return {
+        "cpu_ticks": sum(ticks),
+        "busy_ticks": sum(ticks) - ticks[3] - ticks[4],
+        "available_MiB": available / 1024,
+        "disk_free_MiB": shutil.disk_usage(args.cfg["storage"]["root_dir"]).free
+        / (1 << 20),
+        "daemon_pss_MiB": service_memory(args.daemon_unit)["pss_bytes"] / (1 << 20),
+    }
+
+
 class Session:
     def __init__(self, cri, args, namespace, root):
         self.cri, self.args = cri, args
@@ -127,6 +191,13 @@ class Session:
         self.path.mkdir()
         labels = {"io.nautilus.benchmark": namespace}
         ns = {"network": 0, "pid": 1, "ipc": 0}
+        pod_linux = {"security_context": {"namespace_options": ns}}
+        container_linux = pod_linux.copy()
+        if args.runtime == "vm":
+            pod_linux["resources"] = LIMITS
+            pod_linux["overhead"] = {"memory_limit_in_bytes": OVERHEAD_BYTES}
+        else:
+            container_linux["resources"] = LIMITS
         self.pod_config = self.path / "pod.json"
         self.pod_config.write_text(
             json.dumps(
@@ -138,15 +209,7 @@ class Session:
                     },
                     "labels": labels,
                     "log_directory": str(self.path),
-                    "linux": {
-                        "security_context": {"namespace_options": ns},
-                        "resources": {
-                            "memory_limit_in_bytes": 384 << 20,
-                            "cpu_quota": 100000,
-                            "cpu_period": 100000,
-                        },
-                        "overhead": {"memory_limit_in_bytes": 128 << 20},
-                    },
+                    "linux": pod_linux,
                 }
             )
         )
@@ -159,7 +222,7 @@ class Session:
                     "image": {"image": args.image},
                     "command": ["/bin/sh", "-c", "exec sleep 86400"],
                     "log_path": "worker.log",
-                    "linux": {"security_context": {"namespace_options": ns}},
+                    "linux": container_linux,
                 }
             )
         )
@@ -171,7 +234,9 @@ class Session:
         result = {}
         self.started_at = time.monotonic()
         self.pod, result["sandbox_ms"] = measure(
-            lambda: self.cri("runp", "--runtime=vm", str(self.pod_config))
+            lambda: self.cri(
+                "runp", f"--runtime={self.args.runtime}", str(self.pod_config)
+            )
         )
         self.container, result["create_ms"] = measure(
             lambda: self.cri("create", self.pod, str(self.config), str(self.pod_config))
@@ -205,10 +270,9 @@ class Session:
         assert self.facts["idle"]["vm"]["memory_max"] == str(512 << 20)
         assert self.facts["idle"]["vm"]["cpu_max"] == "100000 100000"
 
-    def warm(self):
-        last = "seed"
-        samples = []
-        for i in range(self.args.execs):
+    def warm(self, count):
+        samples = self.facts.setdefault("warm_exec_ms", [])
+        for i in range(len(samples), len(samples) + count):
             # Carry data between real tool calls in the same container filesystem.
             check = (
                 "test ! -e /tmp/nt-tool-state"
@@ -222,15 +286,13 @@ class Session:
                 + check
                 + '; echo "$2" >/tmp/nt-tool-state; cat /tmp/nt-tool-state',
                 "tool",
-                last,
+                str(i - 1),
                 str(i),
             ]
             out, elapsed = measure(self.execute, cmd)
             if out != str(i):
                 raise RuntimeError(f"guest workspace returned {out!r}")
             samples.append(elapsed)
-            last = str(i)
-        self.facts["warm_exec_ms"] = samples
 
     def agent(self):
         from vm_agent_loop_workload import run_agent
@@ -326,7 +388,9 @@ class Session:
             if object_id:
                 for op in operations:
                     try:
-                        self.cri(*op, object_id)
+                        _, ms = measure(self.cri, *op, object_id)
+                        if hasattr(self, "facts"):
+                            self.facts[op[0] + "_ms"] = ms
                     except (
                         OSError,
                         RuntimeError,
@@ -339,6 +403,7 @@ class Session:
 
 def run_wave(args, sessions, wave, base, baseline, log):
     level = len(sessions)
+    node = {"before": node_sample(args)} if args.release else {}
     begin = time.perf_counter_ns()
     try:
         with ThreadPoolExecutor(max_workers=level) as pool:
@@ -358,13 +423,25 @@ def run_wave(args, sessions, wave, base, baseline, log):
 
             facts, launch_and_agent_ms = measure(phase, launch)
             wave_start_ms = (max(s.ready_at for s in sessions) - start_wave) * 1000
-            for key in ("pod", "boot", "ip", "container"):
+            keys = ["pod", "ip", "container"]
+            if args.runtime == "vm":
+                keys.append("boot")
+            for key in keys:
                 if len({f[key] for f in facts}) != level:
                     raise RuntimeError(f"concurrent sessions shared {key}")
             time.sleep(args.idle_seconds)
-            phase(Session.memory)
-            _, warm_ms = measure(phase, Session.warm)
-            if wave == 0:
+            if args.runtime == "vm":
+                phase(Session.memory)
+            if args.release:
+                node["idle"] = node_sample(args)
+            bursts = []
+            for count in [5, 5] if args.release else [args.execs]:
+                if bursts:
+                    time.sleep(args.idle_seconds)
+                _, elapsed = measure(phase, lambda session, n=count: session.warm(n))
+                bursts.append(elapsed)
+            warm_ms = sum(bursts)
+            if wave == 0 and not args.release and args.runtime == "vm":
                 sessions[-1].cancel(base)
                 for peer in sessions[:-1]:
                     assert (
@@ -405,9 +482,13 @@ def run_wave(args, sessions, wave, base, baseline, log):
     current = snapshot_resources(args.cfg, args.ipam_dir)
     if current != baseline:
         raise RuntimeError(f"residual node resources {set(current) ^ set(baseline)}")
+    if args.release:
+        node["after"] = node_sample(args)
     log(
         {
             "event": "wave",
+            "node": node,
+            "bursts_ms": bursts,
             "level": level,
             "wave": wave,
             "start_wave_ms": wave_start_ms,
@@ -428,6 +509,7 @@ def run(args, report):
     cfg = args.cfg
     base = [
         args.crictl,
+        "--config=/dev/null",
         "--runtime-endpoint",
         cfg["cri"]["listen_address"],
         "--image-endpoint",
@@ -442,7 +524,9 @@ def run(args, report):
         print(json.dumps(record, separators=(",", ":")), file=report, flush=True)
 
     info = json.loads(cri("info"))
-    if not any(h.get("name") == "vm" for h in info["runtimeHandlers"]):
+    if args.runtime == "vm" and not any(
+        h.get("name") == "vm" for h in info["runtimeHandlers"]
+    ):
         raise RuntimeError(
             "the VM runtime handler has not passed its node readiness probe"
         )
@@ -456,15 +540,18 @@ def run(args, report):
             command(["systemctl", "show", args.daemon_unit, "-p", "MainPID", "--value"])
         )
         executable = Path(f"/proc/{main_pid}/exe")
-        with executable.open("rb") as binary:
-            daemon = {
-                "sha256": hashlib.file_digest(binary, "sha256").hexdigest(),
-                "executable": str(executable.resolve()),
-                "idle": service_memory(args.daemon_unit),
-            }
+        daemon = {
+            "sha256": digest(executable),
+            "executable": str(executable.resolve()),
+            "idle": service_memory(args.daemon_unit),
+        }
     log(
         {
             "event": "environment",
+            "started_ns": time.time_ns(),
+            "handler": args.runtime,
+            "release": args.release,
+            "baseline": environment(args) if args.release else None,
             "run": label,
             "expected_waves": plan,
             "execs_per_session": args.execs,
@@ -475,10 +562,14 @@ def run(args, report):
             "load": Path("/proc/loadavg").read_text().strip(),
             "runtime": cri("version"),
             "crictl": command([args.crictl, "--version"]),
-            "vmm": command([cfg["runtime"]["sandboxes"]["vm"]["vmm"], "--version"]),
+            "vmm": command([cfg["runtime"]["sandboxes"]["vm"]["vmm"], "--version"])
+            if args.runtime == "vm"
+            else None,
             "virtiofsd": command(
                 [cfg["runtime"]["sandboxes"]["vm"]["virtiofsd"], "--version"]
-            ),
+            )
+            if args.runtime == "vm"
+            else None,
             "image": args.image,
             "config_id": image["id"],
             "resource_baseline": baseline,
@@ -551,11 +642,22 @@ def run(args, report):
             if errors:
                 log({"event": "cleanup_error", "errors": [str(e) for e in errors]})
                 raise ExceptionGroup("final cleanup failed", errors)
-            cleanup = {"event": "cleanup", "remaining_cri_objects": 0, "resource_delta": []}
+            cleanup = {
+                "event": "cleanup",
+                "remaining_cri_objects": 0,
+                "resource_delta": [],
+            }
             if daemon is not None:
                 final_pid = int(
                     command(
-                        ["systemctl", "show", args.daemon_unit, "-p", "MainPID", "--value"]
+                        [
+                            "systemctl",
+                            "show",
+                            args.daemon_unit,
+                            "-p",
+                            "MainPID",
+                            "--value",
+                        ]
                     )
                 )
                 if final_pid != main_pid:
@@ -577,10 +679,13 @@ def run(args, report):
 
 
 def summarize(records):
+    summaries = []
     waves = [r for r in records if r["event"] == "wave"]
     if not records or records[0]["event"] != "environment":
         raise SystemExit("missing benchmark environment")
     env = records[0]
+    if env.get("release") and any("error" in r or r.get("errors") for r in records):
+        raise SystemExit("benchmark errors present")
     planned = {
         (int(n), w) for n, count in env["expected_waves"].items() for w in range(count)
     }
@@ -609,6 +714,11 @@ def summarize(records):
         failures = [s["agent_error"] for s in sessions if "agent_error" in s]
         summary = {
             "concurrency": level,
+            "handler": env.get("handler", "vm"),
+            **{
+                key: distribution([s[key] for s in sessions])
+                for key in ("sandbox_ms", "create_ms", "start_ms", "first_exec_ms")
+            },
             "fresh_ms": distribution([s["fresh_to_first_exec_ms"] for s in sessions]),
             "warm_ms": distribution([v for s in sessions for v in s["warm_exec_ms"]]),
             "idle_pss_MiB": distribution(
@@ -616,7 +726,9 @@ def summarize(records):
                     sum(u["pss_bytes"] for u in s["idle"].values()) / (1 << 20)
                     for s in sessions
                 ]
-            ),
+            )
+            if env.get("handler", "vm") == "vm"
+            else None,
             "cleanup_wave_ms": distribution([w["release_wave_ms"] for w in group]),
             "warm_execs_per_second": distribution(
                 [
@@ -626,9 +738,33 @@ def summarize(records):
                     for w in group
                 ]
             ),
+            "errors": len(failures),
             "agent_successes": len(agents),
             "agent_errors": failures,
         }
+        if env.get("release"):
+            nodes = [w["node"] for w in group]
+
+            def busy(node):
+                def delta(field):
+                    return node["after"][field] - node["before"][field]
+
+                return 100 * delta("busy_ticks") / delta("cpu_ticks")
+
+            summary.update(
+                **{
+                    k: distribution([s[k] for s in sessions])
+                    for k in ("stop_ms", "rm_ms", "stopp_ms", "rmp_ms")
+                },
+                cpu_busy_percent=distribution([busy(node) for node in nodes]),
+                **{
+                    k: distribution([node["idle"][k] for node in nodes])
+                    for k in ("daemon_pss_MiB", "available_MiB", "disk_free_MiB")
+                },
+                first_after_idle_ms=distribution(
+                    [s["warm_exec_ms"][5] for s in sessions]
+                ),
+            )
         if agents:
             summary.update(
                 first_repair_correct=sum(
@@ -645,9 +781,10 @@ def summarize(records):
                     [v for s in agents for v in s["agent"]["tool_ms"]]
                 ),
             )
-        print(json.dumps(summary))
+        summaries.append(summary)
     if any("agent_error" in s for w in waves for s in w["sessions"]):
         raise SystemExit("agent session failures recorded in report")
+    return summaries
 
 
 def main():
@@ -666,6 +803,10 @@ def main():
     )
     p.add_argument(
         "--image", help="preloaded immutable OCI reference with BusyBox/POSIX tools"
+    )
+    p.add_argument("--runtime", choices=["runc", "vm"], default="vm")
+    p.add_argument(
+        "--release", help="full release commit SHA for a deterministic two-burst trace"
     )
     p.add_argument("--crictl", default="crictl")
     p.add_argument(
@@ -705,10 +846,29 @@ def main():
             or min(args.idle_seconds, args.agent_waves) < 0
         ):
             p.error("invalid duration or sample count")
+        if args.release is not None and (
+            not re.fullmatch("[0-9a-f]{40}", args.release)
+            or not args.daemon_unit
+            or args.model_url
+            or args.execs != 10
+            or not 0 < args.idle_seconds < math.inf
+        ):
+            p.error(
+                "baseline requires a full SHA, daemon unit, ten calls, positive idle and no model"
+            )
+        import tomllib
+
         args.cfg = tomllib.loads(args.config.read_text())
         with args.report.open("x") as report:
-            run(args, report)
-    summarize([json.loads(s) for s in args.report.read_text().splitlines()])
+            try:
+                run(args, report)
+            except Exception as exc:
+                print(json.dumps({"event": "failed", "error": str(exc)}), file=report)
+                raise
+    for summary in summarize(
+        [json.loads(s) for s in args.report.read_text().splitlines()]
+    ):
+        print(json.dumps(summary, allow_nan=False))
 
 
 if __name__ == "__main__":

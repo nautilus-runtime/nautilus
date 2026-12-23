@@ -30,5 +30,7 @@ jobs:
           echo "PROTOC=$HOME/.local/share/nautilus/protoc-29.3/bin/protoc" >> "$GITHUB_ENV"
       - name: Verify soak report checks with synthetic evidence
         run: python3 -B tests/soak_report_test.py
+      - name: Verify paired workload comparisons with synthetic evidence
+        run: python3 -B tests/vm_agent_loop_report_test.py
       - name: Format, lint and test in isolated namespaces
         run: scripts/test-linux.sh
