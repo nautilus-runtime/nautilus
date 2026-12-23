@@ -905,10 +905,15 @@ impl ContainerManager {
         cwd: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-        let state = self
-            .get_container_state(container_id)
-            .await?
-            .ok_or_else(|| Error::Container(format!("Container {} not found", container_id)))?;
+        let state = self.get_container_state(container_id).await?;
+        // A disconnected guest can reconnect before the next kubelet status poll.
+        let state = match state {
+            Some(s) if s.status == ContainerStatus::Unknown && s.vm.is_some() => {
+                self.observed_container(container_id).await?
+            }
+            cached => cached,
+        }
+        .ok_or_else(|| Error::Container(format!("Container {} not found", container_id)))?;
         // CRI semantics: execSync requires a Running container, but a short
         // batch workload can finish between start and exec (critest asserts
         // immediately after start). Defer the liveness judgement to the

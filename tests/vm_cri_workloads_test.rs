@@ -1221,6 +1221,7 @@ async fn scenario(
     let other_boot = boot_id(cli, &other).await;
     fs::rename(&detached, &socket)?;
     ensure!(disconnected.is_err(), "exec accepted a disconnected guest");
+    ensure!(exec(cli, &a, r"printf '\000\377'").await? == [0, 255]);
     ensure!(unavailable.is_err() && foreign_stats?.into_inner().stats.is_some());
     ensure!(other_boot? == boot_b);
     ensure!(observed?.state() == ContainerState::ContainerUnknown);

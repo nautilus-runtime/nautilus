@@ -1,8 +1,11 @@
 //! Physical usage of the image cache and immutable snapshots. Count a
 //! hard-linked inode only once, including snapshot pins in live bundles.
 use super::snapshot::STORE;
+use nix::dir::Dir;
+use nix::fcntl::{AtFlags, OFlag};
+use nix::sys::stat::{fstat, fstatat, FileStat, Mode};
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -36,29 +39,18 @@ fn open(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-struct Directory {
-    _file: File,
-    entries: fs::ReadDir,
-}
-
-impl Directory {
-    fn new(file: File) -> Option<Self> {
-        let entries = fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
-        Some(Self {
-            _file: file,
-            entries,
-        })
-    }
-}
-
 impl Scan {
-    fn charge(&mut self, meta: &fs::Metadata, usage: &mut Usage) -> Option<bool> {
+    fn charge(&mut self, meta: &FileStat, usage: &mut Usage) -> Option<bool> {
         // Single-link files cannot be duplicated by hard links. Bound the
         // working set primarily by directory and multi-link inode counts.
-        if (meta.is_dir() || meta.nlink() > 1) && !self.seen.insert((meta.dev(), meta.ino())) {
+        if (meta.st_mode & libc::S_IFMT == libc::S_IFDIR || meta.st_nlink > 1)
+            && !self.seen.insert((meta.st_dev, meta.st_ino))
+        {
             return Some(false);
         }
-        usage.bytes = usage.bytes.checked_add(meta.blocks().checked_mul(512)?)?;
+        usage.bytes = usage
+            .bytes
+            .checked_add(u64::try_from(meta.st_blocks).ok()?.checked_mul(512)?)?;
         usage.inodes = usage.inodes.checked_add(1)?;
         Some(true)
     }
@@ -67,34 +59,44 @@ impl Scan {
     // return a partial count when a directory disappears during a scan.
     fn walk(&mut self, file: File, skip: Option<(u64, u64)>) -> Option<Usage> {
         let mut usage = Usage::default();
-        let meta = file.metadata().ok()?;
+        let meta = fstat(file.as_raw_fd()).ok()?;
         if !self.charge(&meta, &mut usage)? {
             return Some(usage);
         }
-        let mut stack = vec![Directory::new(file)?];
+        let mut stack = vec![Dir::from(file).ok()?.into_iter()];
         while let Some(dir) = stack.last_mut() {
             if Instant::now() >= self.deadline {
                 return None;
             }
-            let Some(entry) = dir.entries.next() else {
+            let Some(entry) = dir.next() else {
                 stack.pop();
                 continue;
             };
             let entry = entry.ok()?;
-            let m = entry.metadata().ok()?;
-            if m.dev() != meta.dev()
-                || skip == Some((m.dev(), m.ino()))
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let m = fstatat(dir.as_raw_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW).ok()?;
+            if m.st_dev != meta.st_dev
+                || skip == Some((m.st_dev, m.st_ino))
                 || !self.charge(&m, &mut usage)?
             {
                 continue;
             }
-            if m.is_dir() {
-                let child = open(&entry.path()).ok()?;
-                let actual = child.metadata().ok()?;
-                if (actual.dev(), actual.ino()) != (m.dev(), m.ino()) {
+            if m.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                let child = Dir::openat(
+                    dir.as_raw_fd(),
+                    name,
+                    OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+                    Mode::empty(),
+                )
+                .ok()?;
+                let actual = fstat(child.as_raw_fd()).ok()?;
+                if (actual.st_dev, actual.st_ino) != (m.st_dev, m.st_ino) {
                     return None;
                 }
-                stack.push(Directory::new(child)?);
+                stack.push(child.into_iter());
             }
         }
         Some(usage)
@@ -165,6 +167,7 @@ pub(crate) fn measure(images: PathBuf, containers: PathBuf, deadline: Instant) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::Duration;
 
     #[test]
@@ -197,6 +200,23 @@ mod tests {
             .map(|p| p.symlink_metadata().unwrap().blocks())
             .sum();
         assert_eq!(usage.bytes, blocks * 512);
+    }
+
+    #[test]
+    fn nested_directories_and_non_utf8_names_count_once() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("images");
+        let dir = root.join("nested");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(std::ffi::OsStr::from_bytes(b"\xff")), b"file").unwrap();
+        std::os::unix::fs::symlink(&root, dir.join("cycle")).unwrap();
+        let report = measure(
+            root,
+            tmp.path().join("other"),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(report.images[0].usage.unwrap().inodes, 4);
     }
 
     #[test]
