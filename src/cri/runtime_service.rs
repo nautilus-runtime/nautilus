@@ -903,12 +903,12 @@ impl NautilusRuntimeService {
         req: RunPodSandboxRequest,
         standalone: bool,
     ) -> Result<Response<RunPodSandboxResponse>, Status> {
-        let config = req
+        let mut config = req
             .config
             .ok_or_else(|| Status::invalid_argument("Pod sandbox config is required"))?;
 
-        let agent_expires_at = self.agent_deadline(
-            &config,
+        let agent_expires_at = self.constrain_agent_sandbox(
+            &mut config,
             standalone,
             &self.sandbox_registry.canonical(&req.runtime_handler),
         )?;
@@ -1154,6 +1154,9 @@ impl NautilusRuntimeService {
             receive
                 .await
                 .map_err(|_| Status::internal("VM setup task stopped"))??;
+            if let Some(end) = agent_expires_at {
+                self.watch_agent(pod_id.clone(), end);
+            }
             return Ok(Response::new(RunPodSandboxResponse {
                 pod_sandbox_id: pod_id,
             }));
@@ -2611,6 +2614,9 @@ impl RuntimeService for NautilusRuntimeService {
                 "pod sandbox {} is not ready, current status: {:?}",
                 req.pod_sandbox_id, pod.status
             )));
+        }
+        if pod.agent_expires_at.is_some() {
+            return Err(Status::permission_denied("agent sessions are offline"));
         }
         let ports: Vec<u16> = req
             .port
