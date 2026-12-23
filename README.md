@@ -39,6 +39,8 @@ On one ARM64 DGX Spark, 16 concurrent Pods ran two bursts of five stateful calls
 
 The VM took longer to launch and reclaim. In these short bursts it completed more calls per second. The two handlers ran separately. The earlier snapshot comparison used a different setup. [Full 1/4/16 results and variability](docs/VM_AGENT_LOOP.md) · [Raw statistics](docs/benchmarks/burst-arm64.csv)
 
+**Sustained bursts.** Both handlers sustained at least 16 sessions across three independent 30-minute holds per handler. Every 30 seconds each session ran three stateful commands. Median per-run P95 was **336 ms for native OCI and 216 ms for VM**. VM bursts used more host CPU (25% vs 12%). All 18,000 calls including ramp-up succeeded. The test stopped at its 16-session CPU allocation. [Sizing, pressure limits and per-run results](docs/SOAK.md#157-有状态突发与持续并发)
+
 ## Quick start
 
 ### Install from GitHub Releases
