@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run on a disposable systemd Linux/amd64 VM with no other workloads."""
+"""Run on a disposable systemd Linux amd64 or arm64 VM with no other workloads."""
 import argparse
 import hashlib
 from http.server import ThreadingHTTPServer
@@ -120,7 +120,9 @@ def verify(args, base, bridge, unit, registry):
         upgrade = ["--upgrade-to", args.upgrade_to]
         meta["upgraded_daemon"] = hashlib.sha256(args.upgrade_to.read_bytes()).hexdigest()
     (report / "environment.json").write_text(json.dumps(meta, indent=2))
-    run("systemd-run", "--unit", unit, "--collect", "-p", "TimeoutStopSec=10",
+    # The restart tests deliberately cycle this isolated unit several times in ten seconds.
+    run("systemd-run", "--unit", unit, "--collect", "-p", "StartLimitBurst=12",
+        "-p", "TimeoutStopSec=10",
         "-p", "KillMode=process", "-p", "Restart=on-failure", "-p", "RestartSec=1",
         link, "--config", base / "config.toml")
     try:
@@ -171,8 +173,8 @@ def main():
     parser.add_argument("--results", type=Path, required=True)
     args = parser.parse_args()
     args.daemon = args.daemon.resolve(strict=True)
-    if os.geteuid() or platform.machine() != "x86_64":
-        parser.error("use root on a disposable amd64 Linux VM")
+    if os.geteuid() or platform.machine() not in ("x86_64", "aarch64"):
+        parser.error("use root on a disposable amd64 or arm64 Linux VM")
     if not __debug__ or os.getenv("PYTHONOPTIMIZE"):
         parser.error("verification requires Python assertions")
     if run("runc", "list", "-q") or run("ip", "route", "show", "10.238.91.0/24"):

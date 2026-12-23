@@ -666,14 +666,14 @@ async fn cmd_run(
     let is_wasi = matches!(runtime.as_str(), "wasm" | "wasi");
     attach.validate(&runtime)?;
     if agent
-        && (!matches!(runtime.as_str(), "" | "runc")
+        && (!matches!(runtime.as_str(), "" | "runc" | "vm")
             || !publish.is_empty()
             || cpus.is_some()
             || memory.is_some()
             || cpuset_cpus.is_some())
     {
         return Err(
-            "agent sessions require native OCI without published ports or resource overrides"
+            "agent sessions require native OCI or VM without published ports or resource overrides"
                 .into(),
         );
     }
@@ -824,7 +824,7 @@ async fn cmd_run(
             .into_iter()
             .collect(),
         annotations: auto_remove_annotations.clone(),
-        linux: is_vm.then(|| LinuxPodSandboxConfig {
+        linux: (is_vm && !agent).then(|| LinuxPodSandboxConfig {
             security_context: Some(LinuxSandboxSecurityContext {
                 namespace_options: Some(private_pid_namespace.clone()),
                 ..Default::default()
@@ -886,7 +886,7 @@ async fn cmd_run(
         annotations: auto_remove_annotations,
         linux: Some(LinuxContainerConfig {
             resources: Some(resources),
-            security_context: (is_vm || (!is_wasi && attach.enabled())).then(|| {
+            security_context: (!agent && (is_vm || (!is_wasi && attach.enabled()))).then(|| {
                 LinuxContainerSecurityContext {
                     namespace_options: Some(private_pid_namespace),
                     ..Default::default()

@@ -1,4 +1,4 @@
-//! CRI lifecycle of a networked Pod VM. The caller holds the Pod operation
+//! CRI lifecycle of a Pod VM. The caller holds the Pod operation
 //! lock. Old owner-only experiments have no VmPodAttempt and stay NOTREADY.
 use super::*;
 use crate::vm::workload::{Operation, ResizeLimits};
@@ -112,14 +112,22 @@ impl PodManager {
         self.save_vm_pod(&pod).await?;
 
         let store = self.vm_store();
-        let net = PodNet::new(self.config.clone());
-        let mut info = net.reserve_vm(id)?;
-        let mut nic = net.attach_vm(id, &mut info, dns).await?;
-        nic.hostname.clone_from(&pod.hostname);
-        store
-            .start_with_network(id, images, resources, Some(&nic))
-            .await?;
-        store.verify_network(id, &nic).await?;
+        if pod.agent_expires_at.is_some() {
+            // Keep the authenticated vsock and guest loopback, with no CNI or virtual NIC.
+            store.start_with_resources(id, images, resources).await?;
+        } else {
+            let net = PodNet::new(self.config.clone());
+            let mut info = net.reserve_vm(id)?;
+            let mut nic = net.attach_vm(id, &mut info, dns).await?;
+            nic.hostname.clone_from(&pod.hostname);
+            store
+                .start_with_network(id, images, resources, Some(&nic))
+                .await?;
+            store.verify_network(id, &nic).await?;
+            pod.network_ip = info.ip;
+            pod.network_namespace = Some(info.netns_path);
+            pod.vm_attempt.as_mut().unwrap().ready_network = Some(nic);
+        }
         // The workload agent mounts the share and initializes runc before it
         // listens. Identity can be ready first, so allow this bounded interval.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -150,9 +158,6 @@ impl PodManager {
             self.guest_budget(&pod, Some(requested)).await?;
         }
         pod.status = PodStatus::Running;
-        pod.network_ip = info.ip;
-        pod.network_namespace = Some(info.netns_path);
-        pod.vm_attempt.as_mut().unwrap().ready_network = Some(nic);
         self.save_vm_pod(&pod).await
     }
 
@@ -165,12 +170,10 @@ impl PodManager {
         let store = self.vm_store();
         let boot = store.status(&pod.id).await?;
         if boot.is_some() {
-            if let Some(nic) = pod
-                .vm_attempt
-                .as_ref()
-                .and_then(|a| a.ready_network.as_ref())
-            {
-                store.verify_network(&pod.id, nic).await?;
+            if let Some(attempt) = &pod.vm_attempt {
+                if let Some(nic) = &attempt.ready_network {
+                    store.verify_network(&pod.id, nic).await?;
+                }
                 store.workload_channel(&pod.id).await?;
             }
         }
@@ -191,11 +194,18 @@ impl PodManager {
         attempt: &VmPodAttempt,
     ) -> Result<()> {
         let _guard = self.operation_guard(&pod.id).await;
-        if let Some(nic) = &attempt.ready_network {
+        // Offline VMs commit readiness with Running alone. Pending and journaled
+        // Stop (Failed) must still be rolled back after a daemon restart.
+        if attempt.ready_network.is_some()
+            || (pod.agent_expires_at.is_some()
+                && matches!(pod.status, PodStatus::Running | PodStatus::Unknown))
+        {
             match store.recover(&pod.id).await {
                 Ok(Some(_)) => {
                     let health = async {
-                        store.verify_network(&pod.id, nic).await?;
+                        if let Some(nic) = &attempt.ready_network {
+                            store.verify_network(&pod.id, nic).await?;
+                        }
                         store.workload_channel(&pod.id).await?;
                         std::io::Result::Ok(())
                     }

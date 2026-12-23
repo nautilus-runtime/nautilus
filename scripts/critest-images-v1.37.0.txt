@@ -1,4 +1,5 @@
 gcr.io/k8s-staging-cri-tools/hostnet-nginx-amd64 latest sha256:427bb9666be642cef33f2a3686fd92d6d7bc7b222fb9f5bb6d270361df5fe194
+gcr.io/k8s-staging-cri-tools/hostnet-nginx-arm64 latest sha256:d28d6a1bb4b494885040127968ba289c8c0562bbdb1bb4738c548c90962e707e
 gcr.io/k8s-staging-cri-tools/test-image-1 latest sha256:ff9598ccbbfaa179c840e2ea79e1449cdba6677b52a3de33676edca9747c969a
 gcr.io/k8s-staging-cri-tools/test-image-2 latest sha256:796ddcfcae7c6f03ef60f697336babd8375653afa5bb1e606e2dbab5dd37ce66
 gcr.io/k8s-staging-cri-tools/test-image-3 latest sha256:c2f99502e31882f494fb3b86c98b41819912d0841f3648a38153522701527892

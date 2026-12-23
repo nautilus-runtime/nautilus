@@ -15,10 +15,19 @@ fn denied(reason: &'static str) -> Error {
     Error::Security(format!("agent policy: {reason}"))
 }
 
+fn limits(policy: &crate::core::config::AgentConfig) -> LinuxContainerResources {
+    LinuxContainerResources {
+        cpu_period: 100_000,
+        cpu_quota: policy.cpu_millis * 100,
+        memory_limit_in_bytes: policy.memory_bytes,
+        ..Default::default()
+    }
+}
+
 impl NautilusRuntimeService {
-    pub(super) fn agent_deadline(
+    pub(super) fn constrain_agent_sandbox(
         &self,
-        config: &PodSandboxConfig,
+        config: &mut PodSandboxConfig,
         standalone: bool,
         handler: &str,
     ) -> Result<Option<DateTime<Utc>>, Error> {
@@ -32,7 +41,10 @@ impl NautilusRuntimeService {
             .ok_or_else(|| denied("disabled"))?;
         if value != "true"
             || !standalone
-            || handler != "runc"
+            || !matches!(handler, "runc" | "vm")
+            || config
+                .annotations
+                .contains_key(crate::runtime::pod::POD_BUDGET)
             || config.linux.is_some()
             || config.windows.is_some()
             || !config.port_mappings.is_empty()
@@ -46,7 +58,36 @@ impl NautilusRuntimeService {
                 .map(String::as_str)
                 != Some("true")
         {
-            return Err(denied("expected an isolated standalone native sandbox"));
+            return Err(denied("expected an isolated standalone OCI or VM sandbox"));
+        }
+        if handler == "vm" {
+            if !self._config.runtime.sandboxes.vm_workloads_enabled {
+                return Err(denied("VM workloads are disabled"));
+            }
+            // Leave room for the guest kernel and runtime outside the tool cgroup.
+            let alignment = 2 << 20;
+            let memory = policy
+                .memory_bytes
+                .checked_add((128 << 20) + alignment - 1)
+                .ok_or_else(|| denied("VM memory budget overflow"))?;
+            config.linux = Some(LinuxPodSandboxConfig {
+                security_context: Some(LinuxSandboxSecurityContext {
+                    namespace_options: Some(NamespaceOption {
+                        pid: NamespaceMode::Container as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                resources: Some(LinuxContainerResources {
+                    memory_limit_in_bytes: memory - memory % alignment,
+                    ..limits(policy)
+                }),
+                overhead: Some(LinuxContainerResources {
+                    memory_limit_in_bytes: 64 << 20,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
         }
         Ok(Some(
             Utc::now() + chrono::Duration::seconds(policy.timeout_secs),
@@ -57,8 +98,20 @@ impl NautilusRuntimeService {
         let Some(end) = pod.agent_expires_at else {
             return Ok(());
         };
+        let isolated = match pod.runtime_handler.as_str() {
+            "runc" => pod.network_namespace.is_some(),
+            "vm" => {
+                pod.network_namespace.is_none()
+                    && pod
+                        .vm_attempt
+                        .as_ref()
+                        .is_some_and(|a| a.ready_network.is_none())
+            }
+            _ => false,
+        };
         if Utc::now() >= end
-            || pod.network_namespace.is_none()
+            || !isolated
+            || !pod.network_ip.is_empty()
             || pod.host_network
             || pod.host_ipc
             || pod.host_pid
@@ -139,12 +192,7 @@ impl NautilusRuntimeService {
         {
             return Err(denied("resource and security overrides are disabled"));
         }
-        linux.resources = Some(LinuxContainerResources {
-            cpu_period: 100_000,
-            cpu_quota: policy.cpu_millis * 100,
-            memory_limit_in_bytes: policy.memory_bytes,
-            ..Default::default()
-        });
+        linux.resources = Some(limits(policy));
         linux.security_context = Some(LinuxContainerSecurityContext {
             namespace_options: Some(NamespaceOption {
                 pid: NamespaceMode::Container as i32,
@@ -241,6 +289,48 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    async fn offline_vm_derives_boot_limits_and_rejects_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::StateManager::new(tmp.path()).unwrap());
+        let mut config = crate::Config::default();
+        config.runtime.sandboxes.vm_workloads_enabled = true;
+        config.agent = Some(crate::core::config::AgentConfig {
+            allowed_images: vec![],
+            cpu_millis: 500,
+            memory_bytes: 95 << 20,
+            timeout_secs: 60,
+        });
+        let runtime = NautilusRuntimeService::new(Arc::new(config), state);
+        let mut sandbox = PodSandboxConfig::default();
+        for key in [AUTO_REMOVE_ANNOTATION, AGENT_ANNOTATION] {
+            sandbox.annotations.insert(key.into(), "true".into());
+        }
+        for (standalone, handler) in [(false, "vm"), (true, "wasi")] {
+            assert!(runtime
+                .constrain_agent_sandbox(&mut sandbox, standalone, handler)
+                .is_err());
+        }
+        sandbox.port_mappings.push(PortMapping::default());
+        assert!(runtime
+            .constrain_agent_sandbox(&mut sandbox, true, "vm")
+            .is_err());
+        sandbox.port_mappings.clear();
+        assert!(runtime
+            .constrain_agent_sandbox(&mut sandbox, true, "vm")
+            .unwrap()
+            .is_some());
+        let plan = crate::vm::resources::VmResources::from_cri(sandbox.linux.as_ref()).unwrap();
+        assert_eq!(plan.guest_memory_bytes, 224 << 20);
+        let controls = plan.systemd_properties();
+        assert!(controls.contains(&"CPUQuota=50.00%".to_string()));
+        assert!(controls.contains(&format!("MemoryMax={}", 288 << 20)));
+        // Even identical boot settings may not be supplied by the caller.
+        assert!(runtime
+            .constrain_agent_sandbox(&mut sandbox, true, "vm")
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn require_admin_policy_standalone_and_a_managed_mount() {
         let tmp = tempfile::tempdir().unwrap();
         let state = Arc::new(crate::StateManager::new(tmp.path()).unwrap());
@@ -248,13 +338,15 @@ mod tests {
         let mut config = crate::Config::default();
         let disabled = NautilusRuntimeService::new(Arc::new(config.clone()), state.clone());
         assert!(disabled
-            .agent_deadline(&sandbox, false, "runc")
+            .constrain_agent_sandbox(&mut sandbox, false, "runc")
             .unwrap()
             .is_none());
         for key in [AUTO_REMOVE_ANNOTATION, AGENT_ANNOTATION] {
             sandbox.annotations.insert(key.into(), "true".into());
         }
-        assert!(disabled.agent_deadline(&sandbox, true, "runc").is_err());
+        assert!(disabled
+            .constrain_agent_sandbox(&mut sandbox, true, "runc")
+            .is_err());
         config.agent = Some(crate::core::config::AgentConfig {
             allowed_images: vec!["example.org/test:latest".into()],
             cpu_millis: 500,
@@ -263,14 +355,20 @@ mod tests {
         });
         assert_eq!(config.validate_detailed().unwrap_err().0, "agent");
         let runtime = NautilusRuntimeService::new(Arc::new(config), state);
-        assert!(runtime.agent_deadline(&sandbox, false, "runc").is_err());
-        assert!(runtime.agent_deadline(&sandbox, true, "vm").is_err());
+        assert!(runtime
+            .constrain_agent_sandbox(&mut sandbox, false, "runc")
+            .is_err());
+        assert!(runtime
+            .constrain_agent_sandbox(&mut sandbox, true, "vm")
+            .is_err());
         let end = runtime
-            .agent_deadline(&sandbox, true, "runc")
+            .constrain_agent_sandbox(&mut sandbox, true, "runc")
             .unwrap()
             .unwrap();
         sandbox.linux = Some(LinuxPodSandboxConfig::default());
-        assert!(runtime.agent_deadline(&sandbox, true, "runc").is_err());
+        assert!(runtime
+            .constrain_agent_sandbox(&mut sandbox, true, "runc")
+            .is_err());
         let pod = PodState {
             agent_expires_at: Some(end),
             id: "test".into(),

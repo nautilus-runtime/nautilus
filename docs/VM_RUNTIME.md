@@ -336,3 +336,18 @@ Kata Containers 4.4.0 经 containerd 向 Kubernetes 提供 VM RuntimeClass。其
 [Kata Containers 4.4.0](https://github.com/kata-containers/kata-containers/blob/4.4.0/src/runtime/virtcontainers/fs_share_linux.go) 以 sandbox 共享目录和 bind 挂载交付文件。[Firecracker v1.18.0](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/block.md) 提供 virtio-block 虚拟盘。工作区需要在 native OCI 与 VM 之间交换同一棵目录，选择沿用每 Pod 的 virtio-fs 交付和既有的私有挂载清场路径。保留 guest 卷的 noexec 限制。生命周期由节点工作区服务管理，快照要求先移除占用容器，不包含虚机内存和进程状态。复制成本随目录内容增长。
 
 [CRI 验收](../tests/native_workspace.py) 由 CLI 通过标准 ContainerConfig.mounts 提交代次目录。原生容器并发申请只有一个胜出，持续写入时拒绝快照和克隆。daemon 重启后继续拒绝第二个写入者。移除后创建克隆，用 Pod VM 修改克隆，另两个原生容器分别检查原件与归档恢复件，最后通过新的原生容器核对 VM 留下的内容。
+
+### NT-20 离线限时会话
+
+[Pod VM #1](https://github.com/nautilus-runtime/nautilus/issues/1) 的 [#144 扩展](https://github.com/nautilus-runtime/nautilus/issues/144) 沿用同一套 Pod 生命周期。只有受信的 standalone 调用方可选择 [离线策略](CONFIGURATION.md#限时-agent-会话)。CLI 通过 CRI 提交 `runtime_handler=vm`，daemon 根据节点策略生成启动预算和容器限制，拒绝用户覆盖。kubelet 的普通 Pod 保留既有网络和资源语义。未启用 VM 或就绪探针失败时，调用方收到错误。
+
+[Kata Containers 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/runtime/virtcontainers/network_linux.go#L405-L447) 扫描网络命名空间时跳过回环接口。[Firecracker v1.19.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L1697-L1734) 将虚拟网卡和 vsock 作为独立的设备配置。Nautilus 在创建离线会话时跳过网络分配，Cloud Hypervisor 不接收网卡，guest 保留回环和管理用的认证 vsock。此路径无 Pod IP、CNI 租约和端口转发。代价是工具需要的文件必须预置在镜像或工作区，节点自身的普通 VM 探针仍需通过 CNI。Pod 持久化的绝对期限用于恢复计时，停止及删除复用原有 VM 归属和清场路径。
+
+**CRI 验收**　在[可丢弃的测试节点](../scripts/README.md#双驱动节点回归)运行以下两条命令。镜像缓存可只准备 `--image registry.k8s.io/e2e-test-images/busybox:1.29-2`。VM 资产目录需有本机架构的 `cloud-hypervisor-static`、`virtiofsd`、`vmlinux` 和 `guest41.cpio.gz`。
+
+```sh
+sudo python3 tests/native_agent.py --daemon "$DAEMON" --client "$CLIENT" --driver libcontainer --cache "$CACHE"
+sudo python3 tests/native_agent.py --daemon "$DAEMON" --client "$CLIENT" --driver libcontainer --cache "$CACHE" --assets "$ASSETS"
+```
+
+[专项测试](../tests/native_agent.py) 在 daemon socket 上比较同一后端、同一已缓存签名镜像的普通启动与策略启动，三对交替计时至首次读取 boot ID。普通 VM 与限时 VM 配置相同的 224 MiB guest RAM 和 0.5 CPU，普通路径包含 CNI，限时 VM 另给 VMM 64 MiB 余量并把工具限制到 96 MiB。差值反映两种完整启动路径，不能单独归因于验签。验证签名拒绝、工作区单挂载、只读根、空能力集、无外部路由、guest 与宿主 boot ID 不同、CRI 返回的工具资源约束、按容器 ID 查询的统计和 VMM 实际 cgroup 限制，再确认 daemon 重启后 boot ID 不变、到期释放工作区且数据仍可读。

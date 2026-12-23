@@ -161,7 +161,7 @@ nautilus workspace rm source
 
 ## 限时 Agent 会话
 
-在专用节点配置 [镜像验签](#按仓库验证镜像签名) 后，可显式启用原生 OCI 会话。下面使用测试镜像的 Linux amd64 平台 manifest 摘要。需要在 `registry.verification.keys` 中为该完整仓库设置可信公钥，向节点提供对应签名并预先拉取镜像。开启验签会影响该节点的普通镜像准入。
+在专用节点配置 [镜像验签](#按仓库验证镜像签名) 后，可显式启用原生 OCI 或 [Pod VM](VM_RUNTIME.md#nt-20-离线限时会话) 会话。下面使用测试镜像的 Linux amd64 平台 manifest 摘要。需要在 `registry.verification.keys` 中为该完整仓库设置可信公钥，向节点提供对应签名并预先拉取镜像。开启验签会影响该节点的普通镜像准入。
 
 ```toml
 [agent]
@@ -180,7 +180,10 @@ nautilus rm -f "$id"
 nautilus workspace snapshot task -o task.tar
 ```
 
+在已启用 [VM handler](VM_RUNTIMECLASS.md) 的节点，给上面的 `run` 增加 `--runtime vm` 即可将同一镜像放入专属 guest。该选择仅适用于可信 standalone 调用方，kubelet 设置 RuntimeClass 不会触发限时策略。VM 不可用时请求失败。移除 `[agent]` 并重启 daemon 可禁止新会话。
+
 - 使用 systemd cgroup，CPU 10 至 1000000 毫核、内存至少 4 MiB、时限 1 至 86400 秒。会话只接受完整、在允许列表中且已签名的摘要引用。创建与启动时均检查签名。不允许端口发布、额外设备、覆盖限额、在线调整或额外挂载。仅支持后台单容器，每个会话独占一个已创建的工作区。
-- 根文件系统只读，移除 Linux capabilities，开启 no_new_privs。临时设备文件系统、共享内存等标准 OCI 挂载仍存在。容器使用独立网络命名空间，不接入 CNI，无外部接口和路由。工作区是唯一允许的用户数据挂载，按任务分配，输出视为不可信。
+- 根文件系统只读，移除 Linux capabilities，开启 no_new_privs。临时设备文件系统、共享内存等标准 OCI 挂载仍存在。原生容器使用独立网络命名空间，VM 会话不创建虚拟网卡。两者均不为会话执行 CNI ADD，无外部接口和路由，禁止 PortForward。节点 VM 就绪探针仍需要普通 CNI。工作区是唯一允许的用户数据挂载，按任务分配，输出视为不可信。
+- VM 内的工具容器使用配置的 CPU 和内存限制。Guest RAM 为工具内存加 128 MiB，再向上对齐至 2 MiB。VMM 的 systemd 内存上限再加 64 MiB，CPU 配额与工具相同。上例为 96 MiB 工具、224 MiB guest、288 MiB VMM 上限。virtiofsd 使用独立的 systemd 服务，节点规划时还要预留其资源。
 - 从沙箱申请开始计时。退出或到期后 daemon 自动移除会话，保留工作区。持久化绝对期限，daemon 重启后按剩余时间重新安排。daemon 停机或 Pod 操作阻塞时清场可能延迟。超时清场失败将重试。可按日志中的 `agent_session` 查询准入、拒绝、到期及移除事件。使用 info 日志级别。
-- 这是由受信调度方选择的运行配置。CRI socket 和节点管理权限必须留在可信端。不要向模型或工作负载开放 socket、主机凭据或任意 CRI 命令。原生容器仍共享宿主内核，当前策略不提供 VM 隔离或工作区磁盘配额。
+- 这是由受信调度方选择的运行配置。CRI socket 和节点管理权限必须留在可信端。不要向模型或工作负载开放 socket、主机凭据或任意 CRI 命令。原生容器仍共享宿主内核。两种后端都不为工作区设置磁盘配额。

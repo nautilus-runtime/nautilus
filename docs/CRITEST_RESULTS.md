@@ -4,6 +4,29 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 144 离线限时会话
+
+2026-12-23，DGX Spark ARM64，Linux `7.0.0-1019-nvidia`，Cloud Hypervisor v55.0、virtiofsd 1.10.0、guest runc 1.5.3。运行时代码 `6997243`，Release daemon SHA-256 为 `c2e266e73504577e14c3ed52ffa2fb182b015bf8560228e1e9de1488d0cac157`。按 Linux CI 的 Rust 1.90.0 用隔离命名空间运行 [test-linux.sh](../scripts/test-linux.sh)，格式和严格 Clippy 通过，Rust 214 通过、0 失败、8 忽略，不重复计算清场测试的子进程。Release 用 Rust 1.100.1 构建。核对 CRI v0.37.2 后仍仅有[两项既有 Image 扩展](CRI_VM_CONTRACT.md)。
+
+[专项测试](../tests/native_agent.py) 使用同一缓存的 BusyBox 1.29-2 ARM64 manifest。三对交替启动到首次读取 boot ID 的原始毫秒数按各路径内的时间顺序记录。普通会话有网络且资源配置不同，以下差值不能单独归因于策略开销。
+
+| 后端 | 普通会话 ms | 离线限时 ms | 到期清场 s |
+|---|---|---|---:|
+| 原生 OCI | 145.78 / 131.23 / 138.93 | 106.26 / 112.77 / 126.00 | 12.13 |
+| Pod VM | 1058.08 / 905.29 / 1020.51 | 848.44 / 892.51 / 909.26 | 30.26 |
+
+两条路径均拒绝缺签、错签、端口与限额覆盖。仅有回环接口，无法连接对照组可达的宿主监听端口。根只读、工作区可写，daemon 重启后 boot ID 与工作区标记保留，按原期限清场。VM 的工具限制为 0.5 CPU 和 96 MiB，独立 guest 的 VMM cgroup 实测为 0.5 CPU 和 288 MiB。kubelet v1.37.2 在临时目录以静态 Pod 启动普通 OCI 工作负载，经 CRI ExecSync 读取 `kubelet-ok` 后清场。此项使用独立挂载命名空间和内核参数副本，未接入集群。
+
+**完整 CRI 回归**　[节点脚本](../scripts/verify_cri_node.py) 使用 crictl 与 critest v1.37.0、seed 41、ARM64 固定清单的 89 个校验对象、NRI 和用户映射。两端点均指向该轮临时 daemon 的同一 socket，未过滤用例。测试单元在短时间内主动重启多次，第一次触发 systemd 启动速率限制，在进入套件前中断。将该临时单元的 StartLimitBurst 设为 12 后，Pod、IPC、重启专项均通过。
+
+| 驱动及环境 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| libcontainer，宿主默认 swap | 136 | 1 | 5 |
+| libcontainer，测试 slice 禁止 swap | 137 | 0 | 5 |
+| 外部 runc 1.3.6，测试 slice 禁止 swap | 137 | 0 | 5 |
+
+默认环境下 OOM 用例的 15 MiB 容器有约 20 MiB 换出，60 秒内未触发 OOM。仅给测试使用的 `test.slice` 临时设置 `MemorySwapMax=0` 后重跑，libcontainer 仅该用例状态改变。两驱动最终 142 项状态逐项相同，5 项为可选基准。清场检查通过，临时配置已撤销，宿主 swap 保持启用。此结果不保证允许换出时该 OOM 用例通过。
+
 ## NT-17 GB10 实卡验收
 
 2026-12-15，运行时 `aceb514`，验收脚本 `6da04a4`。主线 `26209cc` 在 NVIDIA Container Toolkit 1.17.8 生成的 CDI 0.5.0 文件上报告 `cdi.specs`，隔离环境中仅在副本里改为 0.7.0 可通过。新版在未改动的文件上通过 doctor 和实际注入。0.5.0、0.6.0 仍拒绝附加组，所有版本保留路径及钩子校验。
