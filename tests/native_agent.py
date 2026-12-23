@@ -24,6 +24,7 @@ def main():
     for name in ("daemon", "client", "cache"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--driver", choices=["libcontainer", "exec"], required=True)
+    parser.add_argument("--faults", action="store_true", help="exercise expiry across downtime and retry after guest loss")
     parser.add_argument("--plugin", type=Path)
     parser.add_argument("--assets", type=Path, help="exercise the VM handler with these guest assets")
     args = parser.parse_args()
@@ -101,8 +102,14 @@ virtiofsd = "{assets}/virtiofsd"
                         f'\n[agent]\nallowed_images=["{pinned}"]\n'
                         f'cpu_millis=500\nmemory_bytes=100663296\ntimeout_secs={timeout}\n')
             threading.Thread(target=server.serve_forever, daemon=True).start()
+            pause = base / "pause-once"
+            daemon = [args.daemon.resolve()]
+            if args.faults:
+                # Delay only the next activation of this transient unit.
+                daemon = ["/bin/sh", "-ec", 'if [ -f "$1" ]; then rm "$1"; sleep 6; fi; shift; exec "$@"',
+                          "test-daemon", pause, *daemon]
             run("systemd-run", "--unit", unit, "--collect", "-p", "Delegate=yes",
-                "-p", "KillMode=process", args.daemon.resolve(), "--config", cfg)
+                "-p", "KillMode=process", *daemon, "--config", cfg)
             try:
                 def ready():
                     end = time.monotonic() + 45
@@ -188,9 +195,9 @@ virtiofsd = "{assets}/virtiofsd"
                         send(peer, "update", cid, "FAILED 1")
                         send(peer, "evict", cid, "ERROR")
                 boot = execute("cat /proc/sys/kernel/random/boot_id")
+                pod = json.loads(run(*cli, "inspect", cid))["Sandbox"]["Id"]
                 if args.assets:
                     assert uuid.UUID(boot) != uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-                    pod = json.loads(run(*cli, "inspect", cid))["Sandbox"]["Id"]
                     info = json.loads(run(*cri, "inspectp", pod))
                     assert info["nautilus.vm"]["bootId"] == boot
                     assert not (info["status"].get("network") or {}).get("ip")
@@ -211,6 +218,9 @@ virtiofsd = "{assets}/virtiofsd"
                 ready()
                 assert execute("cat /proc/sys/kernel/random/boot_id") == boot
                 assert execute("cat /workspace/token") == "persists"
+                if args.faults:
+                    reject("in use", *start, pinned, "sh", "-c", "echo collision >/workspace/token")
+                    assert execute("cat /workspace/token") == "persists"
                 wait_empty(timeout + 4)
                 took = time.monotonic() - begin
                 assert timeout - 1 <= took < timeout + 3, took
@@ -220,11 +230,69 @@ virtiofsd = "{assets}/virtiofsd"
                 wait_empty(10)
                 run(*start, pinned, "true")
                 wait_empty(10)
+                if args.faults:
+                    def identity(container):
+                        return json.loads(run(*cli, "inspect", container))["Sandbox"]["Id"]
+
+                    def retry_cleanup(owner):
+                        for _ in range(2):
+                            run(*cri, "stopp", owner)
+                            run(*cri, "rmp", owner)
+                        wait_empty(10)
+
+                    started = time.monotonic()
+                    task = run(*start, pinned, "sh", "-ec", "echo recovered >/workspace/token; exec sleep 120")
+                    owner = identity(task)
+                    assert run(*cli, "exec", task, "cat", "/workspace/token") == "recovered"
+                    pause.touch()
+                    time.sleep(max(0, started + timeout - 3 - time.monotonic()))
+                    down = time.monotonic()
+                    run("systemctl", "restart", unit)
+                    ready()
+                    up = time.monotonic()
+                    assert down < started + timeout < up
+                    wait_empty(8)
+                    finished = time.monotonic()
+                    print("restart_to_ready_s", round(up-down, 3), "cleanup_after_ready_s",
+                          round(finished-up, 3), "cleanup_after_nominal_expiry_s",
+                          round(finished-started-timeout, 3))
+                    retry_cleanup(owner)
+                    if args.assets:
+                        task = run(*start, pinned, "sleep", "120")
+                        lost = identity(task)
+                        service, = Path("/sys/fs/cgroup").rglob(f"nautilus-vm-{lost}-*.service")
+                        # Block only final rmdir. A foreign file must survive the failed attempt.
+                        obstacle = base / "state/vms" / lost / "unowned"
+                        obstacle.touch(exist_ok=False)
+                        try:
+                            run("systemctl", "kill", "--signal=SIGKILL", service.name)
+                            end = time.monotonic() + timeout + 10
+                            while True:
+                                journal = run("journalctl", "-u", unit, "--no-pager", "-o", "cat")
+                                if any(lost in line and "agent_session cleanup retry" in line
+                                       for line in journal.splitlines()):
+                                    break
+                                assert time.monotonic() < end, journal[-1500:]
+                                time.sleep(.25)
+                            assert obstacle.exists()
+                        finally:
+                            obstacle.unlink()
+                        wait_empty(12)
+                        retry_cleanup(lost)
+                    task = run(*start, pinned, "sleep", "120")
+                    assert run(*cli, "exec", task, "cat", "/workspace/token") == "recovered"
+                    run(*cli, "rm", "-f", task)
+                    wait_empty(10)
                 run(*cli, "workspace", "rm", "agent")
                 log = run("journalctl", "-u", unit, "--no-pager", "-o", "cat")
                 audit = [line for line in log.splitlines() if "agent_session" in line]
                 for action in ["admitted", "denied", "expired", "removed"]:
                     assert any(action in line for line in audit), (action, audit)
+                if args.faults:
+                    for action in ["admitted", "denied", "expired", "removed"]:
+                        assert any(pod in line and "agent_session " + action in line for line in audit), audit
+                    if args.assets:
+                        assert any(lost in line and "agent_session removed" in line for line in audit), audit
                 assert "AUDIT_SECRET_MARKER" not in log
                 check_empty(base, cri, unit)
                 if args.assets:
