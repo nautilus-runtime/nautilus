@@ -75,7 +75,7 @@ def main():
 
         def wait_empty(timeout):
             end = time.monotonic() + timeout
-            while run(*cri, "pods", "-q") or any((base / "netns").iterdir()):
+            while len(run(*cli, "ps", "-a").splitlines()) > 1 or any((base / "netns").iterdir()):
                 assert time.monotonic() < end
                 time.sleep(.2)
 
@@ -190,16 +190,15 @@ virtiofsd = "{assets}/virtiofsd"
                 boot = execute("cat /proc/sys/kernel/random/boot_id")
                 if args.assets:
                     assert uuid.UUID(boot) != uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-                    pod, = run(*cri, "pods", "-q").split()
+                    pod = json.loads(run(*cli, "inspect", cid))["Sandbox"]["Id"]
                     info = json.loads(run(*cri, "inspectp", pod))
                     assert info["nautilus.vm"]["bootId"] == boot
                     assert not (info["status"].get("network") or {}).get("ip")
                     spec = json.loads(run(*cri, "inspect", cid))["status"]["resources"]["linux"]
                     assert int(spec["cpuQuota"]) == 50000 and int(spec["cpuPeriod"]) == 100000
                     assert int(spec["memoryLimitInBytes"]) == 96 << 20
-                    stats = json.loads(run(*cri, "stats", "--id", cid, "-o", "json"))["stats"][0]
-                    assert sum(int(stats["memory"][k]["value"])
-                               for k in ("workingSetBytes", "availableBytes")) == 96 << 20
+                    # Standalone containers are hidden from kubelet's ListContainerStats.
+                    assert cid[:12] in run(*cli, "stats", cid)
                     group, = Path("/sys/fs/cgroup").rglob(f"nautilus-vm-{pod}-*.service")
                     assert (group / "cpu.max").read_text().split() == ["50000", "100000"]
                     assert int((group / "memory.max").read_text()) == 288 << 20
