@@ -45,6 +45,14 @@ The VM took longer to launch and reclaim. In these short bursts it completed mor
 
 **Sustained bursts.** Both handlers sustained at least 16 sessions across three independent 30-minute holds per handler. Every 30 seconds each session ran three stateful commands. Median per-run P95 was **336 ms for native OCI and 216 ms for VM**. VM bursts used more host CPU (25% vs 12%). All 18,000 calls including ramp-up succeeded. The test stopped at its 16-session CPU allocation. [Sizing, pressure limits and per-run results](docs/SOAK.md#157-有状态突发与持续并发)
 
+### Paired VM measurements
+
+Each row compares matched builds on DGX Spark. The change is the median of paired percentages. The two time columns show medians of run statistics. These independent experiments do not measure a combined release.
+
+| 16 concurrent sessions | Control | Candidate | Change | Evidence |
+| --- | ---: | ---: | ---: | --- |
+| Whole-wave cleanup P95 | 625.36 ms | 507.07 ms | −17.14% | [360 waves, including release checks](docs/VM_RUNTIME.md#vm-cleanup-under-churn) |
+
 ## Quick start
 
 ### Install from GitHub Releases

@@ -38,3 +38,37 @@ func TestDeleteStopped(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteWaitsForRuntimeIO(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "cgroup.events"), []byte("populated 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- deleteStopped(root, ".", func(...string) error {
+			close(started)
+			_, err := r.Read(make([]byte, 1))
+			return err
+		})
+	}()
+	<-started
+	select {
+	case err := <-done:
+		t.Fatalf("returned before delete completed: %v", err)
+	default:
+	}
+	if _, err := w.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
