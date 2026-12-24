@@ -74,10 +74,17 @@ def main():
             result = subprocess.run(cmd, text=True, capture_output=True, timeout=20)
             assert result.returncode and reason in result.stderr.lower(), result
 
+        expected_ids = set()
+        expected_ns = set()
+
+        def container_ids():
+            return {line.split()[0] for line in run(*cli, "ps", "-a").splitlines()[1:]}
+
         def wait_empty(timeout):
             end = time.monotonic() + timeout
-            while len(run(*cli, "ps", "-a").splitlines()) > 1 or any((base / "netns").iterdir()):
-                assert time.monotonic() < end
+            while (container_ids() != expected_ids
+                   or set((base / "netns").iterdir()) != expected_ns):
+                assert time.monotonic() < end, (expected_ids, container_ids(), expected_ns)
                 time.sleep(.2)
 
         trust(old)
@@ -139,7 +146,8 @@ virtiofsd = "{assets}/virtiofsd"
                 proofs.write_text(sign(old))
                 wait_empty(5)
                 # Alternate order and keep both CLI paths on the same pre-pulled image.
-                normal = [*common, "--cpus", "0.5", "--memory", "224m" if args.assets else "96m"]
+                limits = ["--cpus", "0.5", "--memory", "224m" if args.assets else "96m"]
+                normal = [*common, *limits]
                 for pair in [(normal, start), (start, normal), (normal, start)]:
                     for options in pair:
                         begin = time.monotonic()
@@ -152,7 +160,7 @@ virtiofsd = "{assets}/virtiofsd"
                         wait_empty(10)
                 # VM readiness probing still requires the ordinary CNI configuration.
                 if not args.assets:
-                    (base / "plugins/bridge").unlink()
+                    (base / "plugins/bridge").rename(base / "saved-bridge")
                 if args.plugin:
                     from native_nri import plugin, send
                     with plugin(base, args.plugin.resolve(), "conflict"):
@@ -231,6 +239,28 @@ virtiofsd = "{assets}/virtiofsd"
                 run(*start, pinned, "true")
                 wait_empty(10)
                 if args.faults:
+                    if not args.assets:
+                        (base / "saved-bridge").rename(base / "plugins/bridge")
+                    run(*cli, "workspace", "create", "peer")
+                    peer = run(*common[:-1], "peer", *limits, pinned,
+                               "sh", "-ec", "echo peer >/workspace/token; "
+                               "while :; do echo x >>/workspace/progress; sleep 1; done")
+                    expected_ids = container_ids()
+                    only, = expected_ids
+                    assert peer.startswith(only)
+                    expected_ns = set((base / "netns").iterdir())
+
+                    def progress():
+                        return int(run(*cli, "exec", peer, "sh", "-ec",
+                                       "wc -l </workspace/progress"))
+
+                    def fingerprint():
+                        return run(*cli, "exec", peer, "sha256sum",
+                                   "/proc/sys/kernel/random/boot_id", "/workspace/token")
+
+                    original = fingerprint()
+                    before = progress()
+
                     def identity(container):
                         return json.loads(run(*cli, "inspect", container))["Sandbox"]["Id"]
 
@@ -267,6 +297,8 @@ virtiofsd = "{assets}/virtiofsd"
                           round(finished-up, 3), "cleanup_after_nominal_expiry_s",
                           round(finished-started-timeout, 3))
                     retry_cleanup(owner)
+                    after = progress()
+                    assert after > before and fingerprint() == original
                     if args.assets:
                         task = run(*start, pinned, "sleep", "120")
                         lost = identity(task)
@@ -289,10 +321,17 @@ virtiofsd = "{assets}/virtiofsd"
                             obstacle.unlink()
                         wait_empty(12)
                         retry_cleanup(lost)
+                        assert progress() > after and fingerprint() == original
                     task = run(*start, pinned, "sleep", "120")
                     assert run(*cli, "exec", task, "cat", "/workspace/token") == "recovered"
                     run(*cli, "rm", "-f", task)
                     wait_empty(10)
+                    print("peer progress", before, after, progress(), "boot and token unchanged")
+                    run(*cli, "rm", "-f", peer)
+                    expected_ids.clear()
+                    expected_ns.clear()
+                    wait_empty(10)
+                    run(*cli, "workspace", "rm", "peer")
                 run(*cli, "workspace", "rm", "agent")
                 log = run("journalctl", "-u", unit, "--no-pager", "-o", "cat")
                 audit = [line for line in log.splitlines() if "agent_session" in line]

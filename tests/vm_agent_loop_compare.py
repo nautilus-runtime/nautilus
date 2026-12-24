@@ -61,7 +61,7 @@ def metrics(records):
     }
 
 
-def compare(reports):
+def compare(reports, guest=None):
     if len(reports) != 6 or len({r[0]["run"] for r in reports}) != 6:
         raise ValueError("supply six distinct reports")
     starts = [r[0]["started_ns"] for r in reports]
@@ -82,6 +82,14 @@ def compare(reports):
     samples = []
     for label, records in zip("ABBAAB", reports):
         candidate = records[0]
+        if guest:
+            path, a, b = guest
+            baseline = candidate["baseline"]
+            assets = baseline["assets_sha256"]
+            if candidate["handler"] != "vm" or assets.get(path) != (a if label == "A" else b):
+                raise ValueError("unexpected initramfs")
+            # Compare all remaining assets without changing the raw samples.
+            candidate = dict(candidate, baseline=dict(baseline, assets_sha256={**assets, path: a}))
         if not env["baseline"] or any(candidate[k] != env[k] for k in keys):
             raise ValueError("host, driver, workload or asset mismatch")
         build = (candidate["release"], candidate["daemon"]["sha256"])
@@ -106,12 +114,16 @@ def compare(reports):
             if builds["A"] == builds["B"]:
                 stats["noise_pct"] = median(map(abs, change))
             result[level][metric] = stats
-    return {"handler": env["handler"], "builds": builds, "errors": 0, "tiers": result}
+    output = {"handler": env["handler"], "builds": builds, "errors": 0, "tiers": result}
+    if guest:
+        output["guest"] = guest
+    return output
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", nargs=6, type=Path)
+    parser.add_argument("--guest", nargs=3, metavar=("PATH", "SHA256_A", "SHA256_B"))
     args = parser.parse_args()
     print(
         json.dumps(
@@ -119,7 +131,8 @@ if __name__ == "__main__":
                 [
                     [json.loads(line) for line in p.read_text().splitlines()]
                     for p in args.reports
-                ]
+                ],
+                args.guest,
             ),
             indent=2,
             allow_nan=False,
