@@ -1102,7 +1102,11 @@ impl NautilusRuntimeService {
             .await
             .map_err(Status::from)?;
 
+        let queued = std::time::Instant::now();
         let _guard = self.pod_manager.operation_guard(&pod_id).await;
+        if managed_vm {
+            tracing::debug!(%pod_id, queue_us=queued.elapsed().as_micros() as u64, "VM operation lock");
+        }
         // A concurrent removal can observe the initial Pending record first.
         if self
             .pod_manager

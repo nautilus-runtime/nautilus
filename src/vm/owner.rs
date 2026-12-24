@@ -165,6 +165,18 @@ enum Operation {
     Remove,
 }
 
+fn boot_pending(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::NotFound
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+    )
+}
+
 struct OnlineGuest {
     boot: String,
     invocation: String,
@@ -315,7 +327,7 @@ impl PodVmStore {
         id: &str,
         config: &VmConfig,
         resources: &VmResources,
-        network: Option<&VmNetwork>,
+        network: Option<tokio::sync::oneshot::Receiver<VmNetwork>>,
     ) -> io::Result<String> {
         let lease = self
             .lease(id, Operation::Start)
@@ -353,9 +365,14 @@ impl PodVmStore {
             share: assets.virtiofsd.as_ref().map(|_| Share::default()),
         };
         // Confirm the system manager can be reached before recording intent.
-        if lease.unit(&owner, Service::Vmm).await?.is_some()
-            || (owner.share.is_some() && lease.unit(&owner, Service::Virtiofsd).await?.is_some())
-        {
+        let (vmm, share) = tokio::try_join!(lease.unit(&owner, Service::Vmm), async {
+            if owner.share.is_some() {
+                lease.unit(&owner, Service::Virtiofsd).await
+            } else {
+                Ok(None)
+            }
+        })?;
+        if vmm.is_some() || share.is_some() {
             return Err(invalid("VM unit already exists before launch"));
         }
         lease.save(&owner)?;
@@ -720,8 +737,9 @@ impl Lease {
         owner: &mut Owner,
         assets: &VmConfig,
         resources: &VmResources,
-        network: Option<&VmNetwork>,
+        network: Option<tokio::sync::oneshot::Receiver<VmNetwork>>,
     ) -> io::Result<String> {
+        let start = Instant::now();
         // Journal the directory inode before publishing it at the canonical path.
         let staging = self.root.join(format!(".{}.work", owner.nonce));
         DirBuilder::new().mode(0o700).create(&staging)?;
@@ -742,6 +760,16 @@ impl Lease {
             self.start_share(owner, executable, resources.slice.as_deref())
                 .await?;
         }
+        let share_ready = start.elapsed();
+        // A failed or canceled CNI operation must never launch an offline VMM.
+        let network = match network {
+            Some(rx) => Some(
+                rx.await
+                    .map_err(|_| io::Error::other("VM network setup failed"))?,
+            ),
+            None => None,
+        };
+        let prepared = start.elapsed();
         let mut cmd = self.service_command(owner, Service::Vmm);
         if let Some(slice) = &resources.slice {
             cmd.arg("--slice").arg(slice);
@@ -758,7 +786,7 @@ impl Lease {
             "rdinit=/init panic=1 nautilus.sandbox_id={} nautilus.nonce={}",
             owner.id, owner.nonce
         );
-        if let Some(nic) = network {
+        if let Some(nic) = &network {
             cmd.arg("--property")
                 .arg(format!("NetworkNamespacePath={}", nic.netns_path));
             cmdline.push(' ');
@@ -793,7 +821,7 @@ impl Lease {
         if assets.free_page_reporting {
             cmd.args(["--balloon", "size=0,free_page_reporting=on"]);
         }
-        if let Some(nic) = network {
+        if let Some(nic) = &network {
             cmd.arg("--net").arg(format!("tap=nttap0,mac={}", nic.mac));
         }
         if assets.virtiofsd.is_some() {
@@ -809,26 +837,20 @@ impl Lease {
             .ok_or_else(|| io::Error::other("VMM exited during start"))?;
         owner.invocation = Some(unit.invocation);
         self.save(owner)?;
+        let submitted = start.elapsed();
         timeout(BOOT_BUDGET, async {
             loop {
                 match self.online(owner).await {
-                    Ok(Some(guest)) => return self.commit_guest(owner, guest),
+                    Ok(Some(guest)) => {
+                        tracing::debug!(pod_id=%owner.id, share_us=share_ready.as_micros() as u64,
+                            launch_us=(submitted-prepared).as_micros() as u64,
+                            handshake_us=(start.elapsed()-submitted).as_micros() as u64, "VM boot phases");
+                        return self.commit_guest(owner, guest);
+                    }
                     Ok(None) => {
                         return Err(io::Error::other("VMM exited before guest became available"))
                     }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::NotFound
-                                | ErrorKind::ConnectionRefused
-                                | ErrorKind::ConnectionReset
-                                | ErrorKind::UnexpectedEof
-                                | ErrorKind::BrokenPipe
-                                | ErrorKind::TimedOut
-                        ) =>
-                    {
-                        sleep(Duration::from_millis(80)).await
-                    }
+                    Err(e) if boot_pending(e.kind()) => sleep(Duration::from_millis(80)).await,
                     Err(e) => return Err(e),
                 }
             }
@@ -1105,6 +1127,13 @@ initramfs = "/init"
         })
         .await
         .expect("test endpoint remained live after its listener was dropped");
+    }
+
+    #[test]
+    fn boot_hint_never_retries_invalid_identity() {
+        assert!(boot_pending(ErrorKind::ConnectionRefused));
+        assert!(!boot_pending(ErrorKind::InvalidData));
+        assert!(!boot_pending(ErrorKind::PermissionDenied));
     }
 
     #[tokio::test]

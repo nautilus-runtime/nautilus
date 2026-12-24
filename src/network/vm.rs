@@ -199,6 +199,26 @@ async fn in_namespace(lease: &File, ns: &str, args: &[&str]) -> Result<Vec<u8>> 
     checked(&args.join(" "), out)
 }
 
+async fn batch(lease: &File, ns: &str, program: &str, input: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new("nsenter");
+    keep_operation_lease(&mut cmd, lease);
+    let mut child = cmd
+        .arg(format!("--net={ns}"))
+        .args(["--", program, "-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(input)
+        .await?;
+    checked(program, child.wait_with_output().await?)?;
+    Ok(())
+}
+
 impl PodNet {
     fn vm_record(&self, id: &str) -> Result<PathBuf> {
         if !uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id) {
@@ -377,12 +397,18 @@ impl PodNet {
             .as_str()
             .ok_or_else(|| invalid("missing CNI address"))?;
         let (ip, _) = ipv4_cidr(addr)?;
-        let link = in_namespace(
-            &lease,
-            ns,
-            &["ip", "-d", "-j", "link", "show", "dev", "eth0"],
-        )
-        .await?;
+        let (link, routes) = tokio::try_join!(
+            in_namespace(
+                &lease,
+                ns,
+                &["ip", "-d", "-j", "link", "show", "dev", "eth0"]
+            ),
+            in_namespace(
+                &lease,
+                ns,
+                &["ip", "-j", "-4", "route", "show", "dev", "eth0"]
+            ),
+        )?;
         let link: Vec<Value> = serde_json::from_slice(&link)?;
         let link = link.first().ok_or_else(|| invalid("missing eth0"))?;
         if link["linkinfo"]["info_kind"] != "veth" {
@@ -403,12 +429,6 @@ impl PodNet {
             .as_u64()
             .filter(|m| (68..=65535).contains(m))
             .ok_or_else(|| invalid("invalid CNI MTU"))?;
-        let routes = in_namespace(
-            &lease,
-            ns,
-            &["ip", "-j", "-4", "route", "show", "dev", "eth0"],
-        )
-        .await?;
         let routes: Vec<Value> = serde_json::from_slice(&routes)?;
         let routes = guest_routes(&routes, addr)?;
         let resolv_conf = self.vm_resolver(dns, &result["dns"])?;
@@ -424,32 +444,15 @@ impl PodNet {
             ));
         }
 
-        in_namespace(
-            &lease,
-            ns,
-            &["ip", "tuntap", "add", "nttap0", "mode", "tap"],
-        )
-        .await?;
-        in_namespace(
-            &lease,
-            ns,
-            &["ip", "link", "set", "nttap0", "mtu", &mtu.to_string(), "up"],
-        )
-        .await?;
+        let tap = format!("tuntap add nttap0 mode tap\nlink set nttap0 mtu {mtu} up\n");
+        batch(&lease, ns, "ip", tap.as_bytes()).await?;
         // CNI's namespace retains the endpoint name and MAC until DEL. Move
         // all ingress to the peer; only the guest should own the IPv4 address.
-        for (from, to) in [("nttap0", "eth0"), ("eth0", "nttap0")] {
-            in_namespace(&lease, ns, &["tc", "qdisc", "add", "dev", from, "clsact"]).await?;
-            in_namespace(
-                &lease,
-                ns,
-                &[
-                    "tc", "filter", "add", "dev", from, "ingress", "protocol", "all", "matchall",
-                    "action", "mirred", "egress", "redirect", "dev", to,
-                ],
-            )
-            .await?;
-        }
+        let rules = b"qdisc add dev nttap0 clsact\n\
+            filter add dev nttap0 ingress protocol all matchall action mirred egress redirect dev eth0\n\
+            qdisc add dev eth0 clsact\n\
+            filter add dev eth0 ingress protocol all matchall action mirred egress redirect dev nttap0\n";
+        batch(&lease, ns, "tc", rules).await?;
         in_namespace(
             &lease,
             ns,
