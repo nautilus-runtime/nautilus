@@ -6,14 +6,14 @@
 
 ## 152 并行准备 VM 网络和文件共享
 
-2026-12-24，DGX Spark ARM64，Linux 7.0.0-1019-nvidia，Cloud Hypervisor 55.0，virtiofsd 1.10.0，guest runc 1.5.3。Release `65bbd2e`，daemon SHA-256 为 `1828065580e7e123973321837252badf8bbd3a0c0f3d73e5171970da3bc25aec`。Linux 格式和严格 Clippy 通过，锁定测试 217 通过、0 失败、8 忽略，不重复计算子进程。沿用 #144 的隔离 test.slice 和两个端点共用测试 socket 的跑法，未过滤用例。未改变 CRI v0.37.2 协议。
+2026-12-24，DGX Spark ARM64，Linux 7.0.0-1019-nvidia，Cloud Hypervisor 55.0，virtiofsd 1.10.0，guest runc 1.5.3。合入 #154 后的 Release `2b21449`，daemon SHA-256 为 `ce6ac9dacae442237d07ad8ab4ab33a16ac0fb20cd137b74ff7847c6bb5f2deb`。Linux 格式和严格 Clippy 通过，锁定测试 219 通过、0 失败、8 忽略，不重复计算子进程。沿用 #144 的隔离 test.slice 和两个端点共用测试 socket 的跑法，未过滤用例。未改变 CRI v0.37.2 协议。
 
 | 驱动 | critest | 通过 | 失败 | 跳过 |
 |---|---|---:|---:|---:|
 | libcontainer | v1.37.0 | 137 | 0 | 5 |
 | exec | v1.37.0 | 137 | 0 | 5 |
 
-另行执行 vm_cri_workloads_test 和 vm_pod_lifecycle_test 的真实节点用例。两个 Pod 在 daemon 重启后保留原 IP，CNI DEL 失败可重试，重复停止与删除成功。无效 IPv6 DNS 保持 gRPC Unavailable，缺失或退出的 virtiofsd、启动失败的 VMM 均未留下归属记录或 systemd 服务。性能数据见[冷启动实测](VM_RUNTIME.md#cold-vm-launch)。
+另行执行 vm_cri_workloads_test 和 vm_pod_lifecycle_test 的真实节点用例。两个 Pod 在 daemon 重启后保留原 IP，CNI DEL 失败可重试，重复停止与删除成功。无效 IPv6 DNS 保持 gRPC Unavailable，缺失或退出的 virtiofsd、启动失败的 VMM 均未留下归属记录或 systemd 服务。初版测试在拒绝 DNS 后立即强杀 daemon，导致后台就绪探测遗留一个共享服务和一个网络命名空间。按测试 ID 清场后改为 SIGTERM 等待探测回收，再验证归属记录、命名空间、租约和服务均已释放。连续复测两次和合入 #154 后再测均通过。性能构建 `07eaf77` 的两套完整 critest 也分别为 137 通过、0 失败、5 跳过。性能数据见[冷启动实测](VM_RUNTIME.md#cold-vm-launch)。
 
 ## 154 空闲页上报
 
