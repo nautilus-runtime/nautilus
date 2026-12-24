@@ -43,7 +43,20 @@ On one ARM64 DGX Spark, 16 concurrent Pods ran two bursts of five stateful calls
 
 The VM took longer to launch and reclaim. In these short bursts it completed more calls per second. The two handlers ran separately. The earlier snapshot comparison used a different setup. [Full 1/4/16 results and variability](docs/VM_AGENT_LOOP.md) · [Raw statistics](docs/benchmarks/burst-arm64.csv)
 
-**Sustained bursts.** Both handlers sustained at least 16 sessions across three independent 30-minute holds per handler. Every 30 seconds each session ran three stateful commands. Median per-run P95 was **336 ms for native OCI and 216 ms for VM**. VM bursts used more host CPU (25% vs 12%). All 18,000 calls including ramp-up succeeded. The test stopped at its 16-session CPU allocation. [Sizing, pressure limits and per-run results](docs/SOAK.md#157-有状态突发与持续并发)
+### Integrated release replay
+
+Three paired runs on the same node compared `60c7092` with `2b21449` and its updated guest. At 16 sessions the default configuration produced the following medians. Changes are medians of paired percentages.
+
+| Metric | Native OCI, before → after | Pod VM, before → after |
+| --- | ---: | ---: |
+| Cold to valid exec P95 | 692 → 652 ms (−7.6%) | 2,306 → 1,918 ms (−18.4%) |
+| Stateful exec P95 | 347 → 289 ms (−16.6%) | 270 → 221 ms (−19.6%) |
+| Burst throughput | 50.16 → 59.68/s (+19.3%) | 63.56 → 78.01/s (+22.9%) |
+| Whole-wave cleanup P95 | 193 → 193 ms (−2.0%) | 610 → 487 ms (−18.9%) |
+
+Both handlers sustained **at least 16 sessions** under the 16-core allocation in three 30-minute holds each. All 18,000 calls passed. Compared with the earlier density run, P95 fell from 336 to 283 ms for OCI and 216 to 183 ms for VM. VM burst CPU rose from 25% to 31% while host CPU time stayed near 62 ms per call.
+
+Separately, enabling `free_page_reporting` reduced VM and virtiofsd PSS from **175.20 to 132.89 MiB per Pod** after freeing 48 MiB and waiting 300 seconds. [All tiers, resource costs and acceptance results](docs/INTEGRATED_REPLAY.md) · [Density protocol](docs/SOAK.md#157-有状态突发与持续并发)
 
 ### Paired VM measurements
 
