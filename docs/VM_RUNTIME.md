@@ -415,3 +415,43 @@ sudo env PATH="$PATH" GOMAXPROCS=2 python3 tests/vm_idle.py \
 16 路三对分别为 −14.91%、−14.54%、−14.16%，均超过 3.22% 波动带。开启 `nautilus::vm::owner=debug,nautilus::runtime::pod::vm=debug,nautilus::cri::runtime_service=debug`，按 pod_id 关联每轮 96 个会话。三轮阶段中位数的中位数分别为 Pod 操作锁 <0.01 ms、网络预留到接入 481.42 ms、共享目录和服务准备 234.52 ms、提交 VMM 到记录 invocation 90.42 ms、确认 guest 837.80 ms、CreateContainer 含存储准备 105.83 ms、StartContainer 19.53 ms、首次 ExecSync 64.33 ms。guest 确认仍是最长阶段，网络和共享准备时间重叠。全部会话校验独立写入，CRI 清场无残留，daemon FD 均从 11 回到 11。
 
 [五组逐轮统计及校验值](benchmarks/cold-arm64.csv) 中仅第 5 组用于上表。前四组使用 `8e5fa06` 对照。仅重叠共享和 CNI 的第 1 组改善 9.34%，增加批量 TAP 和并行查询的第 2 组改善 15.82%。第 3 组发现其他测试未退出的就绪探测，作废。清场后第 4 组改善 9.53%，仍未达标。第 5 组进一步重叠 CNI 与 systemd 预检，保留原始 CNI 错误类型。确认失败后测试必须等探测回收完毕再删除临时状态。
+
+## Long idle decision
+
+**#158 决策为不引入自动挂起、恢复或后台池。** 需要进程连续性时保持原 VM。节点可显式选择现有空闲页上报。允许丢失内存状态的任务可以主动退出、保留工作区，再以原任务身份重建。未跨租户转交进程、凭据或工作区。本次仅增加试验，未改变默认配置或 CRI。
+
+[Kata 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/runtime/virtcontainers/clh.go#L639-L645) 用初始容量为零的 balloon 上报空闲页。[Firecracker 1.19.0 的暂停](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L1058-L1064) 停止 vCPU 和设备模拟，[balloon](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L63-L120) 单独控制。不能把停止执行计作释放内存。此前 Cloud Hypervisor 54.1 的原地暂停试验未证明从文件恢复。此次 55.0 未将暂停、跨 VM 快照恢复或热插拔列为可用 CRI 路径。
+
+### 复现与边界
+
+2026-12-24 UTC，dspark-50，同 [集成版](INTEGRATED_REPLAY.md) 的 ARM64、Linux 7.0.0-1019-nvidia、Cloud Hypervisor 55.0、guest、镜像、资源和 daemon。使用独占测试 socket，预拉取同一 Node 镜像。每种模式重启空闲 daemon，仅 report 设置 `free_page_reporting = true`。按 keep/report/rebuild、逆序、正序各跑一轮。每档重新创建四个独立工作区。每个 VM 写入并释放 48 MiB tmpfs。计时前 rebuild 还会删除容器与 Pod，保留工作区。
+
+```bash
+sudo env PATH="$PATH" GOMAXPROCS=2 python3 -B tests/vm_long_idle.py \
+  --config "$CONFIG" --client "$CLIENT" --daemon-unit "$UNIT" --ipam "$LEASES" \
+  --image "$IMAGE" --mode "$MODE" --count 4 --seconds 30 300 900 > "$REPORT"
+```
+
+[逐次观测](benchmarks/long-idle-arm64.jsonl) 中仅 `four/` 为完整对照。下表 PSS 为每组 VMM 与 virtiofsd 合计除以四，取三轮中位数。返还量从仍持有文件的采样点算起，负数表示增长。可用内存变化为整机 MemAvailable 增量除以四，含背景负载。CPU 和块读写为四个会话及 daemon 在等待窗口的 cgroup 增量，排除删除和重建。磁盘为整机已用空间变化，所有工作区分配量变化均为零。最后一列从发起恢复到 CLI 经 CRI 首次成功验证，含需要时的重建。每格 12 次，最近秩 P95 等于最大值。
+
+| 等待 | 模式 | PSS / 返还 MiB | 可用增量 MiB | CPU 秒 | I/O KiB | 磁盘增量 MiB | 恢复 P95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30 s | keep | 176.37 / −0.43 | 2.30 | 1.03 | 64 | 0.00 | 88.22 |
+| 30 s | report | 135.96 / 40.06 | 46.07 | 1.05 | 52 | 0.00 | 87.89 |
+| 30 s | rebuild | 0 / 175.92 | 182.57 | 0.14 | 0 | −0.40 | 1,084.89 |
+| 300 s | keep | 176.40 / −0.42 | 5.32 | 9.65 | 112 | 0.00 | 86.19 |
+| 300 s | report | 134.93 / 41.00 | 34.01 | 9.62 | 112 | 0.00 | 94.93 |
+| 300 s | rebuild | 0 / 175.94 | 165.21 | 1.24 | 0 | −0.39 | 1,066.74 |
+| 900 s | keep | 176.41 / −0.46 | 5.00 | 28.45 | 112 | 0.03 | 84.93 |
+| 900 s | report | 134.92 / 41.08 | 40.81 | 28.51 | 112 | 0.02 | 86.44 |
+| 900 s | rebuild | 0 / 175.91 | 199.07 | 3.90 | 0 | −0.34 | 1,107.92 |
+
+**收益边界。** 30 秒已观察到约 40 MiB 返还，延长至 900 秒仅多约 1 MiB。重建在 900 秒可额外腾出约 135 MiB/VM，等待期四路少用 24.61 CPU 秒，代价是恢复 P95 多 1.02 秒，另有约 295 ms 的整组删除。0 PSS 只表示 VM 服务已退出，daemon 和工作区仍在。三个时长都没有恢复延迟的盈亏平衡点。未计重建期 CPU 和 I/O，不能外推总成本阈值。
+
+300 秒 report 分轮尾延迟变化为 +14.11%、−2.42%、+5.03%，中位数略超 5% 和 #151 四路 4.78% 参考波动带。该参考使用不同的短等待命令。按保守标准拒绝默认启用，未确认可重复的性能收益。30 和 900 秒未出现相同趋势。补测 `repeat/` 仅完成 keep，节点可用内存跌破 4 GiB 启动线，停止比较。主样本等待结束时整机最低可用 4,624 MiB，无新增 OOM，单次交换余量变化不到 1 MiB。另保留八路探索样本，`interrupted/` 在服务重启时中断，后续八路第三轮未满足 6 GiB 启动线。压力下重建最慢 6.48 秒，不能把四路结果当作 SLA。
+
+### CRI 验收与失败代价
+
+108 次恢复均在宿主单调时钟 15 秒验收线内。通过 CLI 的 CRI 工作负载路径核验工作区 SHA-256、打开的 fd 3、boot ID、进程私有随机标记和 uptime。保持与上报两组延续原进程，相对时钟偏差小于 2 秒。重建时旧标记必须不存在，boot ID 和进程标记必须更新，工作区内容保留。实测新 guest 的 Unix 时间从接近 0 开始，**绝对时钟检查不通过**。需要宿主判断期限，不能依赖 guest 墙钟执行过期策略。
+
+短测发现后台启动成功仍可能立即退出。正式用例在每次重建组结束后让一个新任务退出 42，确认 Exec 失败，显式删除，等资源恢复后再用相同工作区重试。30/300/900 秒组失败到清场中位数为 822/873/844 ms，额外重试为 704/682/726 ms。9 次重试均通过。最终检查无 Pod、容器、VM 服务、租约、工作区、命名空间或挂载残留。上述失败处理由调用方执行，未实现透明恢复。
