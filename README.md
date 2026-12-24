@@ -58,6 +58,12 @@ Both handlers sustained **at least 16 sessions** under the 16-core allocation in
 
 Separately, enabling `free_page_reporting` reduced VM and virtiofsd PSS from **175.20 to 132.89 MiB per Pod** after freeing 48 MiB and waiting 300 seconds. [All tiers, resource costs and acceptance results](docs/INTEGRATED_REPLAY.md) · [Density protocol](docs/SOAK.md#157-有状态突发与持续并发)
 
+### Returning after a long idle period
+
+After 900 seconds with four concurrent sessions, keeping a VM alive used **176 MiB per session** and returned to a verified command in **85 ms P95**. Opt-in free page reporting used **135 MiB** and took **86 ms**. Removing the VM released its process memory, but rebuilding from the workspace took **1,108 ms** and preserved files only.
+
+Each P95 is the slowest of 12 observations. At 300 seconds, reporting took 95 ms versus 86 ms by default. The guest wall clock also started near the Unix epoch. Keep deadlines on the host. [Measurements, failed recovery and the decision against automatic suspension](docs/VM_RUNTIME.md#long-idle-decision)
+
 ### Paired VM measurements
 
 Each row compares matched builds on DGX Spark. The change is the median of paired percentages. The control and candidate columns show medians of run statistics. These independent experiments do not measure a combined release.
