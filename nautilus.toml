@@ -32,6 +32,7 @@ wasm_enabled = true                         # 注册 wasmtime WASM 后端
 # kernel = "/opt/nautilus/guest/vmlinuz"
 # initramfs = "/opt/nautilus/guest/agent.cpio.gz"
 # virtiofsd = "/usr/libexec/virtiofsd"
+# free_page_reporting = false  # 需 VMM 和 guest 内核支持 virtio-balloon 空闲页上报
 
 [storage]
 registry_mirror = ""

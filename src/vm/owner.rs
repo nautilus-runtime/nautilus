@@ -302,6 +302,7 @@ impl PodVmStore {
                 kernel: kernel.into(),
                 initramfs: initramfs.into(),
                 virtiofsd: None,
+                free_page_reporting: false,
             },
         )
         .await
@@ -344,6 +345,7 @@ impl PodVmStore {
             vmm: config.vmm.canonicalize()?,
             kernel: config.kernel.canonicalize()?,
             initramfs: config.initramfs.canonicalize()?,
+            free_page_reporting: config.free_page_reporting,
             virtiofsd: config
                 .virtiofsd
                 .as_ref()
@@ -816,6 +818,9 @@ impl Lease {
                 "--cmdline",
             ])
             .arg(cmdline);
+        if assets.free_page_reporting {
+            cmd.args(["--balloon", "size=0,free_page_reporting=on"]);
+        }
         if let Some(nic) = &network {
             cmd.arg("--net").arg(format!("tap=nttap0,mac={}", nic.mac));
         }
@@ -1057,6 +1062,19 @@ impl Lease {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn legacy_images_do_not_require_a_balloon_device() {
+        let images = r#"vmm = "/vmm"
+kernel = "/kernel"
+initramfs = "/init"
+"#;
+        let config: VmConfig = toml::from_str(images).unwrap();
+        assert!(!config.free_page_reporting);
+        let config: VmConfig =
+            toml::from_str(&format!("{images}free_page_reporting = true")).unwrap();
+        assert!(config.free_page_reporting);
+    }
 
     const ID: &str = "d07de0d1-b5a4-4082-8c32-b7d400364f96";
 

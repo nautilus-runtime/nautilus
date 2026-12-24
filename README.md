@@ -54,6 +54,7 @@ Each row compares matched builds on DGX Spark. The change is the median of paire
 | Cold start to first valid boot ID P95 | 2,341.00 ms | 2,028.34 ms | −15.82% | [Launch phases and guards](docs/VM_RUNTIME.md#cold-vm-launch) |
 | Hot ExecSync P95 | 274.02 ms | 220.72 ms | −20.85% | [18,240 calls at 1/4/16](docs/VM_AGENT_LOOP.md#hot-execsync) |
 | Hot ExecSync throughput | 64.68/s | 78.42/s | +24.90% | [CPU per call fell 4.41%](docs/VM_AGENT_LOOP.md#hot-execsync) |
+| Idle PSS per VM after freeing 48 MiB, 300 s | 175.19 MiB | 131.19 MiB | −25.10% | [Opt-in free page reporting, VMM + virtiofsd](docs/VM_RUNTIME.md#idle-vm-memory) |
 | Whole-wave cleanup P95 | 625.36 ms | 507.07 ms | −17.14% | [360 waves, including release checks](docs/VM_RUNTIME.md#vm-cleanup-under-churn) |
 
 ## Quick start

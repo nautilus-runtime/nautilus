@@ -15,6 +15,17 @@
 
 另行执行 vm_cri_workloads_test 和 vm_pod_lifecycle_test 的真实节点用例。两个 Pod 在 daemon 重启后保留原 IP，CNI DEL 失败可重试，重复停止与删除成功。无效 IPv6 DNS 保持 gRPC Unavailable，缺失或退出的 virtiofsd、启动失败的 VMM 均未留下归属记录或 systemd 服务。性能数据见[冷启动实测](VM_RUNTIME.md#cold-vm-launch)。
 
+## 154 空闲页上报
+
+2026-12-24，DGX Spark ARM64，Linux 7.0.0-1019-nvidia，Cloud Hypervisor v55.0，virtiofsd 1.10.0，guest runc 1.5.3。使用 `caf2fdf` 和 `495eb00` 的 VM 配置及启动修改，Release daemon SHA-256 为 `95e0662e1eeb1f17054cc55b80485377a6fc12dbf33108924f10ce2340c53a3b`。Linux fmt、严格 Clippy 和锁定测试通过，216 通过、0 失败、8 忽略，扣除嵌套清场测试。CRI v0.37.2 协议未改动。按 #144 的隔离节点方法同时指定两个端点，未过滤用例。
+
+| 驱动 | critest | 通过 | 失败 | 跳过 |
+|---|---|---:|---:|---:|
+| libcontainer | v1.37.0 | 137 | 0 | 5 |
+| exec | v1.37.0 | 137 | 0 | 5 |
+
+全量 CRI 测试使用默认配置。另在 vm_cri_workloads_test 和 native_agent.py 的临时 VM 配置中设 `free_page_reporting = true`。验证活跃同伴、工作负载状态、重启后 boot ID 和预算不变，30 秒期限在 30.18 秒确认清场。六轮内存测试每轮结束时 CRI 清单和资源差异为空，daemon FD 从 11 回到 11。[内存与恢复数据](VM_RUNTIME.md#idle-vm-memory)
+
 ## 153 热调用和断线恢复
 
 2026-12-24，DGX Spark ARM64，Linux 7.0.0-1019-nvidia，Cloud Hypervisor 55.0、virtiofsd 1.10.0、guest runc 1.5.3。Release `caf2fdf`，daemon SHA-256 为 `6c48309129b296dd81f78828f82c353d11d20c50e8da674823793f1792610a7c`。核对 CRI v0.37.2 和本地 proto，未改变接口。Linux 格式、严格 Clippy 和锁定测试通过，215 通过、0 失败、8 忽略，扣除嵌套清场测试。按 #144 的 test.slice 和双端点同一测试 socket 运行未过滤的 critest。设置 LC_ALL=C，避免 IPC 测试把本地化的 ipcmk 输出当作 ID。

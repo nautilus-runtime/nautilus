@@ -62,6 +62,7 @@ fn vm_config(root: &Path) -> Result<Arc<Config>> {
         vmm: asset("NAUTILUS_VM_VMM")?,
         kernel: asset("NAUTILUS_VM_KERNEL")?,
         initramfs: asset("NAUTILUS_VM_INITRAMFS")?,
+        free_page_reporting: false,
         virtiofsd: std::env::var_os("NAUTILUS_VM_VIRTIOFSD").map(PathBuf::from),
     });
     Ok(Arc::new(config))
@@ -651,6 +652,7 @@ async fn terminal_vm_start_failure_is_recorded_immediately() -> Result<()> {
         vmm: dir.path().join("missing-vmm"),
         kernel: dir.path().join("kernel"),
         initramfs: dir.path().join("agent"),
+        free_page_reporting: false,
         virtiofsd: None,
     });
     let config = Arc::new(config);
