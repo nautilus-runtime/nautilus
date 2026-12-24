@@ -4,6 +4,17 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 153 热调用和断线恢复
+
+2026-12-24，DGX Spark ARM64，Linux 7.0.0-1019-nvidia，Cloud Hypervisor 55.0、virtiofsd 1.10.0、guest runc 1.5.3。Release `caf2fdf`，daemon SHA-256 为 `6c48309129b296dd81f78828f82c353d11d20c50e8da674823793f1792610a7c`。核对 CRI v0.37.2 和本地 proto，未改变接口。Linux 格式、严格 Clippy 和锁定测试通过，215 通过、0 失败、8 忽略，扣除嵌套清场测试。按 #144 的 test.slice 和双端点同一测试 socket 运行未过滤的 critest。设置 LC_ALL=C，避免 IPC 测试把本地化的 ipcmk 输出当作 ID。
+
+| 驱动 | critest | 通过 | 失败 | 跳过 |
+|---|---|---:|---:|---:|
+| libcontainer | v1.37.0 | 137 | 0 | 5 |
+| exec | v1.37.0 | 137 | 0 | 5 |
+
+另行运行真实 vm_cri_workloads_test。验证非零退出码和双输出流、超时和取消后的延迟写入被阻断、断线时拒绝执行且同 Pod 其他容器不受影响。初次重连测试因缓存 Unknown 返回 NotFound，修正后无需轮询，重连后的第一条命令返回字节 0x00、0xff。daemon 重启及清场通过。[吞吐与 CPU 数据](VM_AGENT_LOOP.md#hot-execsync)
+
 ## 148 跨期限恢复和清场重试
 
 2026-12-24，DGX Spark ARM64，内核 7.0.0-1019-nvidia、Cloud Hypervisor v55.0、virtiofsd 1.10.0、guest runc 1.5.3、crictl 1.37.0。运行时代码 `3c18989`，仅补充固定原因的拒绝日志和到期时间，沿用 #144 的持久化、隔离和 CRI 行为。在同一节点执行 [native_agent.py](../tests/native_agent.py) 的 `--driver libcontainer --faults`，第二次增加 `--assets "$ASSETS"`。需支持 HTTP/2 的 curl。测试仅用于隔离的临时 systemd 服务，省略 `--faults` 可关闭故障注入。

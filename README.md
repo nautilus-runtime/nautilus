@@ -47,10 +47,12 @@ The VM took longer to launch and reclaim. In these short bursts it completed mor
 
 ### Paired VM measurements
 
-Each row compares matched builds on DGX Spark. The change is the median of paired percentages. The two time columns show medians of run statistics. These independent experiments do not measure a combined release.
+Each row compares matched builds on DGX Spark. The change is the median of paired percentages. The control and candidate columns show medians of run statistics. These independent experiments do not measure a combined release.
 
 | 16 concurrent sessions | Control | Candidate | Change | Evidence |
 | --- | ---: | ---: | ---: | --- |
+| Hot ExecSync P95 | 274.02 ms | 220.72 ms | −20.85% | [18,240 calls at 1/4/16](docs/VM_AGENT_LOOP.md#hot-execsync) |
+| Hot ExecSync throughput | 64.68/s | 78.42/s | +24.90% | [CPU per call fell 4.41%](docs/VM_AGENT_LOOP.md#hot-execsync) |
 | Whole-wave cleanup P95 | 625.36 ms | 507.07 ms | −17.14% | [360 waves, including release checks](docs/VM_RUNTIME.md#vm-cleanup-under-churn) |
 
 ## Quick start
