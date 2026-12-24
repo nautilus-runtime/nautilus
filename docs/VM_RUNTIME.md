@@ -373,3 +373,29 @@ sudo python3 tests/native_agent.py --daemon "$DAEMON" --client "$CLIENT" --drive
 九对中八对回收改善，三组分别为 −16.59%、−16.12%、−18.65%，均超过 1.51% 波动带。两次顺序相同的第二对出现下一波冷启动 +14.56%、+26.49%，集中在不同波次，第一组还延续到对照版。反序三对均未复现，原因未确定。保留全部样本。独立诊断版两波共 32 个会话，排队、guest 停止、guest 删除、卸载、宿主删除记录、停止 VM 和共享服务、网络清理的中位耗时分别为 0.00、0.53、4.61、29.31、1.13、163.11、80.71 ms。并发阶段不可相加。
 
 验收包含 guest 的 TestDeleteStopped 和 TestDeleteWaitsForRuntimeIO（管道阻塞模拟删除 I/O）、vm_cri_workloads_test 的真实 CRI 重启与同 Pod 隔离，以及使用新 guest 和 #148 日志版 daemon 的 `tests/native_agent.py --faults --assets "$ASSETS"`。强制丢失 guest 后用外来文件阻止最后一次删除，保留该文件，解除阻塞后自动回收并重复 Stop/Remove。没有遗留 CRI 对象、guest 服务、挂载、网络命名空间、IP 租约或 VM 记录。18 轮 daemon 文件描述符均从 11 回到 11。
+
+### Idle VM memory
+
+[Kata 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/runtime/virtcontainers/clh.go#L639-L645) 使用容量为零的 balloon 启用 Cloud Hypervisor 空闲页上报。[Firecracker v1.19.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L63-L120) 也提供显式调整 balloon 的接口。这里保持 guest RAM 和 cgroup 预算不变，仅在节点显式设置 `[runtime.sandboxes.vm] free_page_reporting = true` 时为新 VM 请求上报。需要支持该设备的 VMM 和内核。关闭配置并重启 daemon 只影响以后启动的 VM。旧 VM 不热插拔设备。
+
+通过 CRI 创建 1、4、16 个会话的三组 Pod，分别在未额外分配、持有 48 MiB tmpfs 文件和删除文件后采样。三组同时空闲，按组依次执行有状态突发调用，校验 boot ID、资源预算和清场。300 秒为采样时刻，各组实际恢复时刻还包括采样及前组执行时间。长空闲之后额外进行九次 5 秒循环。
+
+使用 [#151 ARM64 环境和预拉取镜像](VM_AGENT_LOOP.md)，每个 Pod 保持一个 CPU、384 MiB guest RAM 和 512 MiB 的 VMM cgroup 上限。三对 AB BA AB 各用全新 daemon。两侧使用 #153 的 `caf2fdf`，B 另加 #154 的 `495eb00` 中的 VM 设置。A/B 的 daemon SHA-256 前缀为 `6c48309129b2` 和 `95e0662e1eeb`。在隔离节点依次运行以下命令，仅 B 开启上报。
+
+```sh
+sudo env PATH="$PATH" GOMAXPROCS=2 python3 tests/vm_idle.py \
+  --config "$CONFIG" --ipam "$LEASES" --daemon-unit "$UNIT" --image "$IMAGE" \
+  --seconds 300 > "$REPORT"
+```
+
+[分档数据及原始 JSONL 校验值](benchmarks/idle-arm64.csv) 中 paired2 为上述三对。下表每格为 VMM 和 virtiofsd 合计 PSS，单位 MiB，先取组内单 Pod 中位数，再取三轮中位数，依次列出 A / B。
+
+| 负载 | 16 路 1 s | 16 路 30 s | 1 路 300 s | 4 路 300 s | 16 路 300 s |
+|---|---:|---:|---:|---:|---:|
+| 初始 | 130.86 / 131.00 | 131.02 / 121.18 | 131.23 / 121.11 | 131.12 / 121.24 | 131.09 / 121.18 |
+| 持有 | 162.01 / 162.10 | 162.89 / 160.91 | 165.84 / 163.81 | 165.78 / 163.94 | 165.75 / 163.79 |
+| 已释放 | 175.01 / 153.07 | 175.18 / 131.21 | 175.40 / 133.30 | 175.25 / 130.36 | 175.19 / 131.19 |
+
+已释放后 300 秒，16 路配对变化为 −25.13%、−25.10%、−25.08%。VMM PSS 从 172.46 降到 128.50 MiB，virtiofsd 均约 2.74 MiB。两组服务合计 memory.current 从 177.96 降到 133.68 MiB，daemon PSS 从 154.87 降到 143.95 MiB。21 个 Pod 共存时节点 MemAvailable 从 32,212 增至 33,146 MiB。没有新增 OOM 或 swap 使用，采样时内存 PSI some 累计增量最大 278 µs。
+
+16 路长空闲后首条命令 P95 为 211.37 / 206.76 ms，配对变化 −2.18%，一对 +6.70%，其余两对未复现。五次调用的突发吞吐从 106.17 到 110.38 次/s。十轮合计的首条命令 P95 变化 −2.85%，吞吐变化 +0.54%。早期 paired1 使用 #153 之前的 daemon，尽管同样节省约 25% 内存，十轮吞吐下降 17.69%，未通过。后续两侧都更换 daemon，不能据此认定早期回退的唯一原因。此功能默认关闭。经常重新触碰大量内存的应用应先验证恢复开销。持续持有的数据不会被回收，节点调度仍应按完整预算。

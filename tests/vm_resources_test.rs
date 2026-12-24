@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[ignore = "requires systemd, cgroup v2, real KVM and guest assets"]
 async fn pod_limits_reach_vmm_and_kernel() -> Result<()> {
     let config = VmConfig {
+        free_page_reporting: false,
         virtiofsd: None,
         vmm: std::env::var("NAUTILUS_VM_VMM")?.into(),
         kernel: std::env::var("NAUTILUS_VM_KERNEL")?.into(),
