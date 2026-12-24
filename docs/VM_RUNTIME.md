@@ -402,14 +402,16 @@ sudo env PATH="$PATH" GOMAXPROCS=2 python3 tests/vm_idle.py \
 
 ### Cold VM launch
 
-[#152](https://github.com/nautilus-runtime/nautilus/issues/152) 以 CRI RunPodSandbox 发起到容器首次返回有效的新 boot ID 为界。[Kata 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/runtime/virtcontainers/clh.go#L887) 在启动 Cloud Hypervisor 时编排共享服务，[Firecracker 1.19.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L1750-L1760) 将设备配置和启动动作分开。Nautilus 在持久化 VM 归属和网络预留后并行启动 virtiofsd 和接入 CNI。两个操作都结束且成功才提交 VMM。任一失败都由原有清场路径收回资源。批量 ip 和 tc 命令仍持有操作锁，遇错停止。启动后仍验证 systemd 单元、API 对端、socket、guest 身份、网络回执和工作负载通道。回退 daemon 即可恢复顺序启动，持久化格式不变。
+[#152](https://github.com/nautilus-runtime/nautilus/issues/152) 以 CRI RunPodSandbox 发起到容器首次返回有效的新 boot ID 为界。[Kata 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/runtime/virtcontainers/clh.go#L887) 在启动 Cloud Hypervisor 时编排共享服务，[Firecracker 1.19.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/firecracker/swagger/firecracker.yaml#L1750-L1760) 将设备配置和启动动作分开。Nautilus 持久化网络预留后，在接入 CNI 的同时检查 systemd 并持久化 VM 归属，再启动 virtiofsd。两个操作都结束且成功才提交 VMM。任一失败都由原有清场路径收回资源。批量 ip 和 tc 命令仍持有操作锁，遇错停止。启动后仍验证 systemd 单元、API 对端、socket、guest 身份、网络回执和工作负载通道。回退 daemon 即可恢复顺序启动，持久化格式不变。
 
-复用 [ARM64 基线环境与命令](VM_AGENT_LOOP.md) 和同一预拉取 Node 镜像，均为全新 VM，未使用 NT-18。基准 `8e5fa06`，首版 `e49c753` 的 16 路冷启动 P95 下降 9.34%，未达标。第二版 `f5f69ad` 同时批量设置 TAP 并并行执行独立查询。每版三对 AB BA AB，单份 20/6/6 波，1/4/16 路。每组 840 个会话和 8,400 次热调用。第二版 daemon SHA-256 为 `861095bc3b3d407bdaf9dbc8aba64e22f145a40179c2f7b12028a3b903a97045`。两组 [逐轮统计与校验值](benchmarks/cold-arm64.csv) 保留失败的优化尝试。
+复用 [ARM64 基线环境与命令](VM_AGENT_LOOP.md) 和同一预拉取 Node 镜像，每次启动全新 VM，未使用 NT-18。最终对照为已合入 #153 的 `06c2237`，候选为 `07eaf77`，daemon SHA-256 前缀分别为 `50cc5a721dcd` 和 `068488ada16c`，两侧 guest 均为 `7dcffe9a5f94`。三对 AB BA AB，每轮 1/4/16 路分别 20/6/6 波，共 840 个不同 boot ID 和 8,400 次热调用。下表为每侧三轮中位数和配对相对变化中位数。
 
-| 并发 | 对照 P95 ms | 第二版 P95 ms | 冷启动配对变化 | 空闲 PSS 变化 | 整波回收 P95 变化 |
+| 并发 | 对照 P95 ms | 候选 P95 ms | 冷启动配对变化 | 空闲 PSS 变化 | 整波回收 P95 变化 |
 |---|---:|---:|---:|---:|---:|
-| 1 | 821.22 | 758.47 | −7.64% | +0.01% | −0.03% |
-| 4 | 994.25 | 895.27 | −9.96% | +0.02% | −0.96% |
-| 16 | 2341.00 | 2028.34 | −15.82% | −0.01% | −0.91% |
+| 1 | 801.02 | 736.73 | −8.12% | −0.01% | +1.03% |
+| 4 | 973.62 | 869.12 | −10.29% | −0.01% | +1.27% |
+| 16 | 2282.58 | 1942.30 | −14.54% | −0.01% | −2.57% |
 
-16 路三对分别为 −16.37%、−15.82%、−9.37%，波动带 3.22%。开启 `nautilus::vm::owner=debug,nautilus::runtime::pod::vm=debug,nautilus::cri::runtime_service=debug`，按 pod_id 关联每轮 96 个会话。三轮阶段中位数的中位数分别为 Pod 操作锁 <0.01 ms、网络预留到接入 584.41 ms（含等待进入启动路径）、共享目录和服务准备 220.91 ms、提交 VMM 到记录 invocation 101.22 ms、确认 guest 827.80 ms、CreateContainer 含存储准备 105.47 ms、StartContainer 19.61 ms、首次 ExecSync 71.75 ms。guest 确认仍是最长阶段，网络和共享准备时间重叠。全部会话校验独立写入，CRI 清场无残留，daemon FD 均从 11 回到 11。
+16 路三对分别为 −14.91%、−14.54%、−14.16%，均超过 3.22% 波动带。开启 `nautilus::vm::owner=debug,nautilus::runtime::pod::vm=debug,nautilus::cri::runtime_service=debug`，按 pod_id 关联每轮 96 个会话。三轮阶段中位数的中位数分别为 Pod 操作锁 <0.01 ms、网络预留到接入 481.42 ms、共享目录和服务准备 234.52 ms、提交 VMM 到记录 invocation 90.42 ms、确认 guest 837.80 ms、CreateContainer 含存储准备 105.83 ms、StartContainer 19.53 ms、首次 ExecSync 64.33 ms。guest 确认仍是最长阶段，网络和共享准备时间重叠。全部会话校验独立写入，CRI 清场无残留，daemon FD 均从 11 回到 11。
+
+[五组逐轮统计及校验值](benchmarks/cold-arm64.csv) 中仅第 5 组用于上表。前四组使用 `8e5fa06` 对照。仅重叠共享和 CNI 的第 1 组改善 9.34%，增加批量 TAP 和并行查询的第 2 组改善 15.82%。第 3 组发现其他测试未退出的就绪探测，作废。清场后第 4 组改善 9.53%，仍未达标。第 5 组进一步重叠 CNI 与 systemd 预检，保留原始 CNI 错误类型。确认失败后测试必须等探测回收完毕再删除临时状态。
