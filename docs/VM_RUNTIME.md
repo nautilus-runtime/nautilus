@@ -416,6 +416,22 @@ sudo env PATH="$PATH" GOMAXPROCS=2 python3 tests/vm_idle.py \
 
 [五组逐轮统计及校验值](benchmarks/cold-arm64.csv) 中仅第 5 组用于上表。前四组使用 `8e5fa06` 对照。仅重叠共享和 CNI 的第 1 组改善 9.34%，增加批量 TAP 和并行查询的第 2 组改善 15.82%。第 3 组发现其他测试未退出的就绪探测，作废。清场后第 4 组改善 9.53%，仍未达标。第 5 组进一步重叠 CNI 与 systemd 预检，保留原始 CNI 错误类型。确认失败后测试必须等探测回收完毕再删除临时状态。
 
+## ARM64 guest clock
+
+#170 修复 ARM64 工作负载 VM 冷启动时的绝对时间。#158 使用的内核将 PL031 编为模块，旧 initramfs 没有包含驱动。相对时间正常递增，系统时间却从 Unix 纪元开始。容器状态、日志和应用读取的时间均受影响。
+
+[Cloud Hypervisor 55.0](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/v55.0/arch/src/aarch64/fdt.rs#L675-L694) 和 [Firecracker 1.19.0](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/vmm/src/arch/aarch64/fdt.rs#L464-L472) 的 ARM64 设备树都声明了 PL031。[Kata 4.5.0](https://github.com/kata-containers/kata-containers/blob/4.5.0/src/libs/protocols/protos/agent.proto#L73) 还定义了 SetGuestDateTime。Nautilus 沿用内核启动时从 rtc0 校时的机制。init 在启动 agent 前按依赖加载模块，离线 Pod 无需网络、额外 RPC 或授予容器校时权限。该机制只负责启动校时，无法保证长时间运行后或暂停恢复后的精度。期限继续由宿主判断。
+
+在 ARM64 构建机上确认目标 guest 内核启用 `CONFIG_RTC_HCTOSYS=y`、`CONFIG_RTC_HCTOSYS_DEVICE="rtc0"`、`CONFIG_RTC_DRV_PL031=y` 或 `m`。使用匹配该内核的模块目录运行以下命令。
+
+```sh
+bash guest/build-workload-initramfs.sh /tmp/guest-rtc.cpio.gz "$GUEST_KERNEL_RELEASE"
+```
+
+内建驱动无需额外文件。模块构建缺少驱动时 modprobe 会中止打包。将新镜像部署到节点，更新 [VM 配置](VM_RUNTIMECLASS.md) 的 initramfs 路径并重启 daemon，重新创建受影响的 Pod。已有 VM 不会因 daemon 重启自动校时。回退时切回旧路径并重启 daemon，旧镜像会重现时间偏差。
+
+[CRI 验收](CRITEST_RESULTS.md#170-arm64-guest-clock) 核对首次 ExecSync、等待与 daemon 重启后的 UTC 秒数、boot ID、生命周期和日志。下方长空闲试验保留旧镜像的观测值。
+
 ## Long idle decision
 
 **#158 决策为不引入自动挂起、恢复或后台池。** 需要进程连续性时保持原 VM。节点可显式选择现有空闲页上报。允许丢失内存状态的任务可以主动退出、保留工作区，再以原任务身份重建。未跨租户转交进程、凭据或工作区。本次仅增加试验，未改变默认配置或 CRI。
@@ -452,6 +468,6 @@ sudo env PATH="$PATH" GOMAXPROCS=2 python3 -B tests/vm_long_idle.py \
 
 ### CRI 验收与失败代价
 
-108 次恢复均在宿主单调时钟 15 秒验收线内。通过 CLI 的 CRI 工作负载路径核验工作区 SHA-256、打开的 fd 3、boot ID、进程私有随机标记和 uptime。保持与上报两组延续原进程，相对时钟偏差小于 2 秒。重建时旧标记必须不存在，boot ID 和进程标记必须更新，工作区内容保留。实测新 guest 的 Unix 时间从接近 0 开始，**绝对时钟检查不通过**。需要宿主判断期限，不能依赖 guest 墙钟执行过期策略。
+108 次恢复均在宿主单调时钟 15 秒验收线内。通过 CLI 的 CRI 工作负载路径核验工作区 SHA-256、打开的 fd 3、boot ID、进程私有随机标记和 uptime。保持与上报两组延续原进程，相对时钟偏差小于 2 秒。重建时旧标记必须不存在，boot ID 和进程标记必须更新，工作区内容保留。本次使用的旧镜像中 guest 的 Unix 时间从接近 0 开始，**绝对时钟检查不通过**。需要宿主判断期限，不能依赖 guest 墙钟执行过期策略。
 
 短测发现后台启动成功仍可能立即退出。正式用例在每次重建组结束后让一个新任务退出 42，确认 Exec 失败，显式删除，等资源恢复后再用相同工作区重试。30/300/900 秒组失败到清场中位数为 822/873/844 ms，额外重试为 704/682/726 ms。9 次重试均通过。最终检查无 Pod、容器、VM 服务、租约、工作区、命名空间或挂载残留。上述失败处理由调用方执行，未实现透明恢复。

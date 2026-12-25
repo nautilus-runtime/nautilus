@@ -34,6 +34,10 @@ if [[ ${WORKLOAD_GUEST:-0} == 1 ]]; then
     install -m 0755 "$GUEST_AGENT_BIN" "$work/bin/nautilus-agent"
     install -m 0755 "$GUEST_RUNC_BIN" "$work/bin/runc"
     drivers+=(virtiofs)
+    # Cloud Hypervisor exposes an ARM PL031 RTC. Load it before the agent starts.
+    if [[ $(uname -m) == aarch64 ]]; then
+        drivers+=(rtc-pl031)
+    fi
 fi
 for driver in "${drivers[@]}"; do
     modprobe --set-version "$release" --show-depends "$driver" >>"$work/deps"

@@ -189,6 +189,7 @@ if __name__ == "__main__":
         "memory": {"limit": 64 << 20},
     }
     (d / "config.json").write_text(json.dumps(config))
+    earliest = time.time_ns() - 2_000_000_000
     for cid in [first, second]:
         assert ok("create", cid)["state"] == "created"
         assert ok("create", cid)["state"] == "created"
@@ -299,7 +300,8 @@ if __name__ == "__main__":
     status = ok("status", second)
     assert (
         status["exitCode"] == 37
-        and 0 < status["createdAt"] <= status["startedAt"] <= status["finishedAt"]
+        and earliest <= status["createdAt"] <= status["startedAt"] <= status["finishedAt"]
+        and status["finishedAt"] <= time.time_ns() + 2_000_000_000
     ), status
     offset = 0
     data = b""

@@ -173,6 +173,15 @@ virtiofsd = "{assets}/virtiofsd"
                 def execute(cmd):
                     return run(*cli, "exec", cid, "sh", "-ec", cmd)
 
+                def guest_time():
+                    before = time.time()
+                    epoch = int(execute("date +%s"))
+                    after = time.time()
+                    assert before - 2 <= epoch <= after + 2, (before, epoch, after)
+                    return epoch
+
+                if args.assets:
+                    initial_epoch = guest_time()
                 assert execute("cat /workspace/token") == "persists"
                 execute("if touch /forbidden; then exit 1; fi; "
                         "grep -q '^NoNewPrivs:.*1' /proc/1/status; "
@@ -225,6 +234,8 @@ virtiofsd = "{assets}/virtiofsd"
                 run("systemctl", "restart", unit)
                 ready()
                 assert execute("cat /proc/sys/kernel/random/boot_id") == boot
+                if args.assets:
+                    assert guest_time() > initial_epoch
                 assert execute("cat /workspace/token") == "persists"
                 if args.faults:
                     reject("in use", *start, pinned, "sh", "-c", "echo collision >/workspace/token")
