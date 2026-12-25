@@ -4,6 +4,26 @@
 - 各轮使用的 kubernetes-sigs/cri-tools 版本和默认跳过数列于对应验证记录。
 - 跑法:`critest --runtime-endpoint=unix:///run/nautilus/nautilus.sock --image-endpoint=unix:///run/nautilus/nautilus.sock`
 
+## 170 ARM64 guest clock
+
+2026-12-25 UTC，dspark-50，ARM64 Linux 7.0.0-1019-nvidia，Cloud Hypervisor 55.0、virtiofsd 1.10.0、guest runc 1.5.3。沿用 #152 的 release daemon `2b21449`。只更新工作负载 initramfs，解包对比仅多一个 rtc-pl031 模块。SHA-256 如下。
+
+| 镜像 | SHA-256 |
+| --- | --- |
+| #158 | `85b3ce9450e79ecc06db4ff7ba347e23a2ec9eb122023462351a0295d308e5e8` |
+| #170 | `282b45f0d3646408b48368b4339ea843d97a827c410fb9a5e2776213ff91cf18` |
+
+沿用 [Session](../tests/vm_agent_loop_benchmark.py) 的 Node 22 镜像和 CRI socket。启动命令改为先输出 clock-marker 再休眠。旧版 ExecSync 返回 Unix 秒 0，宿主为 1798160870，ContainerStatus 和 stdout 日志均落在 1970 年。新版串口确认 rtc0 注册并设置系统时间。对三个独立 boot ID，在启动、等待 3 秒和重启 daemon 后分别读取时间。用宿主发起到接收时间区间向两端各放宽 2 秒，9/9 通过。各轮读数分别为 1798160849 → 1798160853 → 1798160853、1798160854 → 1798160858 → 1798160858、1798160859 → 1798160862 → 1798160863。重启未更换 boot ID。停止后核对创建、启动、退出时间有序且落在本轮宿主时间窗口内。首轮日志为 `2026-12-25T01:07:29.743251056Z stdout F clock-marker`。
+
+[离线 VM](../tests/native_agent.py) 带 `--assets` 和 `--faults`，仅有回环接口，重启后时间前进，30.18 秒到期。并发任务、故障清理和重复停止删除通过。[直接启动检查](../guest/tests/boot.sh) 原先指定 x86 串口，在此节点两次无法握手。ARM64 改用 PL011 对应的 ttyAMA0，保留串口诊断。旧镜像握手成功后因 createdAt 仅为 345726720 ns 被回归断言拒绝，新镜像通过生命周期、日志和流式传输测试。打包实测模块路径，并模拟内建、缺失驱动和 x86 选择分支。缺失驱动时构建失败，普通探针打包通过。未做 x86 真机启动。
+
+对照 [CRI 合约](CRI_VM_CONTRACT.md) 与 vendored proto，ContainerStatus 时间字段保持 v0.37.2 的 4/5/6。使用独立 socket 同时指定两个端点，未过滤 critest。此套件覆盖普通 CRI 回归，VM 时钟由上述专项验证。
+
+| 驱动 | critest | 通过 | 失败 | 跳过 |
+| --- | --- | ---: | ---: | ---: |
+| libcontainer | v1.37.0 | 137 | 0 | 5 |
+| exec | v1.37.0 | 137 | 0 | 5 |
+
 ## 152 并行准备 VM 网络和文件共享
 
 2026-12-24，DGX Spark ARM64，Linux 7.0.0-1019-nvidia，Cloud Hypervisor 55.0，virtiofsd 1.10.0，guest runc 1.5.3。合入 #154 后的 Release `2b21449`，daemon SHA-256 为 `ce6ac9dacae442237d07ad8ab4ab33a16ac0fb20cd137b74ff7847c6bb5f2deb`。Linux 格式和严格 Clippy 通过，锁定测试 219 通过、0 失败、8 忽略，不重复计算子进程。沿用 #144 的隔离 test.slice 和两个端点共用测试 socket 的跑法，未过滤用例。未改变 CRI v0.37.2 协议。

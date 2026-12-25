@@ -62,7 +62,7 @@ Separately, enabling `free_page_reporting` reduced VM and virtiofsd PSS from **1
 
 After 900 seconds with four concurrent sessions, keeping a VM alive used **176 MiB per session** and returned to a verified command in **85 ms P95**. Opt-in free page reporting used **135 MiB** and took **86 ms**. Removing the VM released its process memory, but rebuilding from the workspace took **1,108 ms** and preserved files only.
 
-Each P95 is the slowest of 12 observations. At 300 seconds, reporting took 95 ms versus 86 ms by default. The guest wall clock also started near the Unix epoch. Keep deadlines on the host. [Measurements, failed recovery and the decision against automatic suspension](docs/VM_RUNTIME.md#long-idle-decision)
+Each P95 is the slowest of 12 observations. At 300 seconds, reporting took 95 ms versus 86 ms by default. The original ARM64 guest clock started near the Unix epoch. [Rebuild the workload initramfs](docs/VM_RUNTIME.md#arm64-guest-clock) to initialize new VMs from the virtual RTC. Keep deadlines on the host. [Measurements, failed recovery and the decision against automatic suspension](docs/VM_RUNTIME.md#long-idle-decision)
 
 ### Paired VM measurements
 

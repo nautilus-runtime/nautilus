@@ -28,7 +28,9 @@ fs_pid=$!
 for _ in {1..100}; do [[ -S "$work/fs.sock" ]] && break; sleep .05; done
 sandbox=$(cat /proc/sys/kernel/random/uuid)
 nonce=$(cat /proc/sys/kernel/random/uuid)
-"$VMM" --kernel "$KERNEL" --initramfs "$INITRAMFS" --cmdline "console=ttyS0 rdinit=/init panic=1 nautilus.sandbox_id=$sandbox nautilus.nonce=$nonce" \
+console=ttyS0
+if [[ $(uname -m) == aarch64 ]]; then console=ttyAMA0; fi
+"$VMM" --kernel "$KERNEL" --initramfs "$INITRAMFS" --cmdline "console=$console rdinit=/init panic=1 nautilus.sandbox_id=$sandbox nautilus.nonce=$nonce" \
   --vsock "cid=5,socket=$work/vsock" --memory size=512M,shared=on --cpus boot=2 --fs "tag=podfs,socket=$work/fs.sock" \
   --serial "file=$work/serial" --console off </dev/null >"$work/vmm.log" 2>&1 &
 vmm_pid=$!
