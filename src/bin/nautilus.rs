@@ -1529,10 +1529,31 @@ async fn cmd_exec(r: &mut RClient, target: String, command: Vec<String>) -> Resu
     if command.is_empty() {
         return Err("exec requires a command".into());
     }
-    let c = resolve_container(r, &target).await?;
+    // Listing refreshes every live VM. Probe just the target for a full ID,
+    // but preserve names that happen to look like UUIDs. Never retry ExecSync.
+    let exact = if uuid::Uuid::try_parse(&target).is_ok() {
+        match r
+            .container_status(Request::new(ContainerStatusRequest {
+                container_id: target.clone(),
+                verbose: false,
+            }))
+            .await
+        {
+            Ok(reply) => reply.into_inner().status.is_some_and(|s| s.id == target),
+            Err(e) if e.code() == tonic::Code::NotFound => false,
+            Err(e) => return Err(status(e)),
+        }
+    } else {
+        false
+    };
+    let container_id = if exact {
+        target
+    } else {
+        resolve_container(r, &target).await?.id
+    };
     let resp = r
         .exec_sync(Request::new(ExecSyncRequest {
-            container_id: c.id,
+            container_id,
             cmd: command,
             timeout: 0,
         }))
