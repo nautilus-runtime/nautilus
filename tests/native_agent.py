@@ -253,12 +253,19 @@ virtiofsd = "{assets}/virtiofsd"
                     if not args.assets:
                         (base / "saved-bridge").rename(base / "plugins/bridge")
                     run(*cli, "workspace", "create", "peer")
-                    peer = run(*common[:-1], "peer", *limits, pinned,
+                    peer_name = str(uuid.uuid4())
+                    peer = run(*common[:-1], "peer", "--name", peer_name, *limits, pinned,
                                "sh", "-ec", "echo peer >/workspace/token; "
                                "while :; do echo x >>/workspace/progress; sleep 1; done")
                     expected_ids = container_ids()
                     only, = expected_ids
                     assert peer.startswith(only)
+                    # A UUID can also be a name. Resolve before dispatching side effects.
+                    for target in (peer, only, peer_name):
+                        result = subprocess.run([*cli, "exec", target, "sh", "-c",
+                                                 "echo x >>/workspace/once; exit 17"], timeout=10)
+                        assert result.returncode == 17
+                    assert run(*cli, "exec", peer, "cat", "/workspace/once") == "x\nx\nx"
                     expected_ns = set((base / "netns").iterdir())
 
                     def progress():

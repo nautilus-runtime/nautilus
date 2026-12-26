@@ -62,7 +62,16 @@ Separately, enabling `free_page_reporting` reduced VM and virtiofsd PSS from **1
 
 After 900 seconds with four concurrent sessions, keeping a VM alive used **176 MiB per session** and returned to a verified command in **85 ms P95**. Opt-in free page reporting used **135 MiB** and took **86 ms**. Removing the VM released its process memory, but rebuilding from the workspace took **1,108 ms** and preserved files only.
 
-Each P95 is the slowest of 12 observations. At 300 seconds, reporting took 95 ms versus 86 ms by default. The original ARM64 guest clock started near the Unix epoch. [Rebuild the workload initramfs](docs/VM_RUNTIME.md#arm64-guest-clock) to initialize new VMs from the virtual RTC. Keep deadlines on the host. [Measurements, failed recovery and the decision against automatic suspension](docs/VM_RUNTIME.md#long-idle-decision)
+Those original P95s were maxima of 12 observations. The original ARM64 guest clock started near the Unix epoch. [Rebuild the workload initramfs](docs/VM_RUNTIME.md#arm64-guest-clock) to initialize new VMs from the virtual RTC. Keep deadlines on the host. [Original measurements and recovery tradeoffs](docs/VM_RUNTIME.md#long-idle-decision)
+
+With the corrected guest on dspark-53, four sessions each released 48 MiB and waited **300 seconds**. Each cell below covers 108 first commands across 27 batches. Full-ID `nautilus exec` now checks just the requested container.
+
+| CLI lookup | Default P50 / P95 | Reporting P50 / P95 | Default / reporting PSS per VM |
+|---|---:|---:|---:|
+| List all containers | 74.78 / 89.47 ms | 78.94 / 88.91 ms | 176.43 / 135.04 MiB |
+| Check target ID | 71.25 / 84.46 ms | 67.60 / 83.72 ms | 176.39 / 134.45 MiB |
+
+Reporting saved **23.8%** of VMM and virtiofsd PSS with the new CLI. The earlier 86 vs 95 ms tail gap did not recur. Reporting remains opt-in because its latency effect is uncertain. [Paired results, controls and raw samples](docs/VM_RESUME.md)
 
 ### Paired VM measurements
 
